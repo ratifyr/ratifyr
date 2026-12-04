@@ -1,0 +1,231 @@
+[project]
+name = "ratifyr-agent"
+version = "0.1.0"
+license = "BUSL-1.1"
+description = "ratifyr agent: the human-gated LangGraph pipeline that drafts, audits and scores AI-written software inside a per-session sandbox."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "ag-ui-langgraph>=0.0.42",
+    "aiohttp>=3.14.3",
+    "aioodbc>=0.5.0",
+    "copilotkit>=0.1.94",
+    "cryptography>=46.0",
+    "defusedxml>=0.7.1",
+    "fastapi>=0.141.1",
+    "httpx>=0.28.1",
+    "jinja2>=3.1",
+    "langchain-core>=1.5.3",
+    "langgraph>=1.2.10",
+    "langgraph-checkpoint-sqlite>=3.1.1",
+    "opentelemetry-exporter-otlp-proto-http>=1.44.0",
+    "opentelemetry-instrumentation-fastapi>=0.65b0",
+    "opentelemetry-sdk>=1.44.0",
+    "pydantic>=2.7",
+    "pyjwt[crypto]>=2.10",
+    "pyodbc>=5.2.0",
+    "python-dotenv>=1.2.2",
+    "pyyaml>=6.0.2",
+    # Plain uvicorn: [standard] added uvloop, httptools and watchfiles, which nothing imports (the
+    # agent is LLM-bound and never runs with --reload); python-dotenv and pyyaml are listed above.
+    "uvicorn>=0.52.1",
+]
+
+[project.optional-dependencies]
+# Azure SQL token auth only (src/db.py, AZURE_SQL_SERVER set). The agent Dockerfile installs it.
+azure = ["azure-identity>=1.19.0"]
+
+[dependency-groups]
+dev = ["pytest>=8.4", "pytest-cov>=7.0", "pytest-timeout>=2.4", "ruff>=0.14", "mypy>=1.18", "deptry>=0.23", "vulture>=2.14"]
+
+[tool.pytest.ini_options]
+# Only tests/: the agent root also holds production modules named test_*.py (live-run harnesses).
+testpaths = ["tests"]
+timeout = 180  # a guard above the per-demo subprocess timeout (tests/test_demos.py)
+
+[tool.coverage.run]
+source = ["src", "main"]
+# The demos run in fresh interpreters (tests/test_demos.py); coverage follows them into subprocesses.
+patch = ["subprocess"]
+
+# --- CI quality gates (ci.yml `quality`; plan Phase 8, design section F) -----------------------------
+# A user-level ruff config never applies here: this table is the whole configuration.
+[tool.ruff]
+target-version = "py312"
+# Intentionally broken semgrep test fixtures, the fetched ratifyr/stacks checkout (agent/templates), local run data.
+extend-exclude = ["sandbox-image/semgrep/aidw-platform", "templates", "data", "agent-work"]
+
+[tool.ruff.lint]
+# The subset that passes today: pyflakes plus pycodestyle's error classes. It grows; the per-file list
+# below only shrinks (fix the file, delete its line).
+select = ["E4", "E7", "E9", "F"]
+# E741 (a variable named `l`) is a readability preference, not a defect.
+ignore = ["E741"]
+
+[tool.ruff.lint.per-file-ignores]
+# .env must load before any module that reads the environment is imported.
+"main.py" = ["E402"]
+# The shrinking list: unused imports (F401: some are kept for tests that patch the name here),
+# f-strings without placeholders (F541), unused or shadowing names (F841, F402, F811), a lambda
+# assignment (E731), `not x is y` (E714), and e2e_nodes' imports after its module constants (E402).
+"src/app_discovery.py" = ["E731", "F401"]
+"src/code_health_cache.py" = ["F401"]
+"src/e2e_nodes.py" = ["E402", "F401"]
+"src/fake_idp.py" = ["F401"]
+"src/gate_view.py" = ["E714"]
+"src/gates/ac_coverage_gate.py" = ["F401"]
+"src/gates/adversarial_gate.py" = ["F401"]
+"src/gates/diagram_gate.py" = ["F401"]
+"src/gates/diagram_render_checks.py" = ["F401"]
+"src/gates/remediation_gate.py" = ["F401"]
+"src/git_ops.py" = ["F401", "F541"]
+"src/graph.py" = ["F401"]
+"src/sessions_api.py" = ["F811"]
+"src/settings_view.py" = ["F401"]
+"src/spec_ledger.py" = ["F402"]
+"src/zap_report.py" = ["F541"]
+"test_e2e_scenarios.py" = ["F401", "F541"]
+"test_requirements_delta_e2e.py" = ["F841"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src", "main.py", "run_headless.py"]
+
+# Third-party packages without type information, and the sandbox's dependency-free leaf modules,
+# which the gates import by bare name inside the sandbox image (pipeline_layout lists them).
+[[tool.mypy.overrides]]
+module = [
+    "azure.*", "defusedxml", "defusedxml.*", "pyodbc", "yaml",
+    "failure_classification", "probe_schema", "sast_parsers", "suppression_checks", "test_quality_checks",
+    "text_truncate", "wireframe_linkage_checks", "write_scope_checks",
+]
+ignore_missing_imports = true
+
+# The shrinking list (design section F: per-module ignore_errors, no baseline file). Every module that
+# had a type error when the gate was introduced (2026-11-21, 99 of 157). Fix a module, delete its line;
+# a module not listed here must stay clean.
+[[tool.mypy.overrides]]
+module = [
+    "main",
+    "run_headless",
+    "src.a2ui_tools",
+    "src.ac_eval",
+    "src.access_matrix",
+    "src.access_policy",
+    "src.access_rules",
+    "src.agent_sweep",
+    "src.agents._check_model_diversity",
+    "src.app_config",
+    "src.app_discovery",
+    "src.chat_model",
+    "src.claude_chat_model",
+    "src.cli_agent_exec",
+    "src.code_health",
+    "src.config",
+    "src.config_harvest",
+    "src.config_inventory",
+    "src.copilot_chat_model",
+    "src.custom_agent_loader",
+    "src.db",
+    "src.db_bootstrap",
+    "src.deploy_drain",
+    "src.e2e_nodes",
+    "src.exit_criteria",
+    "src.exit_nodes",
+    "src.fake_idp",
+    "src.fixer_guard",
+    "src.full_read_checks",
+    "src.gate_view",
+    "src.gates.ac_coverage_gate",
+    "src.gates.ac_residue_checks",
+    "src.gates.adversarial_audit_checks",
+    "src.gates.adversarial_gate",
+    "src.gates.coverage_parsing",
+    "src.gates.design_static_checks",
+    "src.gates.design_tokens_gate",
+    "src.gates.diagram_gate",
+    "src.gates.diagram_render_checks",
+    "src.gates.ledger_sync_checks",
+    "src.gates.otel_signal_checks",
+    "src.gates.quick_scan",
+    "src.gates.remediation_evaluate_checks",
+    "src.gates.remediation_gate",
+    "src.gates.suppression_checks",
+    "src.gates.test_coverage_gate",
+    "src.gates.test_quality_checks",
+    "src.gates.wireframe_linkage_checks",
+    "src.gates.wireframe_testid_checks",
+    "src.gates.write_scope_gate",
+    "src.git_ops",
+    "src.graph",
+    "src.health_report",
+    "src.health_report_store",
+    "src.metrics_nodes",
+    "src.metrics_report",
+    "src.metrics_report_store",
+    "src.model_config",
+    "src.pipeline_layout",
+    "src.preflight_nodes",
+    "src.prod_boot",
+    "src.provenance",
+    "src.rebuild",
+    "src.repo_auth_settings",
+    "src.repo_design_settings",
+    "src.repo_files",
+    "src.repo_governance",
+    "src.repo_scan",
+    "src.repo_scan_policy",
+    "src.repo_test_config",
+    "src.repo_test_users",
+    "src.report_gate_nodes",
+    "src.report_inputs",
+    "src.report_scores",
+    "src.resume_regression_check",
+    "src.review_view",
+    "src.route_model",
+    "src.run_activity",
+    "src.run_event_store",
+    "src.run_event_stream",
+    "src.run_event_summary",
+    "src.sandbox.azure_aci",
+    "src.sandbox.factory",
+    "src.sandbox.local_docker",
+    "src.sarif",
+    "src.schemas",
+    "src.schemas_audit",
+    "src.schemas_codegen",
+    "src.schemas_exit",
+    "src.session_store",
+    "src.sessions_api",
+    "src.spec_ledger",
+    "src.stack_runner",
+    "src.test_hardening_nodes",
+    "src.test_inventory",
+    "src.test_results",
+    "src.verify_check_store",
+    "src.zap_plan",
+    "src.zap_report",
+]
+ignore_errors = true
+
+[tool.deptry]
+# The sandbox image's own scripts and fixtures, and the fetched ratifyr/stacks checkout, are not agent code.
+extend_exclude = ["sandbox-image", "templates", "data", "agent-work"]
+# The dependency-free leaf modules the gates import by bare name inside the sandbox image.
+known_first_party = [
+    "failure_classification", "probe_schema", "sast_parsers", "suppression_checks", "test_quality_checks",
+    "text_truncate", "wireframe_linkage_checks", "write_scope_checks",
+]
+
+[tool.deptry.package_module_name_map]
+azure-identity = "azure"
+
+[tool.deptry.per_rule_ignores]
+# DEP002: aiohttp is a security floor for a transitive dependency (no direct import); azure-identity is
+# the optional `azure` extra, imported lazily by db.py; pyjwt lost its last import when Phase 4 removed
+# the Entra assertion check (drop it from `dependencies` at the next lock bump, then this entry).
+DEP002 = ["aiohttp", "azure-identity", "pyjwt"]
+# DEP003: imported directly but installed through a direct dependency (ag-ui-langgraph brings ag_ui and
+# ag_ui_a2ui_toolkit, fastapi brings starlette, langgraph-checkpoint-sqlite brings aiosqlite, pydantic
+# brings typing_extensions). Declare them in pyproject at the next lock bump, then drop this line.
+DEP003 = ["ag_ui", "ag_ui_a2ui_toolkit", "aiosqlite", "starlette", "typing_extensions"]

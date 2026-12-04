@@ -1,0 +1,142 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Renovate is the only dependency updater here (no dependabot.yml; Dependabot alerts stay on). Latest stable only, with a 7-day cool-off. Patch and minor updates merge themselves once the required checks (docs/superpowers/measurements/2026-11-21-phase8-rulesets.md) are green; majors, SDKs and anything whose checksum must be updated by hand wait for a person (label needs-human).",
+  "extends": ["config:recommended", ":disableDependencyDashboard"],
+  "schedule": ["after 1am and before 5am"],
+  "timezone": "UTC",
+  "ignoreUnstable": true,
+  "minimumReleaseAge": "7 days",
+  "internalChecksFilter": "strict",
+  "labels": ["dependencies"],
+  "automergeType": "pr",
+  "platformAutomerge": false,
+  "packageRules": [
+    {
+      "description": "npm (package.json / package-lock.json) and the agent's Python dependencies (agent/pyproject.toml / agent/uv.lock): patch and minor merge on green checks.",
+      "matchManagers": ["npm", "pep621"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "automerge": true
+    },
+    {
+      "description": "GitHub Actions pinned by SHA with the version as a comment; patch, minor and digest updates merge on green checks.",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
+      "automerge": true,
+      "pinDigests": true
+    },
+    {
+      "description": "Base images and the compose SQL Server image are pinned by digest; digest, patch and minor updates merge on green checks.",
+      "matchManagers": ["dockerfile", "docker-compose"],
+      "matchUpdateTypes": ["digest", "pin", "pinDigest", "patch", "minor"],
+      "automerge": true,
+      "pinDigests": true
+    },
+    {
+      "description": "CI scanner versions in scripts/security-checks/versions.sh: patch and minor merge on green checks. Keep them equal to the sandbox Dockerfile's ARGs until Phase 5 moves those into a lock file.",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": ["scripts/security-checks/versions.sh"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "automerge": true
+    },
+    {
+      "description": "Tools whose sha256 sits next to the version (osv-scanner, syft) cannot be rehashed by Renovate: a person fills in the new checksum, and the checksum check fails the PR until then.",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["google/osv-scanner", "anchore/syft"],
+      "automerge": false,
+      "labels": ["dependencies", "needs-human"]
+    },
+    {
+      "description": "Agent CLIs and on-demand sandbox tools (agent/src/sandbox/tools.lock.json) carry per-architecture hashes and change what runs inside every sandbox: never automerged.",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": ["agent/src/sandbox/tools.lock.json"],
+      "automerge": false,
+      "labels": ["dependencies", "needs-human"]
+    },
+    {
+      "description": "ratifyr/stacks (agent/templates.lock.json) changes what is copied into generated repositories: a person reviews it.",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": ["agent/templates.lock.json"],
+      "automerge": false,
+      "labels": ["dependencies", "needs-human"]
+    },
+    {
+      "description": "codescan digest from ratifyr/images (.github/codescan.digest): the image is rebuilt daily with fresh vulnerability data, so the digest moves often; merges on green checks.",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": [".github/codescan.digest"],
+      "automerge": true
+    },
+    {
+      "description": "Tools the sandbox Dockerfile pins by version alone (npm and PyPI packages): patch and minor merge when ci.yml and the sandbox images job are green.",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": ["agent/sandbox-image/Dockerfile"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "automerge": true
+    },
+    {
+      "description": "Sandbox pins whose checksums move with the version (ZAP: ZAP_SHA256; Temurin JRE: ZAP_JRE_SHA256_AMD64/ARM64 plus license-policy.json's version-pinned openjdk and jrt-fs exceptions and their Temurin -sources URL). Renovate cannot compute them: a person updates the checksums and policy entries, and the build's checksum check fails the PR until then.",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": ["agent/sandbox-image/Dockerfile"],
+      "matchPackageNames": ["zaproxy/zaproxy", "java-jre"],
+      "automerge": false,
+      "labels": ["dependencies", "needs-human"]
+    },
+    {
+      "description": "ZAP's JRE stays on the Temurin LTS major the sandbox Dockerfile's ZAP_JRE_MAJOR names.",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["java-jre"],
+      "allowedVersions": "/^21\\./"
+    },
+    {
+      "description": "Majors wait for a person after L0 + L1 + L1.5.",
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "labels": ["dependencies", "needs-human"]
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "versions.sh: a `# renovate: datasource=... depName=...` comment above each *_VERSION line.",
+      "managerFilePatterns": ["/^scripts/security-checks/versions\\.sh$/"],
+      "matchStrings": ["# renovate: datasource=(?<datasource>[a-z-]+) depName=(?<depName>\\S+)(?: extractVersion=(?<extractVersion>\\S+))?\\n[A-Z0-9_]+_VERSION=\"(?<currentValue>[^\"]+)\""],
+      "versioningTemplate": "semver-coerced"
+    },
+    {
+      "customType": "regex",
+      "description": "versions.sh: the scanner images (*_IMAGE=\"name:tag\" or \"name:tag@sha256:...\").",
+      "managerFilePatterns": ["/^scripts/security-checks/versions\\.sh$/"],
+      "matchStrings": ["[A-Z0-9_]+_IMAGE=\"(?<depName>[^\":@]+):(?<currentValue>[^\"@]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\""],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "The codescan image digest dogfood runs (ghcr.io/ratifyr/codescan, following :latest).",
+      "managerFilePatterns": ["/^\\.github/codescan\\.digest$/"],
+      "matchStrings": ["^(?<currentDigest>sha256:[a-f0-9]{64})"],
+      "datasourceTemplate": "docker",
+      "depNameTemplate": "ghcr.io/ratifyr/codescan",
+      "currentValueTemplate": "latest"
+    },
+    {
+      "customType": "regex",
+      "description": "Agent CLIs and on-demand tools: each entry's npm package and version.",
+      "managerFilePatterns": ["/^agent/src/sandbox/tools\\.lock\\.json$/"],
+      "matchStrings": ["\"package\":\\s*\"(?<depName>[^\"]+)\",\\s*\"version\":\\s*\"(?<currentValue>[^\"]+)\""],
+      "datasourceTemplate": "npm"
+    },
+    {
+      "customType": "regex",
+      "description": "ratifyr/stacks: the tag and the commit it resolves to.",
+      "managerFilePatterns": ["/^agent/templates\\.lock\\.json$/"],
+      "matchStrings": ["\"ref\":\\s*\"(?<currentValue>[^\"]+)\",\\s*\"sha\":\\s*\"(?<currentDigest>[0-9a-f]{40})\""],
+      "datasourceTemplate": "github-tags",
+      "depNameTemplate": "ratifyr/stacks"
+    },
+    {
+      "customType": "regex",
+      "description": "The sandbox Dockerfile: a `# renovate: datasource=... depName=...` comment above each ARG *_VERSION pin.",
+      "managerFilePatterns": ["/^agent/sandbox-image/Dockerfile$/"],
+      "matchStrings": ["# renovate: datasource=(?<datasource>[a-z-]+) depName=(?<depName>\\S+)(?: extractVersion=(?<extractVersion>\\S+))?\\nARG [A-Z0-9_]+_VERSION=(?<currentValue>\\S+)"]
+    }
+  ]
+}

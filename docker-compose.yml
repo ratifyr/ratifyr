@@ -1,0 +1,153 @@
+# ratifyr self-host stack. Read SELF_HOSTING.md first: its first paragraph is the threat model.
+#
+#   sh scripts/selfhost-init.sh     # writes .env (random secrets); then fill in the values it lists
+#   docker compose up -d            # mssql -> migrate (one-shot) -> agent -> frontend
+#
+# Every ${VAR} below comes from .env (compose reads it on the host at `up`). A service receives only
+# the variables its `environment:` names -- the agent never sees MSSQL_SA_PASSWORD. Every service also
+# takes the vendor telemetry opt-outs from telemetry-optouts.env, the one list
+# (scripts/check-telemetry-env.mjs fails CI if a service drops it).
+name: ratifyr
+
+x-logging: &logging
+  driver: local # rotated by default (5 x 20 MB per container); json-file grows until the disk fills
+
+services:
+  mssql:
+    # SQL Server 2022, Express edition (free; 10 GB per database). Pinned by digest; Renovate bumps it.
+    image: mcr.microsoft.com/mssql/server:2022-latest@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f
+    restart: unless-stopped
+    environment:
+      # Microsoft's EULA (https://go.microsoft.com/fwlink/?linkid=857698) is yours to accept: set Y in .env.
+      ACCEPT_EULA: ${ACCEPT_EULA:?read the SQL Server EULA (SELF_HOSTING.md) and set ACCEPT_EULA=Y in .env}
+      MSSQL_PID: Express
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?run scripts/selfhost-init.sh}
+    env_file: [telemetry-optouts.env]
+    configs:
+      # SQL Server's usage and diagnostic data (CEIP) is on by default; Express allows turning it off.
+      - source: mssql-conf
+        target: /var/opt/mssql/mssql.conf
+    volumes:
+      - mssql-data:/var/opt/mssql
+    networks: [db]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -b -Q 'SELECT 1' -o /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    logging: *logging
+
+  migrate:
+    # One-shot: creates the database and the agent's own SQL login as sa, then applies migrations as
+    # that login (agent/src/db_bootstrap.py). With an agent running it applies only the additive
+    # migrations; SELF_HOSTING.md's upgrade stops the agent first so everything applies.
+    image: ${AIDW_AGENT_IMAGE:?set AIDW_AGENT_IMAGE in .env}
+    entrypoint: ["/app/.venv/bin/python", "-m", "src.db_bootstrap", "--apply"]
+    restart: "no"
+    depends_on:
+      mssql: {condition: service_healthy}
+    environment:
+      AIDW_SQL_AUTH: sql-login
+      AIDW_SQL_SERVER: mssql
+      AIDW_SQL_DATABASE: ${AIDW_SQL_DATABASE:-ratifyr}
+      AIDW_SQL_USER: ${AIDW_SQL_USER:-ratifyr}
+      AIDW_SQL_PASSWORD: ${AIDW_SQL_PASSWORD:?run scripts/selfhost-init.sh}
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?run scripts/selfhost-init.sh}
+    env_file: [telemetry-optouts.env]
+    networks: [db]
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+
+  agent:
+    image: ${AIDW_AGENT_IMAGE:?set AIDW_AGENT_IMAGE in .env}
+    restart: unless-stopped
+    depends_on:
+      # First start only: compose orders it. After a host reboot Docker restarts containers in any
+      # order, and the agent waits for the database itself (/healthz answers, other routes 503).
+      migrate: {condition: service_completed_successfully}
+    environment:
+      AIDW_SQL_AUTH: sql-login
+      AIDW_SQL_SERVER: mssql
+      AIDW_SQL_DATABASE: ${AIDW_SQL_DATABASE:-ratifyr}
+      AIDW_SQL_USER: ${AIDW_SQL_USER:-ratifyr}
+      AIDW_SQL_PASSWORD: ${AIDW_SQL_PASSWORD:?run scripts/selfhost-init.sh}
+      AIDW_CONFIG_SECRET_KEY: ${AIDW_CONFIG_SECRET_KEY:?run scripts/selfhost-init.sh}
+      AIDW_AGENT_SHARED_SECRET: ${AIDW_AGENT_SHARED_SECRET:?run scripts/selfhost-init.sh}
+      AUTH_GITHUB_ID: ${AUTH_GITHUB_ID:?register a GitHub App (SELF_HOSTING.md) and set AUTH_GITHUB_ID}
+      AUTH_GITHUB_SECRET: ${AUTH_GITHUB_SECRET:?register a GitHub App (SELF_HOSTING.md) and set AUTH_GITHUB_SECRET}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      SANDBOX_PROVIDER: local
+      AIDW_SANDBOX_IMAGE: ${AIDW_SANDBOX_IMAGE:-}
+      # Tracing (agent/src/telemetry.py): an OTLP endpoint sends spans and logs there; with none set the
+      # agent prints every span to its log unless OTEL_TRACES_EXPORTER=none (.env.selfhost.example's default).
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_TRACES_EXPORTER: ${OTEL_TRACES_EXPORTER:-}
+      HOME: /tmp
+    env_file: [telemetry-optouts.env]
+    volumes:
+      # Sandboxes are sibling containers on the host's Docker daemon: holding this socket is root on
+      # the host. That is the boundary SELF_HOSTING.md's first paragraph describes.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - agent-data:/app/data # checkpoint database, run locks, heartbeats
+    group_add: ["${DOCKER_GID:?run scripts/selfhost-init.sh (it detects the Docker socket group)}"]
+    networks: [default, db] # 8123 is not published: only the frontend reaches it
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+      - /app/agent-work:uid=10001,gid=10001,mode=0700
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+
+  frontend:
+    image: ${AIDW_FRONTEND_IMAGE:?set AIDW_FRONTEND_IMAGE in .env}
+    restart: unless-stopped
+    depends_on: [agent]
+    ports:
+      # Loopback unless you terminate TLS in front of it: set FRONTEND_BIND=0.0.0.0 only together
+      # with an https:// AUTH_URL. The frontend refuses to start on a plain-http AUTH_URL that is not
+      # loopback, because the GitHub callback and the session cookie would cross the network in clear.
+      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-3000}:3000"
+    environment:
+      AUTH_URL: ${AUTH_URL:-http://localhost:3000}
+      AUTH_SECRET: ${AUTH_SECRET:?run scripts/selfhost-init.sh}
+      AUTH_GITHUB_ID: ${AUTH_GITHUB_ID:?register a GitHub App (SELF_HOSTING.md) and set AUTH_GITHUB_ID}
+      AUTH_GITHUB_SECRET: ${AUTH_GITHUB_SECRET:?register a GitHub App (SELF_HOSTING.md) and set AUTH_GITHUB_SECRET}
+      AUTH_GITHUB_ENTERPRISE_URL: ${AUTH_GITHUB_ENTERPRISE_URL:-}
+      AIDW_ALLOWED_GITHUB_ORGS: ${AIDW_ALLOWED_GITHUB_ORGS:-}
+      AIDW_ALLOWED_GITHUB_LOGINS: ${AIDW_ALLOWED_GITHUB_LOGINS:-}
+      AIDW_ADMIN_GITHUB_LOGINS: ${AIDW_ADMIN_GITHUB_LOGINS:-}
+      AIDW_ADMIN_GITHUB_ORG: ${AIDW_ADMIN_GITHUB_ORG:-}
+      AIDW_AGENT_SHARED_SECRET: ${AIDW_AGENT_SHARED_SECRET:?run scripts/selfhost-init.sh}
+      AGENT_URL: http://agent:8123/
+    env_file: [telemetry-optouts.env]
+    networks: [default]
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+      - /app/.next/cache:uid=10001,gid=10001,mode=0700
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+
+configs:
+  mssql-conf:
+    content: |
+      [telemetry]
+      customerfeedback = false
+
+volumes:
+  mssql-data: # the database: back it up together with AIDW_CONFIG_SECRET_KEY (SELF_HOSTING.md)
+  agent-data:
+
+networks:
+  default:
+  db:
+    internal: true # no route out: only migrate and the agent reach SQL Server

@@ -1,0 +1,30 @@
+# The repository's labels. release-drafter reads the first seven; Renovate applies `dependencies` and
+# `needs-human`. Create them once the repository exists (docs/superpowers/measurements/
+# 2026-11-21-phase8-rulesets.md has the gh commands).
+- name: breaking
+  color: "b60205"
+  description: Changes behavior or configuration incompatibly (major version)
+- name: security
+  color: "d93f0b"
+  description: Fixes a vulnerability or hardens a security control
+- name: feature
+  color: "0e8a16"
+  description: New capability (minor version)
+- name: fix
+  color: "1d76db"
+  description: Bug fix (patch version)
+- name: docs
+  color: "c5def5"
+  description: Documentation only
+- name: dependencies
+  color: "0366d6"
+  description: Dependency or tool update (Renovate)
+- name: skip-changelog
+  color: "ededed"
+  description: Left out of the release notes
+- name: needs-human
+  color: "fbca04"
+  description: Renovate update a person must review (majors, SDKs, checksums)
+- name: automerge-candidate
+  color: "c2e0c6"
+  description: tools.lock.json refresh with every hash verified, no major and no license change

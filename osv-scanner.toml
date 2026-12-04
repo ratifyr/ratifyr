@@ -1,0 +1,7 @@
+# ci.yml `oss` passes this file to osv-scanner. Each entry is a documented exception listed in
+# SECURITY.md, with an expiry of at most 90 days; renew it only after re-checking the upstream fix.
+
+[[IgnoredVulns]]
+id = "GHSA-mrhx-c7xc-m3w5"
+ignoreUntil = 2027-02-19T00:00:00Z
+reason = "zod 3.x (CVE-2023-54404): the fix needs zod 4.6.6 or later and CopilotKit still requires zod ^3.25. Vendor-blocked, listed in SECURITY.md; re-checked at every release."

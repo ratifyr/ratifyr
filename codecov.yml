@@ -1,0 +1,14 @@
+# Coverage flags uploaded by ci.yml's tests job: agent (pytest over the _demo self-checks) and
+# frontend (vitest). Informational until the Phase 8 floors are set.
+coverage:
+  status:
+    project:
+      default:
+        informational: true
+flags:
+  agent:
+    paths:
+      - agent/
+  frontend:
+    paths:
+      - src/

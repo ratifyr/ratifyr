@@ -1,0 +1,375 @@
+{
+  "version": 1,
+  "scopes": [
+    {
+      "tool": "bandit",
+      "rule_id": "B105",
+      "paths": [
+        "agent/main.py",
+        "agent/run_headless.py",
+        "agent/src"
+      ],
+      "reason": "Flags string literals near password/secret/token words. Here they are secret NAMES, config flags and placeholder tokens in self-checks; real secrets are gitleaks' job, which a scope never touches."
+    },
+    {
+      "tool": "bandit",
+      "rule_id": "B106",
+      "paths": [
+        "agent/src/chat_model.py",
+        "agent/src/db.py",
+        "agent/src/git_ops.py",
+        "agent/src/github_tokens.py",
+        "agent/src/graph.py",
+        "agent/src/health_report.py",
+        "agent/src/org_settings.py",
+        "agent/src/rebuild.py",
+        "agent/src/sandbox/azure_aci.py",
+        "agent/src/sandbox/local_docker.py",
+        "agent/src/sessions_api.py"
+      ],
+      "reason": "Flags keyword arguments named *token*/*secret*. Here they pass vault secret NAMES or empty/placeholder tokens in self-checks, never a credential value; gitleaks covers real secrets."
+    },
+    {
+      "tool": "bandit",
+      "rule_id": "B603",
+      "paths": [
+        "agent/src/agent_sweep.py",
+        "agent/src/code_health.py",
+        "agent/src/e2e_nodes.py",
+        "agent/src/fixer_guard.py",
+        "agent/src/gates/ac_coverage_gate.py",
+        "agent/src/gates/design_static_checks.py",
+        "agent/src/gates/design_tokens_gate.py",
+        "agent/src/gates/diagram_render_checks.py",
+        "agent/src/git_ops.py",
+        "agent/src/metrics_nodes.py",
+        "agent/src/metrics_report.py",
+        "agent/src/repo_scan.py",
+        "agent/src/report_gate_nodes.py",
+        "agent/src/run_activity.py",
+        "agent/src/run_lock.py",
+        "agent/src/sandbox/azure_aci.py",
+        "agent/src/sandbox_env.py",
+        "agent/test_e2e_scenarios.py",
+        "agent/test_requirements_delta_e2e.py"
+      ],
+      "reason": "subprocess without a shell: the agent runs git, docker and scanners by design, always as argv lists. The ban on shell=True (B602) stays active."
+    },
+    {
+      "tool": "bandit",
+      "rule_id": "B603",
+      "paths": [
+        "agent/src/provenance.py",
+        "agent/tests/test_demos.py",
+        "scripts/tools-lock-refresh.py"
+      ],
+      "reason": "Addendum 3 (2026-11-22): subprocess without a shell: the agent runs git, docker and scanners by design, always as argv lists. The ban on shell=True (B602) stays active."
+    },
+    {
+      "tool": "bandit",
+      "rule_id": "B404",
+      "paths": [
+        "agent/src/agent_sweep.py",
+        "agent/src/code_health.py",
+        "agent/src/e2e_nodes.py",
+        "agent/src/fixer_guard.py",
+        "agent/src/gates/ac_coverage_gate.py",
+        "agent/src/gates/design_static_checks.py",
+        "agent/src/gates/design_tokens_gate.py",
+        "agent/src/gates/diagram_render_checks.py",
+        "agent/src/git_ops.py",
+        "agent/src/metrics_nodes.py",
+        "agent/src/metrics_report.py",
+        "agent/src/repo_scan.py",
+        "agent/src/report_gate_nodes.py",
+        "agent/src/run_activity.py",
+        "agent/src/run_lock.py",
+        "agent/src/sandbox/azure_aci.py",
+        "agent/src/sandbox_env.py",
+        "agent/test_e2e_scenarios.py",
+        "agent/test_requirements_delta_e2e.py"
+      ],
+      "reason": "Flags any import of subprocess. Running tools is what the agent does; every call site is an argv list, and B602 (shell=True) stays active."
+    },
+    {
+      "tool": "bandit",
+      "rule_id": "B404",
+      "paths": [
+        "agent/src/provenance.py",
+        "agent/tests/test_demos.py",
+        "scripts/tools-lock-refresh.py"
+      ],
+      "reason": "Addendum 3 (2026-11-22): Flags any import of subprocess. Running tools is what the agent does; every call site is an argv list, and B602 (shell=True) stays active."
+    },
+    {
+      "tool": "bandit",
+      "rule_id": "B607",
+      "paths": [
+        "agent/src/code_health.py",
+        "agent/src/fixer_guard.py",
+        "agent/src/gates/design_static_checks.py",
+        "agent/src/gates/design_tokens_gate.py",
+        "agent/src/git_ops.py",
+        "agent/src/report_gate_nodes.py",
+        "agent/src/run_lock.py",
+        "agent/test_e2e_scenarios.py",
+        "agent/test_requirements_delta_e2e.py"
+      ],
+      "reason": "Partial executable paths (git, docker, flock) resolve on the PATH of the agent host or the sandbox image, both platform-controlled; no user-writable PATH entry precedes them."
+    },
+    {
+      "tool": "bandit",
+      "rule_id": "B608",
+      "paths": [
+        "agent/src/code_health_cache.py",
+        "agent/src/config_secrets.py",
+        "agent/src/health_report_store.py",
+        "agent/src/repo_auth_settings.py",
+        "agent/src/run_event_store.py",
+        "agent/src/session_store.py",
+        "agent/src/verify_check_store.py"
+      ],
+      "reason": "SQL text built with f-strings: every interpolation is a module constant (column lists, key clauses) or an allowlist-checked column name; all values are bound as ? parameters."
+    },
+    {
+      "tool": "bandit",
+      "rule_id": "B108",
+      "paths": [
+        "agent/src/claude_chat_model.py",
+        "agent/src/code_health.py",
+        "agent/src/repo_scan.py",
+        "agent/src/sandbox/provider.py",
+        "agent/src/sandbox/scan_data.py",
+        "agent/src/tree_build_lock.py"
+      ],
+      "reason": "/tmp literals: inputs to self-checks that assert /tmp is REFUSED, and one lock file inside the per-session sandbox owned by its only user. Platform exec refuses /tmp (provider R2)."
+    },
+    {
+      "tool": "bandit",
+      "rule_id": "B104",
+      "paths": [
+        "agent/main.py",
+        "agent/src/gates/auth_gate.py"
+      ],
+      "reason": "0.0.0.0 is the agent's listen address inside its own container (published only to the frontend), plus a loopback-host list in the auth gate; neither exposes a host interface."
+    },
+    {
+      "tool": "bandit",
+      "rule_id": "B102",
+      "paths": [
+        "agent/src/agent_sweep.py",
+        "agent/src/cli_agent_exec.py"
+      ],
+      "reason": "exec() of the module's own constant script (the turn watchdog, the sweep's kill script), compiled from a literal in the same file; no input reaches it."
+    },
+    {
+      "tool": "bandit",
+      "rule_id": "B604",
+      "paths": [
+        "agent/src/graph.py"
+      ],
+      "reason": "Flags any call with a keyword named shell=. Here it is a parameter of the platform's own prompt builder (policy_segments), not a subprocess call."
+    },
+    {
+      "tool": "semgrep",
+      "rule_id": "opt.aidw.semgrep-rules.malicious-code-ruleset.*",
+      "paths": [
+        "agent/main.py",
+        "agent/run_headless.py",
+        "agent/sandbox-image/playwright",
+        "agent/src/access_matrix.py",
+        "agent/src/agent_sweep.py",
+        "agent/src/cli_agent_exec.py",
+        "agent/src/code_health.py",
+        "agent/src/config.py",
+        "agent/src/db_migrate.py",
+        "agent/src/fake_idp.py",
+        "agent/src/gates",
+        "agent/src/health_report.py",
+        "agent/src/sandbox",
+        "agent/src/schemas_exit.py",
+        "src/components/AppShell.tsx"
+      ],
+      "reason": "Malware heuristics meant for third-party packages (dynamic exec, obfuscation). On this first-party agent they fire on its own process execution and introspection, reviewed line by line."
+    },
+    {
+      "tool": "semgrep",
+      "rule_id": "opt.aidw.semgrep-rules.malicious-code-ruleset.*",
+      "paths": [
+        "agent/src/access_rules.py",
+        "agent/src/config_inventory.py",
+        "agent/src/e2e_nodes.py",
+        "agent/src/exit_nodes.py",
+        "agent/src/graph.py",
+        "agent/src/preflight_nodes.py",
+        "agent/src/provenance.py",
+        "agent/src/repo_scan.py",
+        "agent/src/spec_ledger.py",
+        "scripts/release-sources.py",
+        "scripts/telemetry_egress.py"
+      ],
+      "reason": "Addendum 2026-11-21: the same malware heuristics on module introspection (globals()) in _demo self-checks and one boot-time stage check, and on the platform's own python3 -c command strings; reviewed line by line."
+    },
+    {
+      "tool": "eslint-security",
+      "rule_id": "security/detect-non-literal-fs-filename",
+      "paths": [
+        "agent/sandbox-image/hooks",
+        "agent/sandbox-image/playwright",
+        "scripts/check-design-system.mjs",
+        "scripts/check-no-stage-literals.mjs",
+        "scripts/check-public-tree.mjs",
+        "scripts/check-scan-policy.mjs",
+        "scripts/check-telemetry-env.mjs",
+        "scripts/generate-og-image.mjs",
+        "scripts/lib/source-files.mjs",
+        "scripts/license-policy.mjs",
+        "scripts/license-policy.test.mjs",
+        "src/app/layout.test.ts",
+        "src/lib/route-title.test.ts"
+      ],
+      "reason": "Stop hooks, the Playwright harness and CI scripts read and write workspace files at computed paths by design; the paths come from the repo tree or hook input, never a network request."
+    },
+    {
+      "tool": "eslint-security",
+      "rule_id": "security/detect-object-injection",
+      "paths": [
+        "agent/sandbox-image/hooks",
+        "agent/sandbox-image/playwright",
+        "scripts/check-design-system.mjs",
+        "src/app/(boxed)",
+        "src/app/api",
+        "src/components/A2UISurfaceView.tsx",
+        "src/components/AppShell.tsx",
+        "src/components/BuildView.tsx",
+        "src/components/CodeGenModePicker.tsx",
+        "src/components/ContainerStatus.tsx",
+        "src/components/DesignMdPreview.tsx",
+        "src/components/GateButton.tsx",
+        "src/components/HealthRing.tsx",
+        "src/components/MetricsBar.tsx",
+        "src/components/RecoveryPanel.tsx",
+        "src/components/SessionOverview.tsx",
+        "src/instrumentation.ts",
+        "src/lib/pipeline.tsx",
+        "src/lib/workflow-types.ts"
+      ],
+      "reason": "Flags every computed property read. Here they are typed lookup maps (server tone to class, label tables) that AGENTS.md mandates, keyed by typed unions or the map's own keys."
+    },
+    {
+      "tool": "eslint-security",
+      "rule_id": "sonarjs/no-os-command-from-path",
+      "paths": [
+        "agent/sandbox-image/hooks",
+        "scripts/check-design-system.mjs",
+        "scripts/check-public-tree.mjs",
+        "scripts/license-policy.test.mjs"
+      ],
+      "reason": "Hooks and CI scripts spawn git, node and python3 from the PATH of the sandbox image or CI runner, both root-controlled; nothing user-writable precedes them."
+    },
+    {
+      "tool": "eslint-security",
+      "rule_id": "security/detect-non-literal-regexp",
+      "paths": [
+        "agent/sandbox-image/hooks/stop-hook-final-json.test.mjs",
+        "agent/sandbox-image/playwright/aidw.config.mts",
+        "scripts/check-no-stage-literals.mjs",
+        "scripts/generate-og-image.mjs"
+      ],
+      "reason": "Regexes built from regex-escaped constants (stage keys, a path in a test) or validated persona slugs from the run's own config; no untrusted text reaches RegExp()."
+    },
+    {
+      "tool": "eslint-security",
+      "rule_id": "sonarjs/publicly-writable-directories",
+      "paths": [
+        "agent/sandbox-image/hooks/check-coverage-stop.mjs",
+        "agent/sandbox-image/hooks/check-coverage-stop.test.mjs",
+        "agent/sandbox-image/hooks/renudge.test.mjs"
+      ],
+      "reason": "The tree-build lock lives in /tmp of the per-session sandbox, owned by its only user; the tests touch TMP only to save and restore environment variables."
+    },
+    {
+      "tool": "eslint-security",
+      "rule_id": "security/detect-unsafe-regex",
+      "paths": [
+        "scripts/check-design-system.mjs"
+      ],
+      "reason": "CI-only design-system checker: it scans this repository's own source files in CI and never sees untrusted input."
+    },
+    {
+      "tool": "eslint-security",
+      "rule_id": "sonarjs/super-linear-regex",
+      "paths": [
+        "scripts/check-design-system.mjs"
+      ],
+      "reason": "CI-only design-system checker: it scans this repository's own source files in CI and never sees untrusted input."
+    },
+    {
+      "tool": "eslint-security",
+      "rule_id": "sonarjs/no-hardcoded-secrets",
+      "paths": [
+        "agent/sandbox-image/playwright/aidw.ui-probe.test.mjs"
+      ],
+      "reason": "A test fixture string of CSS custom properties (colour tokens), not a credential."
+    },
+    {
+      "tool": "eslint-security",
+      "rule_id": "sonarjs/no-clear-text-protocols",
+      "paths": [
+        "agent/sandbox-image/playwright/aidw.ui-probe.test.mjs",
+        "src/lib/auth-url.test.ts"
+      ],
+      "reason": "new URL(path, 'http://x') only supplies a base to parse a relative request path in a test; no request is made."
+    },
+    {
+      "tool": "eslint-security",
+      "rule_id": "sonarjs/parameterized-tests",
+      "paths": [
+        "agent/sandbox-image/playwright/selftest/fixture/roles.spec.ts"
+      ],
+      "reason": "A Playwright fixture spec the selftest runs to prove tag-based persona routing; its shape is the input under test."
+    },
+    {
+      "tool": "bandit",
+      "rule_id": "B311",
+      "paths": [
+        "agent/src/metrics_report.py"
+      ],
+      "reason": "A seeded random.Random(7) shuffles fixture rows in a self-check to prove report output is order-independent; nothing security-relevant is random."
+    },
+    {
+      "tool": "bandit",
+      "rule_id": "B112",
+      "paths": [
+        "agent/src/structured_output.py"
+      ],
+      "reason": "The structured-output parser tries each candidate reply and skips one that fails validation, by design and commented; any reject means 'not this one'."
+    },
+    {
+      "tool": "checkov",
+      "rule_id": "CKV2_DOCKER_1",
+      "paths": [
+        "agent/sandbox-image/Dockerfile"
+      ],
+      "reason": "The sandbox runs agent commands through a root-owned sudo launcher by design (design D12); the host-side exec broker that removes sudo is a scheduled post-0.1.0 program."
+    },
+    {
+      "tool": "checkov",
+      "rule_id": "CKV_DOCKER_7",
+      "paths": [
+        "Dockerfile",
+        "agent/Dockerfile",
+        "agent/sandbox-image/Dockerfile"
+      ],
+      "reason": "Addendum 2 (2026-11-22): checkov cannot resolve an ARG in FROM, so it reports every base as unpinned. Each ARG default is pinned by digest, and release.yml fails while a digest is the all-zero placeholder."
+    },
+    {
+      "tool": "checkov",
+      "rule_id": "CKV_GHA_7",
+      "paths": [
+        ".github/workflows/revoke.yml"
+      ],
+      "reason": "Addendum 3 (2026-11-22): revoke.yml builds nothing; its dispatch inputs are its purpose, reach the job only through env (never run:), and it runs from main in the reviewer-gated revoke environment."
+    }
+  ]
+}

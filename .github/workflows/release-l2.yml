@@ -1,0 +1,126 @@
+# L2 for a release candidate (design §U): the whole pipeline, headless, on the candidate sandbox
+# image, for one Node stack and one .NET stack; both must reach merge-ready (run_headless.py exit 0)
+# before release.yml promotes anything. Called by release.yml only.
+#
+# The self-hosted runner (labels: self-hosted, linux, x64, ratifyr-l2) is the owner's machine: Docker
+# with room for the sandbox, and in its own environment the agent's database settings
+# (AIDW_SQL_*), AIDW_CONFIG_SECRET_KEY and the model credential the runs use. Repository variables
+# L2_NODE_REPO and L2_DOTNET_REPO name the two owner/repo the runs push to (each its own repository,
+# since a run refuses while another ticket is open on its repository); secret E2E_GITHUB_TOKEN is a
+# token with contents and pull-request write on both. A run is hours long and costs real model spend:
+# one retry, then a human owns it (docs/RELEASE-POLICY.md).
+name: release-l2
+
+on:
+  workflow_call:
+    inputs:
+      sandbox_image:
+        description: the candidate sandbox image, by digest
+        required: true
+        type: string
+
+permissions: {}
+
+# Vendor telemetry and update checks off on the runner too (telemetry-optouts.env;
+# scripts/check-telemetry-env.mjs keeps this block equal to the list).
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
+  COPILOTKIT_TELEMETRY_DISABLED: "true"
+  npm_config_update_notifier: "false"
+  npm_config_fund: "false"
+  YARN_ENABLE_TELEMETRY: "0"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  DOCKER_CLI_HINTS: "false"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+  POWERSHELL_TELEMETRY_OPTOUT: "1"
+  POWERSHELL_UPDATECHECK: "Off"
+  NG_CLI_ANALYTICS: "false"
+  FUNCTIONS_CORE_TOOLS_TELEMETRY_OPTOUT: "1"
+  AZURE_CORE_COLLECT_TELEMETRY: "false"
+  AZURE_CORE_SURVEY_MESSAGE: "false"
+  GH_NO_UPDATE_NOTIFIER: "1"
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+  DISABLE_TELEMETRY: "1"
+  DISABLE_ERROR_REPORTING: "1"
+  DISABLE_AUTOUPDATER: "1"
+  DISABLE_BUG_COMMAND: "1"
+  RTK_TELEMETRY_DISABLED: "1"
+  SEMGREP_SEND_METRICS: "off"
+  SEMGREP_ENABLE_VERSION_CHECK: "0"
+  DOTNET_SDK_VULNERABILITY_CHECK_DISABLE: "true"
+  TRIVY_SKIP_VERSION_CHECK: "true"
+  GRYPE_CHECK_FOR_APP_UPDATE: "false"
+  SYFT_CHECK_FOR_APP_UPDATE: "false"
+  MISE_DISABLE_UPDATE_WARNING: "1"
+  NUXT_TELEMETRY_DISABLED: "1"
+  ASTRO_TELEMETRY_DISABLED: "1"
+  TURBO_TELEMETRY_DISABLED: "1"
+  STORYBOOK_DISABLE_TELEMETRY: "1"
+  GATSBY_TELEMETRY_DISABLED: "1"
+  CHECKPOINT_DISABLE: "1"
+  EXPO_NO_TELEMETRY: "1"
+  VERCEL_TELEMETRY_DISABLED: "1"
+  WRANGLER_SEND_METRICS: "false"
+  NETLIFY_TELEMETRY_DISABLED: "1"
+  DENO_NO_UPDATE_CHECK: "1"
+  DO_NOT_TRACK: "1"
+  SAM_CLI_TELEMETRY: "0"
+  CLOUDSDK_CORE_DISABLE_USAGE_REPORTING: "true"
+  PULUMI_SKIP_UPDATE_CHECK: "true"
+  STRIPE_CLI_TELEMETRY_OPTOUT: "1"
+  K6_NO_USAGE_REPORT: "true"
+
+jobs:
+  headless:
+    runs-on: [self-hosted, linux, x64, ratifyr-l2]
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - stack: nextjs-fastapi
+            repo_var: L2_NODE_REPO
+          - stack: blazor-dotnet
+            repo_var: L2_DOTNET_REPO
+    env:
+      AIDW_SANDBOX_IMAGE: ${{ inputs.sandbox_image }}
+      E2E_GITHUB_TOKEN: ${{ secrets.E2E_GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.E2E_GITHUB_TOKEN }}
+      L2_REPO: ${{ vars[matrix.repo_var] }}
+      REPO_VAR: ${{ matrix.repo_var }}
+      STACK: ${{ matrix.stack }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: the target repository is configured and clean
+        run: |
+          [ -n "$L2_REPO" ] || { echo "::error::set the repository variable $REPO_VAR to the owner/repo this L2 run may push to"; exit 1; }
+          [ -n "$E2E_GITHUB_TOKEN" ] || { echo "::error::the E2E_GITHUB_TOKEN secret is not set"; exit 1; }
+          # A run refuses while another ticket is open on its repository: close what an earlier run left.
+          gh pr list --repo "$L2_REPO" --state open --json number --jq '.[].number' |
+            xargs -r -n1 gh pr close --repo "$L2_REPO" --delete-branch
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: docker pull --quiet "$AIDW_SANDBOX_IMAGE"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: agent and its stacks checkout
+        working-directory: agent
+        run: |
+          uv sync --frozen
+          sh fetch-templates.sh
+      - name: headless run to merge-ready
+        working-directory: agent
+        run: >-
+          uv run python run_headless.py "${L2_REPO%%/*}" "${L2_REPO##*/}" main
+          --requirements-file ../.github/l2/requirements.md --greenfield-stack "$STACK" --discard-sandbox

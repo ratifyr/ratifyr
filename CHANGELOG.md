@@ -1,0 +1,115 @@
+# Changelog
+
+All notable changes to ratifyr are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[docs/RELEASE-POLICY.md](docs/RELEASE-POLICY.md).
+
+## [Unreleased]
+
+### Added
+
+- Self-hosting with Docker Compose: the web app, the agent, SQL Server Express and a one-shot
+  migration service, with `scripts/selfhost-init.sh` and [SELF_HOSTING.md](SELF_HOSTING.md). The
+  frontend binds to loopback and refuses a plain-http public `AUTH_URL`.
+- The agent boots without a ready database: `/healthz` answers at once and other routes return 503
+  until the database connects.
+- SQL login connection mode beside Azure SQL tokens and local trusted connections.
+- Per-repository scan policy: admin-declared rule scopes the Code Health score does not count,
+  listed with counts and reasons in every Metrics Report and the Quality tab. A scope never hides a
+  secret or a critical finding.
+- Test harness: pytest runs every agent module's `_demo()` self-check; vitest, `node:test` and a
+  Playwright smoke cover the web app; coverage goes to Codecov.
+- Guards: every shipped tool opted out of vendor telemetry (`telemetry-optouts.env`, checked in CI),
+  a license policy over the production SBOM, generated third-party notices, and a public-tree check
+  for private values.
+- Setting `AIDW_SEMGREP_RULE_TIMEOUT_SECONDS`.
+- Provenance record: every run appends signed lines to `.ai-dev-workflow/provenance.jsonl` in the
+  repository, anchored in `AGENTS.md`, a commit trailer and the Metrics Report. It holds no email,
+  user id, licensee name or prompt text, and is never sent anywhere.
+  `python -m src.provenance verify <repo>` checks it.
+- License token: an offline-verified Ed25519 token in `AIDW_LICENSE_ID`. A build released on or
+  before the token's `expires` date stays licensed. There is no online check.
+- Evaluation mode: without a valid license, every page shows a banner, and the pull request, the
+  report footer and the provenance record state it.
+- Declared free use: `AIDW_LICENSE_FREE_USE` (`personal`, `non-profit` or `open-source`, an Org
+  Setting) records the free use LICENSE grants a deployment without a token. It replaces the
+  evaluation banner, the footer and reports name it, and provenance records `free:<basis>`, so the
+  record tells free production use apart from evaluation. A valid license token always wins.
+- Seat use: Org Settings shows the seats used this month against the licensed seats, and admins
+  can export the monthly history. Going over is a warning, never a block.
+- Claude Code CLI and Azure Functions Core Tools are installed on demand: the host downloads each
+  once, checks it against `agent/src/sandbox/tools.lock.json`, and mounts it read-only into
+  sessions. A weekly workflow proposes version bumps and refuses one whose hash or signature fails.
+- Vulnerability data refreshes at session start into a read-only volume
+  (`AIDW_SCAN_DATA_REFRESH_MAX_AGE_HOURS`, 0 = never); the Quality tab warns when it is older than
+  `AIDW_SCAN_DATA_MAX_AGE_DAYS`, and the Metrics Report states its date. An offline host unpacks
+  the copy built into the image.
+- The sandbox bakes two majors of each runtime (.NET 11 and 10, Node 26 and 24, Python 3.15 and
+  3.14); `bootstrap.sh` follows a repository's `global.json`, `.nvmrc`/`.node-version`,
+  `package.json` `engines`, `.python-version` and `requires-python`, installing others on demand.
+- Stacks come from the MIT `ratifyr/stacks` repository (`AIDW_TEMPLATES_DIR`); a stack may name
+  the runtimes it needs.
+- Every image carries `/licenses/LICENSE` and a notices file generated from its own contents, and
+  every release publishes the corresponding source of its copyleft components.
+
+### Changed
+
+- License: ratifyr is now under the Business Source License 1.1 (`BUSL-1.1`), not MIT. Evaluation
+  and non-production use are free for anyone; individuals, non-profit organizations, government
+  institutions and OSI-licensed public projects also get free production use; a for-profit needs a
+  commercial license once generated code or reports go into production. Each version becomes
+  available under the Apache License 2.0 four years after it is first publicly distributed. The
+  evaluation banner now says who needs a license instead of forbidding deployment. New: [NOTICE](NOTICE),
+  [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md), [TRADEMARKS.md](TRADEMARKS.md), and the
+  individual and entity contributor license agreements in [docs/legal/](docs/legal/).
+- Sign-in is GitHub only, through a GitHub App. It is open to any GitHub account unless
+  `AIDW_ALLOWED_GITHUB_ORGS` or `AIDW_ALLOWED_GITHUB_LOGINS` is set, and the server warns at every
+  start while it is open.
+- Runtime secrets (the organization's model credential and each user's GitHub tokens) are AES-GCM
+  rows in the database, sealed with `AIDW_CONFIG_SECRET_KEY`. The product no longer reads Azure Key
+  Vault.
+- The agent refreshes GitHub user tokens before they expire, for long and headless runs.
+- eslint-plugin-sonarjs code-smell rules grade as maintainability instead of security.
+- Code Health measures C# duplication. jscpd was asked for a format it does not know, so .NET code
+  was never checked for duplication; a .NET repository's duplication score may now drop.
+- Sandbox image reduced from 13.6 GB to 10.6 GB.
+- Sandbox images from a registry must be pinned by digest; local image names are never pulled.
+- `AIDW_SANDBOX_IMAGE` and `AIDW_TEMPLATES_DIR` are environment-only: Org Settings can no longer
+  change which image or templates a session uses.
+- Agent and frontend images rebuilt on minimal chiselled Ubuntu bases (about 250 MB each); the
+  sandbox is about 6.6 GB unpacked, with OWASP ZAP pinned to 2.17.0.
+- Image names are `ratifyr-frontend`, `ratifyr-agent` and `ratifyr-sandbox`.
+- The app uses a bundled Noto Sans and builds without network access to Google Fonts.
+
+### Removed
+
+- The Entra ID sign-in provider and App Roles.
+- The Claude subscription-token credential. A pasted subscription token is refused; use an
+  Anthropic API key.
+
+### Fixed
+
+- Every route sets a page title; tables use tabular figures; every control meets a 24 px target
+  size; status changes are announced to screen readers.
+- Self-hosting: `scripts/selfhost-init.sh` works before a release and with self-built images, and
+  tracing no longer prints every span to the agent's log by default.
+- Code Health scores no longer vary between runs of the same commit: semgrep runs with a fixed
+  per-rule timeout and never skips the rest of a file after a timeout.
+
+### Security
+
+- Admins and allowlist entries can match the immutable GitHub id (`id:<number>`); bare logins
+  still match and trigger a warning at every start.
+- Access is re-checked after sign-in: the admin and allowlist rules on every request, organization
+  membership at token refresh and at least every 15 minutes.
+- A cached organization result is honoured for at most 30 minutes during a GitHub outage.
+- Sandbox hardening: setuid and setgid bits stripped except `sudo`, all capabilities dropped but
+  four, and a seccomp profile.
+- Dependencies updated, clearing 153 known vulnerabilities. One advisory remains open, zod 3.x,
+  as the vendor-blocked exception described in [SECURITY.md](SECURITY.md).
+- Complexity, duplication and static-analysis findings fixed across the codebase.
+- The final branch check before a pull request accepts only the platform's own provenance line
+  in `AGENTS.md`, not any edit to it.
+- Super-linear regular expressions rewritten; downloads in release tooling are https-only.
+- Vendor telemetry and update checks off for semgrep and the .NET SDK's vulnerability check too;
+  a release-time network capture proves no image contacts a telemetry host.

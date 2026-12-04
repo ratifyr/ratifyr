@@ -1,0 +1,55 @@
+name: Agent demo self-checks
+description: >
+  uv sync, whole-tree compileall syntax gate, and the repo's _demo() self-check convention for
+  agent/src -- shared by ci.yml's agent job and deploy.yml's defense-in-depth re-run of the same
+  checks, so the SKIP list and loop only need to be kept in sync in one place.
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+    # The ratifyr/stacks templates at the lock's sha (agent/templates): the agent's demos and its
+    # startup check read them.
+    - run: sh fetch-templates.sh
+      shell: bash
+      working-directory: agent
+    - run: uv sync --frozen
+      shell: bash
+      working-directory: agent
+    # Whole-tree syntax gate: covers modules the _demo loop below skips.
+    - run: uv run python -m compileall -q src
+      shell: bash
+      working-directory: agent
+    # The repo's test convention is _demo() __main__ self-checks; agent/tests/test_demos.py runs the
+    # same set under pytest (coverage). The skip list -- modules whose demos need a DB, network,
+    # credentials or an LLM -- lives in agent/demo-skip.txt, shared by both.
+    - name: demo self-checks
+      shell: bash
+      working-directory: agent
+      run: |
+        SKIP=" $(grep -v '^[[:space:]]*#' demo-skip.txt | tr -s '[:space:]' ' ') "
+        fail=0
+        for f in $(git ls-files 'src/*.py' 'src/gates/*.py' 'src/sandbox/*.py'); do
+          grep -q 'def _demo' "$f" || continue
+          base=$(basename "$f" .py)
+          case " $SKIP " in *" $base "*) continue ;; esac
+          mod="${f%.py}"; mod="${mod//\//.}"
+          echo "== $mod"
+          timeout 120 uv run python -m "$mod" || { echo "FAIL $mod"; fail=1; }
+        done
+        exit $fail
+    # main.py sits outside src/, so the loop above never reaches it. Its _demo pins R101 (the AG-UI
+    # endpoint never writes graph state) against the installed ag_ui_langgraph; offline, no DB.
+    - name: main.py self-check
+      shell: bash
+      working-directory: agent
+      run: timeout 120 uv run python -c "import main; main._demo()"
+    # db_migrate's __main__ migrates a live DB, so the loop above skips it. Its _demo pins the
+    # pre-deploy rule (R111: deploy.yml's pre-swap step never applies a destructive migration). Offline.
+    - name: db_migrate pre-deploy self-check
+      shell: bash
+      working-directory: agent
+      run: timeout 120 uv run python -c "from src import db_migrate; db_migrate._demo()"
+    # The sandbox's same-turn hook scripts carry their own node:test files (no deps beyond node).
+    - name: sandbox hook tests
+      shell: bash
+      run: node --test agent/sandbox-image/hooks/*.test.mjs

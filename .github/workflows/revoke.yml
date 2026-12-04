@@ -1,0 +1,73 @@
+# Withdraw a released image (SECURITY.md, "Incident and revocation"): adds its digest to revoked.json
+# on the badges branch and signs the file keylessly (revoked.json.bundle), which SELF_HOSTING.md's
+# upgrade step checks with scripts/check-revoked.sh. Dispatched from main, inside the `revoke`
+# environment. A v* tag is never deleted: the advisory and this list are how a bad release is marked.
+name: revoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "image digest, sha256:<64 hex>"
+        required: true
+      image:
+        description: "image name, e.g. ghcr.io/ratifyr/ratifyr-agent"
+        required: true
+      versions:
+        description: "affected versions, comma-separated (v0.1.0,v0.1.1)"
+        required: true
+      advisory:
+        description: "the GitHub Security Advisory URL"
+        required: true
+
+permissions: {}
+
+jobs:
+  revoke:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: revoke
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      DIGEST: ${{ inputs.digest }}
+      IMAGE: ${{ inputs.image }}
+      VERSIONS: ${{ inputs.versions }}
+      ADVISORY: ${{ inputs.advisory }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: badges
+      - name: add the entry
+        run: |
+          python3 - <<'EOF'
+          import datetime, json, os, pathlib, re, sys
+          d, img, vers, adv = (os.environ[k] for k in ("DIGEST", "IMAGE", "VERSIONS", "ADVISORY"))
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", d):
+              sys.exit(f"not a sha256 digest: {d!r}")
+          if not re.fullmatch(r"ghcr\.io/ratifyr/ratifyr-[a-z]+|docker\.io/ratifyr/ratifyr-[a-z]+", img):
+              sys.exit(f"not a ratifyr image name: {img!r}")
+          versions = [v.strip() for v in vers.split(",") if v.strip()]
+          if not versions or not all(re.fullmatch(r"v\d+\.\d+\.\d+(-rc\d+)?", v) for v in versions):
+              sys.exit(f"not a list of release versions: {vers!r}")
+          if not re.fullmatch(r"https://github\.com/ratifyr/ratifyr/security/advisories/GHSA-[\w-]+", adv):
+              sys.exit(f"not this repository's advisory URL: {adv!r}")
+          path = pathlib.Path("revoked.json")
+          doc = json.loads(path.read_text()) if path.exists() else {"schema_version": 1, "revoked": []}
+          if any(e["digest"] == d for e in doc["revoked"]):
+              sys.exit(f"{d} is already listed")
+          doc["revoked"].append({"digest": d, "image": img, "versions": versions, "advisory": adv,
+                                 "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")})
+          path.write_text(json.dumps(doc, indent=2) + "\n")
+          EOF
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: sign revoked.json (keyless; verified by scripts/check-revoked.sh)
+        run: cosign sign-blob --yes --bundle revoked.json.bundle revoked.json
+      - name: publish on the badges branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add revoked.json revoked.json.bundle
+          git commit -m "revoke $IMAGE@$DIGEST ($VERSIONS)"
+          git push origin HEAD:badges

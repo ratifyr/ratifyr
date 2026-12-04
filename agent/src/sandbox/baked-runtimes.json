@@ -1,0 +1,9 @@
+{
+  "_doc": "The runtime majors the toolchain image bakes (newest first = default), copied from the `sdks` block of ratifyr/images tools.lock.json. templates_check reads it to judge a stack's optional `runtimes`; `python -m src.templates_check --check-baked <images tools.lock.json>` fails when this copy and the lock disagree -- change both in the same release.",
+  "source": "ratifyr/images tools.lock.json sdks @ e5d836b",
+  "runtimes": {
+    "dotnet": ["11", "10"],
+    "node": ["26", "24"],
+    "python": ["3.15", "3.14"]
+  }
+}

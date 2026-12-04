@@ -1,0 +1,343 @@
+{#
+  The Metrics Report fragment: the PR body, EXIT-REPORT.md and the body of standalone_html.
+  GitHub renders it as ONE raw HTML block, so it must never contain a blank line or a line that
+  starts with 4 spaces (either ends the block / turns text into code): no indentation below, and
+  every block tag sits alone on its line (trim_blocks + lstrip_blocks then remove the line).
+  Only GitHub-kept tags: h2/h3, table/tr/th/td, ul/li, b/i, code, a, details/summary. No style or
+  class. Every attribute is quoted; every href comes from metrics_report._links. Never mark
+  anything safe: autoescape is the only escaping. One exception to the tag list: the generator
+  <meta> (design T, R7), which GitHub drops from the rendered view and keeps in the source.
+#}
+{% if r.generator %}
+<meta name="generator" content="{{ r.generator.meta }}">
+{% endif %}
+{% set STATUS = {"met": "met", "not_met": "not met", "not_measured": "not measured", "not_applicable": "n/a"} %}
+<h2>Metrics Report</h2>
+<ul>
+<li><code>{{ r.header.owner }}/{{ r.header.repo }}</code> @ <code>{{ r.header.branch }}</code> · commit {% if r.header.sha %}<code>{{ r.header.sha }}</code>{% else %}not measured{% endif %} · {{ r.header.scope_label }} · generated {{ r.header.generated_at }}</li>
+</ul>
+{% if r.verdict %}
+<h3>Verdict</h3>
+<ul>
+<li>Ready to merge: <b>{{ "Yes" if r.verdict.merge_ready else "No" }}</b></li>
+{% if r.verdict.pr_url is defined and r.verdict.pr_url %}
+<li>Pull request: <a href="{{ r.verdict.pr_url }}" target="_blank" rel="noopener noreferrer">{{ r.verdict.pr_url }}</a></li>
+{% endif %}
+{% if r.verdict.yolo %}
+<li>YOLO mode: no fix laps ran.</li>
+{% endif %}
+</ul>
+{% endif %}
+{% if r.blockers %}
+<h3>Blocking reasons</h3>
+<ul>
+{% for b in r.blockers["items"] %}
+<li>{{ b }}</li>
+{% else %}
+<li>None</li>
+{% endfor %}
+{% if r.blockers.more %}
+<li>+{{ r.blockers.more }} more</li>
+{% endif %}
+</ul>
+{% endif %}
+{% if r.scope == "full" %}
+<h3>Summary <i>(written by the model)</i></h3>
+<ul>
+{% if r.summary %}
+<li><b>{{ r.summary.title }}</b></li>
+<li>{{ r.summary.change_summary }}</li>
+{% for s in r.summary.needs_setup %}
+<li>Needs setup: {{ s }}</li>
+{% endfor %}
+{% else %}
+<li>Not written: the metrics-exit model did not run in this attempt.</li>
+{% endif %}
+</ul>
+{% endif %}
+{% if r.change %}
+<h3>Change</h3>
+<ul>
+{% if r.change.files is none %}
+<li>Files changed: not measured</li>
+{% else %}
+<li>{{ r.change.files }} files changed (+{{ r.change.additions }} −{{ r.change.deletions }}) in {{ r.change.commits }} commits</li>
+{% endif %}
+{% if r.change.delivered.total is none %}
+<li>Delivered: not measured</li>
+{% elif r.change.delivered.total == 0 %}
+<li>Delivered: n/a (no requested criteria)</li>
+{% else %}
+<li>Delivered: {{ r.change.delivered.done }} of {{ r.change.delivered.total }} requested criteria</li>
+{% endif %}
+{% for s in r.change.delivered.stories %}
+<li>Story: {{ s }}</li>
+{% endfor %}
+{% if r.change.delivered.more %}
+<li>+{{ r.change.delivered.more }} more stories</li>
+{% endif %}
+{% if r.change.new_dependencies.count is none %}
+<li>New dependencies: not measured</li>
+{% else %}
+<li>New dependencies: {{ r.change.new_dependencies.count }}</li>
+{% endif %}
+{% for d in r.change.new_dependencies["items"] %}
+<li>New dependency: <code>{{ d }}</code></li>
+{% endfor %}
+{% if r.change.new_dependencies.more %}
+<li>+{{ r.change.new_dependencies.more }} more dependencies</li>
+{% endif %}
+{% if r.change.carried_over is none %}
+<li>Carried over: not measured</li>
+{% else %}
+<li>Carried over: {{ r.change.carried_over }} not delivered</li>
+{% endif %}
+</ul>
+{% endif %}
+<h3>Scores</h3>
+<table>
+<tr><th>Category</th><th>Score</th><th>Basis</th></tr>
+{% for s in r.scores %}
+<tr><td>{{ s.label }}</td><td>{{ s.score if s.status == "measured" else STATUS[s.status] }}</td><td>{{ s.basis }}</td></tr>
+{% endfor %}
+</table>
+{% for key in ["code_health", "app_health", "framework"] %}
+{% set c = r.categories[key] %}
+{% if c %}
+<h3>{{ c.label }}</h3>
+<table>
+<tr><th>Measure</th><th>Value</th><th>Subscore</th></tr>
+{% for row in c.rows %}
+<tr><td>{{ row.label }}</td><td>{{ row.value }}</td><td>{{ (row.score if row.status == "measured" else STATUS[row.status]) if row.scored else "context, not scored" }}</td></tr>
+{% endfor %}
+</table>
+{% if key != "framework" %}
+<ul>
+{% for i in c.issues["items"] %}
+<li>{{ i.text }}{% if i.text and i.code %} @ {% endif %}{% if i.code %}<code>{{ i.code }}</code>{% endif %}</li>
+{% else %}
+<li>{{ "Open issues: not measured" if c.status == "not_measured" else "No open issues" }}</li>
+{% endfor %}
+{% if c.issues.more %}
+<li>+{{ c.issues.more }} more</li>
+{% endif %}
+</ul>
+{% endif %}
+{% if c.context %}
+<ul>
+{% for x in c.context %}
+<li>{{ x.label }}: {{ x.value }}</li>
+{% endfor %}
+</ul>
+{% endif %}
+{% for b in [c.scan_policy if c.scan_policy is defined else none, c.route_probe if c.route_probe is defined else none, c.prod_routes if c.prod_routes is defined else none, c.ui_probe if c.ui_probe is defined else none] %}
+{% if b %}
+<details>
+<summary><b>{{ b.title }}</b>: {{ b.summary }}</summary>
+{% if b.notes %}
+<ul>
+{% for n in b.notes %}
+<li>{{ n }}</li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if b.rows["items"] %}
+<table>
+<tr>{% for h in b.head %}<th>{{ h }}</th>{% endfor %}</tr>
+{% for row in b.rows["items"] %}
+<tr>{% for cell in row %}<td>{% if loop.index0 in b.code_cols %}<code>{{ cell }}</code>{% else %}{{ cell }}{% endif %}</td>{% endfor %}</tr>
+{% endfor %}
+</table>
+{% if b.rows.more %}
+<ul>
+<li>+{{ b.rows.more }} more (every row is in report.json)</li>
+</ul>
+{% endif %}
+{% endif %}
+</details>
+{% endif %}
+{% endfor %}
+{% if c.dast is defined and c.dast %}
+<details>
+{% if c.dast.title is defined %}
+<summary><b>{{ c.dast.title }}</b>: {{ c.dast.summary }}</summary>
+{% if c.dast.notes %}
+<ul>
+{% for n in c.dast.notes %}
+<li>{{ n }}</li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if c.dast.unseen["items"] %}
+<b>Seeded routes missing from ZAP's site tree</b>
+<ul>
+{% for u in c.dast.unseen["items"] %}
+<li><code>{{ u }}</code></li>
+{% endfor %}
+{% if c.dast.unseen.more %}
+<li>+{{ c.dast.unseen.more }} more</li>
+{% endif %}
+</ul>
+{% endif %}
+{% if c.dast.clean %}
+<ul>
+<li>No alerts raised.</li>
+</ul>
+{% endif %}
+{% else %}
+<summary>DAST alerts <i>(criterion 13 gates the scan; these are for information)</i></summary>
+{% endif %}
+{% if c.dast.open["items"] %}
+<b>Open alerts</b>
+<table>
+<tr><th>Risk</th><th>Alert</th><th>Location</th><th>Count</th></tr>
+{% for a in c.dast.open["items"] %}
+<tr><td>{{ a.risk }}</td><td>{{ a.name }}</td><td><code>{{ a.location }}</code></td><td>{{ a.count }}</td></tr>
+{% endfor %}
+</table>
+{% if c.dast.open.more %}
+<ul>
+<li>+{{ c.dast.open.more }} more</li>
+</ul>
+{% endif %}
+{% endif %}
+{% if c.dast.filtered["items"] %}
+<b>Filtered</b> <i>(moved by a repo admin rule or a framework default; never blocking)</i>
+<table>
+<tr><th>Risk</th><th>Alert</th><th>Location</th><th>Count</th></tr>
+{% for a in c.dast.filtered["items"] %}
+<tr><td>{{ a.risk }}</td><td>{{ a.name }}</td><td><code>{{ a.location }}</code></td><td>{{ a.count }}</td></tr>
+{% endfor %}
+</table>
+{% if c.dast.filtered.more %}
+<ul>
+<li>+{{ c.dast.filtered.more }} more</li>
+</ul>
+{% endif %}
+{% endif %}
+{% if c.dast.resolved["items"] %}
+<b>Found and fixed during this run</b>
+<ul>
+{% for t in c.dast.resolved["items"] %}
+<li>{{ t }}</li>
+{% endfor %}
+{% if c.dast.resolved.more %}
+<li>+{{ c.dast.resolved.more }} more</li>
+{% endif %}
+</ul>
+{% endif %}
+</details>
+{% endif %}
+{% endif %}
+{% endfor %}
+{% if r.risks %}
+<h3>Top risks</h3>
+<ul>
+{% for x in r.risks["items"] %}
+<li>{{ x }}</li>
+{% else %}
+<li>None recorded</li>
+{% endfor %}
+{% if r.risks.more %}
+<li>+{{ r.risks.more }} more</li>
+{% endif %}
+</ul>
+{% endif %}
+{% if r.config %}
+<h3>Configuration</h3>
+{% if r.config.fill_in["items"] %}
+<b>Fill in or confirm before these tests can pass</b> (a person fills in each blank value or secret, or confirms each value the AI proposed, in Repository Settings; unit and integration tests never receive an unconfirmed AI-proposed value)
+<ul>
+{% for x in r.config.fill_in["items"] %}
+<li><code>{{ x.name }}</code>: {{ x.tests }} waiting test{{ "" if x.tests == 1 else "s" }}</li>
+{% endfor %}
+{% if r.config.fill_in.more %}
+<li>+{{ r.config.fill_in.more }} more</li>
+{% endif %}
+</ul>
+{% endif %}
+{% if r.config.set_secrets["items"] %}
+<b>Set, but unit and integration tests never receive secrets</b> (only the running app, in the end-to-end tests, gets a secret's value; a unit or integration test must not depend on one -- mock the client that uses it)
+<ul>
+{% for x in r.config.set_secrets["items"] %}
+<li><code>{{ x.name }}</code>: {{ x.tests }} waiting test{{ "" if x.tests == 1 else "s" }}</li>
+{% endfor %}
+{% if r.config.set_secrets.more %}
+<li>+{{ r.config.set_secrets.more }} more</li>
+{% endif %}
+</ul>
+{% endif %}
+{% if r.config.waiting_tests.count %}
+<details>
+<summary>Tests waiting on config: {{ r.config.waiting_tests.count }} (excused from the verdict until their settings have values)</summary>
+<ul>
+{% for t in r.config.waiting_tests["items"] %}
+<li><code>{{ t }}</code></li>
+{% endfor %}
+{% if r.config.waiting_tests.more %}
+<li>+{{ r.config.waiting_tests.more }} more (every name is in report.json)</li>
+{% endif %}
+</ul>
+</details>
+{% endif %}
+{% if r.config.not_applicable["items"] or r.config.not_applicable.more %}
+<b>Not applicable while set</b> (each tests its setting's not-configured behaviour and skipped itself because the setting has a value; excused from the verdict)
+<ul>
+{% for x in r.config.not_applicable["items"] %}
+<li><code>{{ x.test }}</code> ({{ x.names | join(", ") }})</li>
+{% endfor %}
+{% if r.config.not_applicable.more %}
+<li>+{{ r.config.not_applicable.more }} more (every name is in report.json)</li>
+{% endif %}
+</ul>
+{% endif %}
+{% if r.config.new_settings["items"] %}
+<b>New settings this change needs in your environments</b> (each must exist in the app's own environments before this change ships there)
+<ul>
+{% for x in r.config.new_settings["items"] %}
+<li><code>{{ x.name }}</code> ({{ x.kind }})</li>
+{% endfor %}
+{% if r.config.new_settings.more %}
+<li>+{{ r.config.new_settings.more }} more (every name is in report.json)</li>
+{% endif %}
+</ul>
+{% endif %}
+{% if r.config.proposed["items"] %}
+<b>Values proposed by the AI</b> (in use for this run's app; review each, and confirm or change it in Repository Settings)
+<ul>
+{% for x in r.config.proposed["items"] %}
+<li><code>{{ x.name }}</code> = <code>{{ x.value }}</code></li>
+{% endfor %}
+{% if r.config.proposed.more %}
+<li>+{{ r.config.proposed.more }} more</li>
+{% endif %}
+</ul>
+{% endif %}
+{% endif %}
+{% if r.criteria %}
+<details>
+<summary>{{ r.criteria.met }} of {{ r.criteria.total }} criteria met</summary>
+<table>
+<tr><th>#</th><th>Criterion</th><th>Status</th></tr>
+{% for row in r.criteria.rows %}
+<tr><td>{{ row.id }}</td><td>{{ row.label }}</td><td>{{ STATUS[row.status] }}</td></tr>
+{% endfor %}
+</table>
+</details>
+{% endif %}
+<h3>Details</h3>
+<ul>
+{% for l in r.links %}
+<li><a href="{{ l.href }}" target="_blank" rel="noopener noreferrer">{{ l.label }}</a></li>
+{% endfor %}
+</ul>
+{#- the footer joins the links' line, so a report without it still ends at </ul> #}
+{%- if r.generator %}
+<ul>
+<li><i>{{ r.generator.line }}</i></li>
+<li><i>{{ r.generator.status }}</i></li>
+{% if r.generator.seat_stamp %}
+<li><i>{{ r.generator.seat_stamp }}</i></li>
+{% endif %}
+</ul>
+{% endif %}

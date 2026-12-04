@@ -1,0 +1,21 @@
+node_modules
+.next
+.git
+agent
+scripts
+*.md
+# The image's own notices are generated at build (scripts/image-notices/image-notices.sh, the
+# Dockerfiles' `notices` stage): only these scripts and the preambles go in.
+!scripts/image-notices
+!scripts/image-notices/*.md
+!scripts/notices.py
+!scripts/sbom_licenses.py
+!scripts/repo_licenses.py
+!scripts/security-checks/versions.sh
+.env
+.env.*
+# Not build inputs: documentation and its screenshots (a few hundred MB), test output.
+docs
+coverage
+test-results
+playwright-report

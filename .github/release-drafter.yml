@@ -1,0 +1,32 @@
+# Release notes draft (release-drafter). Categories and the next version follow the PR labels in
+# .github/labels.yml; docs/RELEASE-POLICY.md says what bumps major, minor and patch.
+name-template: "v$RESOLVED_VERSION"
+tag-template: "v$RESOLVED_VERSION"
+categories:
+  - title: Breaking changes
+    labels: [breaking]
+  - title: Security
+    labels: [security]
+  - title: Features
+    labels: [feature]
+  - title: Fixes
+    labels: [fix]
+  - title: Documentation
+    labels: [docs]
+  - title: Dependencies
+    labels: [dependencies]
+exclude-labels: [skip-changelog]
+change-template: "- $TITLE (#$NUMBER)"
+change-title-escapes: '\<*_&'
+version-resolver:
+  major:
+    labels: [breaking]
+  minor:
+    labels: [feature]
+  patch:
+    labels: [fix, security, docs, dependencies]
+  default: patch
+template: |
+  $CHANGES
+
+  Images, signatures and verification commands: SECURITY.md. Upgrade and rollback: SELF_HOSTING.md.

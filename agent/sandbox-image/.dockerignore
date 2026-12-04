@@ -1,0 +1,6 @@
+plugins/*/skills/*-workspace/
+plugins/*/skills/*/evals/
+fakeidp/selftest/
+playwright/selftest/
+playwright/*.test.mjs
+test/*.test.sh

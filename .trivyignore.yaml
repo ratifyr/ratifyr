@@ -1,0 +1,1036 @@
+{
+  "_doc": "Accepted image-scan findings (design \u00a7G). JSON, which is valid YAML: trivy reads it as its YAML ignore format through scripts/trivyignore.py for-image, which writes one file per image. Each entry is pinned to the paths (or purls) it was judged at and to the image digest or ARG its component comes from; scripts/trivyignore.py check fails on expiry and on drift.",
+  "vulnerabilities": [
+    {
+      "id": "CVE-2025-47273",
+      "package": "setuptools in the toolchain's CPython builds (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "purls": [
+        "pkg:pypi/setuptools@70.3.0"
+      ],
+      "statement": "trivy reads setuptools 70.3.0 from pip's vendored package list inside the toolchain's uv-managed CPython builds; pip vendors only pkg_resources from it, not the affected setuptools package_index code.",
+      "judged_against": [
+        {
+          "tool": "toolchain CPython (pip's vendored list)",
+          "tool_version": "3.15.2/3.14.10",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:78ceb154bf946ae925bb032678e402b662ccc17d9633a4854b4b0fff4e756d1f",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z",
+      "vex_status": "not_affected",
+      "justification": "vulnerable_code_not_present"
+    },
+    {
+      "id": "CVE-2025-47913",
+      "package": "golang.org/x/crypto in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2025-61726",
+      "package": "stdlib in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2025-68121",
+      "package": "stdlib in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-111943",
+      "package": "stdlib in gitleaks, scc, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "opt/ratifyr/tools/scc/bin/scc",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. scc 4.1.0 (2026-09-07) is the newest release, built with Go 1.27.0; no release carries the fixes. It only counts lines in the repository's own files. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "scc",
+          "tool_version": "4.1.0",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-115563",
+      "package": "mcp in semgrep's mcp (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/codescan/venv/lib/python3.12/site-packages/mcp-1.29.0.dist-info/METADATA"
+      ],
+      "statement": "semgrep 1.185.0, the newest release outside the 7-day cool-off, pins mcp==1.29.0 (the fix is 1.30.0). The platform runs `semgrep scan` only and never starts semgrep's MCP server.",
+      "judged_against": [
+        {
+          "tool": "semgrep (mcp)",
+          "tool_version": "1.185.0",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-25679",
+      "package": "stdlib in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-27145",
+      "package": "stdlib in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-32280",
+      "package": "stdlib in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-32281",
+      "package": "stdlib in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-32283",
+      "package": "stdlib in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-33811",
+      "package": "stdlib in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-33814",
+      "package": "stdlib in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-33818",
+      "package": "stdlib in gitleaks, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-39820",
+      "package": "stdlib in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-39821",
+      "package": "stdlib, golang.org/x/net in gitleaks, scc, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "opt/ratifyr/tools/scc/bin/scc",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources. scc 4.1.0 (2026-09-07) is the newest release; it is built with golang.org/x/net 0.56.0, and no release carries the fix. It only counts lines in the repository's own files.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "scc",
+          "tool_version": "4.1.0",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-39822",
+      "package": "stdlib in gitleaks, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-39828",
+      "package": "golang.org/x/crypto in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-39829",
+      "package": "golang.org/x/crypto in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-39830",
+      "package": "golang.org/x/crypto in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-39831",
+      "package": "golang.org/x/crypto in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-39832",
+      "package": "golang.org/x/crypto in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-39835",
+      "package": "golang.org/x/crypto in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-39836",
+      "package": "stdlib in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-42499",
+      "package": "stdlib in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-42504",
+      "package": "stdlib in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-42508",
+      "package": "golang.org/x/crypto in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-46597",
+      "package": "golang.org/x/crypto in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-46600",
+      "package": "stdlib in typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-11-22",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-56851",
+      "package": "golang.org/x/text in gitleaks, scc, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "opt/ratifyr/tools/scc/bin/scc",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. scc 4.1.0 (2026-09-07) is the newest release, built with Go 1.27.0; no release carries the fixes. It only counts lines in the repository's own files. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "scc",
+          "tool_version": "4.1.0",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-56852",
+      "package": "golang.org/x/text in gitleaks, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-56853",
+      "package": "stdlib in gitleaks, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-56854",
+      "package": "golang.org/x/crypto in gitleaks, scc (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "opt/ratifyr/tools/scc/bin/scc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. scc 4.1.0 (2026-09-07) is the newest release, built with Go 1.27.0; no release carries the fixes. It only counts lines in the repository's own files.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "scc",
+          "tool_version": "4.1.0",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-56858",
+      "package": "stdlib in gitleaks, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-56859",
+      "package": "stdlib in gitleaks, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-56860",
+      "package": "stdlib in gitleaks, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-56862",
+      "package": "stdlib in gitleaks, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-63209",
+      "package": "github.com/klauspost/compress in gitleaks (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-78661",
+      "package": "golang.org/x/net in scc (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/scc/bin/scc"
+      ],
+      "statement": "scc 4.1.0 (2026-09-07) is the newest release, built with Go 1.27.0; no release carries the fixes. It only counts lines in the repository's own files.",
+      "judged_against": [
+        {
+          "tool": "scc",
+          "tool_version": "4.1.0",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-28T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-78667",
+      "package": "stdlib in gitleaks, scc, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "opt/ratifyr/tools/scc/bin/scc",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. scc 4.1.0 (2026-09-07) is the newest release, built with Go 1.27.0; no release carries the fixes. It only counts lines in the repository's own files. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "scc",
+          "tool_version": "4.1.0",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-78669",
+      "package": "golang.org/x/net, stdlib in gitleaks, scc, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "opt/ratifyr/tools/scc/bin/scc",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. scc 4.1.0 (2026-09-07) is the newest release, built with Go 1.27.0; no release carries the fixes. It only counts lines in the repository's own files. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "scc",
+          "tool_version": "4.1.0",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-97031",
+      "package": "stdlib in gitleaks, scc, typescript (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "opt/ratifyr/tools/gitleaks/bin/gitleaks",
+        "opt/ratifyr/tools/scc/bin/scc",
+        "usr/lib/node_modules/typescript/node_modules/@typescript/typescript-linux-x64/lib/tsc"
+      ],
+      "statement": "gitleaks 8.30.1 (2026-03-21) is the newest release; it is built with Go 1.24.11 and these module versions, and no release carries the fixes. It reads only the repository's own files inside the sandbox. scc 4.1.0 (2026-09-07) is the newest release, built with Go 1.27.0; no release carries the fixes. It only counts lines in the repository's own files. TypeScript 7.0.2, the newest stable release, ships its Go-native compiler built with Go 1.26.4 and golang.org/x/text 0.38.0; no stable release carries the fixes. It compiles the repository's own sources.",
+      "judged_against": [
+        {
+          "tool": "gitleaks",
+          "tool_version": "8.30.1",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "scc",
+          "tool_version": "4.1.0",
+          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "pin": ".github/base-images.lock:CODESCAN_IMAGE"
+        },
+        {
+          "tool": "typescript",
+          "tool_version": "7.0.2",
+          "version": "7.0.2",
+          "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
+        }
+      ],
+      "judged_on": "2026-12-01",
+      "expired_at": "2027-02-20T00:00:00Z"
+    }
+  ]
+}

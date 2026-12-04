@@ -1,0 +1,1 @@
+This plan's access rules are broader than this repository's verified access rules, or couldn't be compared with them, so it can only be approved with a repository administrator's approval at the Plan review -- and none was recorded. Nothing in the plan needs to change: return the same plan, and the review will ask an administrator again.

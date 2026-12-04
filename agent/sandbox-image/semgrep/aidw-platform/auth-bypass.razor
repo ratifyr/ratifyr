@@ -1,0 +1,10 @@
+@page "/login"
+@code {
+    private bool Check(string password) =>
+        // ruleid: auth-bypass-hardcoded-password-check
+        password == "admin123";
+    // ok: auth-bypass-hardcoded-password-check
+    private bool Same(string password, string confirm) => password == confirm;
+    // ruleid: auth-bypass-test-auth-handler-dotnet
+    public class FakeAuthHandler : AuthenticationHandler<AuthenticationSchemeOptions> { }
+}

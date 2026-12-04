@@ -1,0 +1,4 @@
+# actionlint: the owner's self-hosted runner for release L2 (.github/workflows/release-l2.yml).
+self-hosted-runner:
+  labels:
+    - ratifyr-l2

@@ -1,0 +1,130 @@
+/* Bancroftway Systems design tokens — v2.0.1 (2026-11-06)
+ * Spec: https://bancroftway.com/DESIGN.md  (§3.1 primitives, §12 semantic, §13.5 status, §20 dark)
+ * Vendor this file into your project; do not hotlink it at runtime (DESIGN.md §25).
+ * Light theme is the default. Dark theme applies under a user-set `.dark` class on <html>.
+ */
+
+:root {
+  /* §3.1 primitives — never change */
+  --ember: #E4572E;
+  --ember-deep: #B5431F;
+  --ink: #1A2332;
+  --fog: #F6F3EC;
+  --mist: #B9B3A6;
+  --ember-soft: #F28B6A; /* small ember text on dark only (6.52:1 on Ink) */
+
+  /* §12.1 surfaces */
+  --surface: var(--fog);
+  --surface-raised: #FFFFFF;
+  --surface-sunken: color-mix(in srgb, var(--fog) 94%, var(--ink));
+  --surface-hover: color-mix(in srgb, var(--fog) 92%, var(--ink));
+  --surface-selected: color-mix(in srgb, var(--ember) 10%, var(--fog));
+  --surface-inverse: var(--ink);
+
+  /* §13.2 text */
+  --text: var(--ink);
+  --text-muted: color-mix(in srgb, var(--ink) 70%, var(--fog));     /* 5.62:1 on Fog */
+  --text-disabled: color-mix(in srgb, var(--ink) 45%, var(--fog));  /* disabled controls only */
+  --text-inverse: var(--fog);
+  --text-inverse-muted: color-mix(in srgb, var(--fog) 70%, var(--ink));
+  --text-link: var(--ember-deep);                                    /* 5.00:1 on Fog */
+  --text-brand: var(--ember);                                        /* ≥24px bold only */
+
+  /* §13.3 borders + focus */
+  --border: color-mix(in srgb, var(--mist) 50%, transparent);        /* decorative hairline */
+  --border-strong: color-mix(in srgb, var(--mist) 70%, var(--ink));  /* #898883, 3.20:1 — controls */
+  --border-inverse: rgb(255 255 255 / 12%);
+  --focus-ring: var(--ember);
+
+  /* primary + CTA */
+  --primary: var(--ink);
+  --primary-foreground: var(--fog);
+  --brand-cta: var(--ember-deep);
+  --brand-cta-foreground: #FFFFFF;
+
+  /* §13.5 status — solid for text/icons/solid badges, tint for surfaces (body text on tint is Ink) */
+  --status-success: #237A4A;
+  --status-warning: #8F5F00;
+  --status-danger: #B01E3C;
+  --status-info: #1D6B82;
+  --status-success-tint: color-mix(in srgb, var(--status-success) 12%, var(--fog));
+  --status-warning-tint: color-mix(in srgb, var(--status-warning) 12%, var(--fog));
+  --status-danger-tint: color-mix(in srgb, var(--status-danger) 12%, var(--fog));
+  --status-info-tint: color-mix(in srgb, var(--status-info) 12%, var(--fog));
+
+  /* §3.4 / §16 shape + elevation */
+  --radius-sm: 0.5rem;
+  --radius-md: 0.75rem;
+  --radius-lg: 1.25rem;
+  --radius-full: 9999px;
+  --shadow-card: 0 0.125rem 0.75rem rgb(26 35 50 / 0.08);
+  --shadow-raised: 0 0.5rem 2rem rgb(26 35 50 / 0.14);
+
+  /* §3.3 type */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-heading: "Noto Sans", "Inter", var(--font-sans);
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, monospace;
+
+  /* §17 motion */
+  --duration-fast: 150ms;
+  --duration-base: 220ms;
+  --duration-slow: 320ms;
+  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+
+  color-scheme: light;
+}
+
+/* §20 dark theme — opt-in via a persisted user setting, never an automatic OS flip */
+.dark {
+  --surface: var(--ink);
+  --surface-raised: color-mix(in srgb, var(--ink) 94%, white);
+  --surface-sunken: color-mix(in srgb, var(--ink) 96%, black);
+  --surface-hover: color-mix(in srgb, var(--ink) 90%, white);
+  --surface-selected: color-mix(in srgb, var(--ember) 12%, var(--ink));
+  --surface-inverse: var(--fog);
+
+  --text: var(--fog);
+  --text-muted: color-mix(in srgb, var(--fog) 70%, var(--ink));     /* 7.67:1 on Ink */
+  --text-disabled: color-mix(in srgb, var(--fog) 45%, var(--ink));
+  --text-inverse: var(--ink);
+  --text-inverse-muted: color-mix(in srgb, var(--ink) 70%, var(--fog));
+  --text-link: var(--ember-soft);
+
+  --border: rgb(255 255 255 / 12%);
+  --border-strong: rgb(255 255 255 / 40%);                           /* 3.71:1 on Ink */
+  --border-inverse: color-mix(in srgb, var(--mist) 50%, transparent);
+
+  --primary: var(--fog);
+  --primary-foreground: var(--ink);
+
+  --status-success: #7BD39A;
+  --status-warning: #E9B949;
+  --status-danger: #F58C9B;
+  --status-info: #7FCDD6;
+  --status-success-tint: color-mix(in srgb, var(--status-success) 16%, var(--ink));
+  --status-warning-tint: color-mix(in srgb, var(--status-warning) 16%, var(--ink));
+  --status-danger-tint: color-mix(in srgb, var(--status-danger) 16%, var(--ink));
+  --status-info-tint: color-mix(in srgb, var(--status-info) 16%, var(--ink));
+
+  --shadow-card: 0 0.125rem 0.75rem rgb(0 0 0 / 0.4);
+  --shadow-raised: 0 0.5rem 2rem rgb(0 0 0 / 0.6);
+
+  color-scheme: dark;
+}
+
+/* §13.4 focus — identical for every interactive element; `outline` survives forced-colors mode */
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* §17 — reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

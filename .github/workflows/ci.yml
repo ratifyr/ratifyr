@@ -1,0 +1,643 @@
+# CI for dev and main (plan Phase 8, design section F). Required checks are named by job id in
+# docs/superpowers/measurements/2026-11-21-phase8-rulesets.md. No Azure credentials anywhere in this
+# workflow; never pull_request_target. Jobs that run containers, write shared artifacts or hold a
+# secret run only for this repository's own branches (the same-repo guard); a fork's PR still gets
+# every check that needs nothing but the checkout. Badges: each job writes a shields endpoint JSON
+# (.github/actions/badge) on pushes to main only, and publish-badges commits them to `badges`.
+# Scorecard lives in scorecard.yml: its published results forbid a top-level env block, and this
+# workflow must keep the telemetry block below.
+name: CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  schedule:
+    - cron: "17 3 * * *" # nightly: dogfood and the sandbox selftests run even when nothing changed
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Vendor telemetry and update checks off on the runner too (telemetry-optouts.env; the quality job's
+# scripts/check-telemetry-env.mjs keeps this block equal to the list).
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
+  COPILOTKIT_TELEMETRY_DISABLED: "true"
+  npm_config_update_notifier: "false"
+  npm_config_fund: "false"
+  YARN_ENABLE_TELEMETRY: "0"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  DOCKER_CLI_HINTS: "false"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+  POWERSHELL_TELEMETRY_OPTOUT: "1"
+  POWERSHELL_UPDATECHECK: "Off"
+  NG_CLI_ANALYTICS: "false"
+  FUNCTIONS_CORE_TOOLS_TELEMETRY_OPTOUT: "1"
+  AZURE_CORE_COLLECT_TELEMETRY: "false"
+  AZURE_CORE_SURVEY_MESSAGE: "false"
+  GH_NO_UPDATE_NOTIFIER: "1"
+  MISE_DISABLE_UPDATE_WARNING: "1"
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+  DISABLE_TELEMETRY: "1"
+  DISABLE_ERROR_REPORTING: "1"
+  DISABLE_AUTOUPDATER: "1"
+  DISABLE_BUG_COMMAND: "1"
+  RTK_TELEMETRY_DISABLED: "1"
+  SEMGREP_SEND_METRICS: "off"
+  SEMGREP_ENABLE_VERSION_CHECK: "0"
+  DOTNET_SDK_VULNERABILITY_CHECK_DISABLE: "true"
+  TRIVY_SKIP_VERSION_CHECK: "true"
+  GRYPE_CHECK_FOR_APP_UPDATE: "false"
+  SYFT_CHECK_FOR_APP_UPDATE: "false"
+  NUXT_TELEMETRY_DISABLED: "1"
+  ASTRO_TELEMETRY_DISABLED: "1"
+  TURBO_TELEMETRY_DISABLED: "1"
+  STORYBOOK_DISABLE_TELEMETRY: "1"
+  GATSBY_TELEMETRY_DISABLED: "1"
+  CHECKPOINT_DISABLE: "1"
+  EXPO_NO_TELEMETRY: "1"
+  VERCEL_TELEMETRY_DISABLED: "1"
+  WRANGLER_SEND_METRICS: "false"
+  NETLIFY_TELEMETRY_DISABLED: "1"
+  DENO_NO_UPDATE_CHECK: "1"
+  DO_NOT_TRACK: "1"
+  SAM_CLI_TELEMETRY: "0"
+  CLOUDSDK_CORE_DISABLE_USAGE_REPORTING: "true"
+  PULUMI_SKIP_UPDATE_CHECK: "true"
+  STRIPE_CLI_TELEMETRY_OPTOUT: "1"
+  K6_NO_USAGE_REPORT: "true"
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      # package-lock.json is regenerated on Linux (commit 320c331), so CI installs exactly the lock.
+      - run: npm ci
+      - run: npm run lint
+      - run: node scripts/check-design-system.mjs
+      - run: npx tsc --noEmit
+      # GitHub sign-in rules (allowlist, admin): plain node:test, no build step.
+      - run: node --test src/lib/*.test.mjs
+      - run: npm run build
+      # Stage keys come from the backend (agent/src/pipeline_layout.py), hence uv here.
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - run: uv sync --frozen
+        working-directory: agent
+      - run: node scripts/check-no-stage-literals.mjs
+      - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/badge
+        with:
+          name: frontend
+          status: ${{ job.status }}
+
+  agent:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ./.github/actions/agent-demo-checks
+      - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/badge
+        with:
+          name: agent
+          status: ${{ job.status }}
+
+  # The agent's _demo() self-checks under pytest (agent/tests/test_demos.py, skip list
+  # agent/demo-skip.txt, subprocess coverage), the frontend unit tests (vitest) and the Playwright
+  # smoke on `next dev`. Coverage goes to Codecov when the token exists (forks have none).
+  tests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      # The demos read the ratifyr/stacks templates at the lock's sha (agent/templates), as in `agent`.
+      - run: sh fetch-templates.sh
+        working-directory: agent
+      - run: uv sync --frozen
+        working-directory: agent
+      - run: uv run pytest --cov --cov-report=xml:coverage.xml
+        working-directory: agent
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run test:coverage
+      - run: node --test src/lib/*.test.mjs
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - if: env.CODECOV_TOKEN != ''
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: agent/coverage.xml
+          flags: agent
+          token: ${{ env.CODECOV_TOKEN }}
+      - if: env.CODECOV_TOKEN != ''
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: coverage/lcov.info
+          flags: frontend
+          token: ${{ env.CODECOV_TOKEN }}
+      - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/badge
+        with:
+          name: tests
+          status: ${{ job.status }}
+
+  bicep:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: az bicep build --file infra/main.bicep
+      # The real target parameter files live in the private ops repo; the example (placeholders)
+      # proves every required parameter of main.bicep has a value.
+      - run: az bicep build-params --file infra/example.bicepparam
+      - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/badge
+        with:
+          name: bicep
+          status: ${{ job.status }}
+
+  # Static analysis, pinned (scripts/security-checks/versions.sh). The aidw-platform semgrep pack finds
+  # platform seams and sign-in bypasses in GENERATED apps; on this repository its own self-checks carry
+  # those patterns as test strings, so it runs here as `semgrep --test` (its rules against their
+  # fixtures), and the tree is scanned with p/ci. Blocking: any semgrep p/ci error, any HIGH-severity
+  # bandit finding, any HIGH or CRITICAL misconfiguration.
+  sast:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: install semgrep and bandit
+        run: |
+          source scripts/security-checks/versions.sh
+          pipx install "semgrep==${SEMGREP_VERSION}"
+          pipx install "bandit==${BANDIT_VERSION}"
+      - name: aidw-platform pack rule tests
+        run: semgrep --test --metrics off agent/sandbox-image/semgrep/aidw-platform
+      - name: semgrep p/ci
+        run: >-
+          semgrep scan --config p/ci --error --metrics off
+          --exclude agent/sandbox-image/semgrep/ --exclude agent/sandbox-image/fakeidp/
+      - name: bandit (high severity)
+        run: bandit -q -r agent/src agent/main.py agent/run_headless.py -lll
+      - name: trivy misconfig
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scanners: misconfig
+          severity: HIGH,CRITICAL
+          exit-code: 1
+      - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/badge
+        with:
+          name: sast
+          status: ${{ job.status }}
+
+  # Advanced CodeQL, public repository only (code scanning on a private repository needs GitHub
+  # Advanced Security). Schedule payloads carry no repository, so the nightly run skips it.
+  codeql:
+    if: github.event_name != 'schedule' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript-typescript]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          config: |
+            paths-ignore:
+              - agent/sandbox-image/semgrep/aidw-platform
+              - agent/sandbox-image/fakeidp
+      - uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          category: /language:${{ matrix.language }}
+
+  # Repository guards and code quality. ruff, mypy and deptry read agent/pyproject.toml; knip reads
+  # knip.jsonc; jscpd runs the Code Health scan's own command at config.py's MAX_DUPLICATION_PERCENT.
+  quality:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - run: uv sync --frozen
+        working-directory: agent
+      - run: npm ci
+      # One telemetry opt-out list (telemetry-optouts.env); every consumer (the three Dockerfiles, this
+      # workflow's env) must carry every key with the same value.
+      - run: node scripts/check-telemetry-env.mjs
+      # The score's scan policy (.github/scan-policy.json) is the one the owner approved.
+      - run: node scripts/check-scan-policy.mjs
+      - name: every tracked file with a shebang is executable (a Windows checkout drops the bit)
+        run: |
+          bad=$(git ls-files -s | awk -F'\t' '{split($1,a," "); if (a[1]=="100644") print $2}' \
+            | while IFS= read -r f; do [ "$(head -c2 "$f" | tr -d '\0')" = '#!' ] && echo "$f"; done || true)
+          [ -z "$bad" ] || { echo "::error::run git update-index --chmod=+x on:"; echo "$bad"; exit 1; }
+      - run: |
+          python3 scripts/sbom_licenses.py --selfcheck
+          python3 scripts/repo_licenses.py --selfcheck
+          python3 scripts/notices.py --selfcheck
+      - name: ruff
+        run: uv run ruff check .
+        working-directory: agent
+      - name: mypy
+        run: uv run mypy
+        working-directory: agent
+      - name: deptry
+        run: uv run deptry .
+        working-directory: agent
+      - name: jscpd (the Code Health scan's command and threshold)
+        run: |
+          source scripts/security-checks/versions.sh
+          cmd=$(cd agent && uv run python -c "from src import repo_scan as r; print(r._build_jscpd_command(dir_ignores=r._JSCPD_DIR_IGNORES))")
+          mkdir -p agent-work
+          eval "${cmd//\/usr\/bin\/jscpd/npx --yes jscpd@${JSCPD_VERSION}}"
+          node -e 'const s=require("./agent-work/jscpd/jscpd-report.json").statistics.total; console.log("duplication " + s.percentage.toFixed(2) + "% (" + s.duplicatedLines + " of " + s.lines + " lines)")'
+      - name: lizard (cyclomatic complexity 15, where the Code Health complexity leg reaches 100)
+        run: |
+          source scripts/security-checks/versions.sh
+          uvx "lizard==${LIZARD_VERSION}" -C 15 -L 100000 -a 100 -w \
+            -l python -l javascript -l typescript -l tsx \
+            -x "./node_modules/*" -x "./agent/sandbox-image/semgrep/*" -x "./agent/templates/*" .
+      - name: knip
+        run: |
+          source scripts/security-checks/versions.sh
+          npx --yes "knip@${KNIP_VERSION}" --no-progress
+      - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/badge
+        with:
+          name: quality
+          status: ${{ job.status }}
+
+  # Dependency advisories in the lock files. Blocking: any advisory of CVSS 7.0 or more that
+  # osv-scanner.toml does not list as a documented exception (SECURITY.md). The sandbox's own lock files
+  # join the list when the Phase 5 image cycle adds them.
+  oss:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: osv-scanner
+        run: |
+          source scripts/security-checks/versions.sh
+          curl -sSfL -o osv-scanner "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_LINUX_AMD64_SHA256}  osv-scanner" | sha256sum -c -
+          chmod +x osv-scanner
+          ./osv-scanner scan --config osv-scanner.toml --format json -L package-lock.json -L agent/uv.lock > osv.json || true
+          jq -e '.results' osv.json > /dev/null
+          jq -r '.results[]?.packages[]? | .package.name as $n | .package.version as $v | .groups[] | "\(.max_severity)\t\($n)@\($v)\t\(.ids | join(","))"' osv.json | sort -rn > osv.tsv
+          cat osv.tsv
+          # Fail closed: an advisory with no numeric score (empty or null) blocks like a high one until it
+          # is triaged into osv-scanner.toml, whose IgnoredVulns osv-scanner already left out of osv.json.
+          high=$(awk -F'\t' '$1 !~ /^[0-9]+(\.[0-9]+)?$/ || $1 + 0 >= 7' osv.tsv | wc -l)
+          echo "advisories: $(wc -l < osv.tsv), CVSS 7.0 or more or unscored: $high"
+          [ "$high" -eq 0 ]
+      - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/badge
+        with:
+          name: oss
+          status: ${{ job.status }}
+
+  # Production dependencies only: every package must classify under license-policy.json, and the
+  # committed notices must be what the current lock files produce.
+  license:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      # license-policy.mjs, notices.py, sbom_licenses.py, image-license-gate.sh, release-sources.py and trivyignore.py are shared byte-for-byte with ratifyr/images;
+      # change them in both repos and update scripts/shared-scripts.sha256 identically (sha256sum the six).
+      - name: shared license scripts match the manifest
+        run: |
+          sha256sum -c scripts/shared-scripts.sha256
+          node --test scripts/license-policy.test.mjs
+      - name: syft
+        run: |
+          source scripts/security-checks/versions.sh
+          curl -sSfL -o syft.tgz "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          echo "${SYFT_LINUX_AMD64_SHA256}  syft.tgz" | sha256sum -c -
+          sudo tar -xzf syft.tgz -C /usr/local/bin syft
+          rm syft.tgz
+      - name: license gate + notices
+        env:
+          SBOM_OUT: ${{ github.workspace }}/sbom.spdx.json
+        run: bash scripts/third-party-notices.sh
+      - name: notices are current (run scripts/third-party-notices.sh on Linux and commit both files)
+        run: git diff --exit-code THIRD-PARTY-NOTICES.md public/third-party-notices.txt
+      - name: SBOM artifact
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom.spdx.json
+          retention-days: 30
+      # Second opinion from a different scanner, report only: trivy reads the lock files and every
+      # file's license header, so it lists the copyleft_process exceptions the gate already allows.
+      - name: trivy license cross-check (report only)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_LICENSE_FULL: "true"
+        with:
+          scan-type: fs
+          scanners: license
+          exit-code: 0
+      - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/badge
+        with:
+          name: license
+          status: ${{ job.status }}
+
+  # Full-history secret scan (scripts/security-checks/gitleaks.sh: the same image and flags as the
+  # local pre-commit hook) and the public-tree denylist (nothing tenant-, person- or machine-specific).
+  secrets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks
+        run: scripts/security-checks/gitleaks.sh .
+      - name: public-tree denylist
+        run: node scripts/check-public-tree.mjs
+      - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/badge
+        with:
+          name: secrets
+          status: ${{ job.status }}
+
+  # The platform's own measurement on its own tree: codescan (ratifyr/images, pinned by digest in
+  # .github/codescan.digest, no network) over the public tree minus the intentionally insecure
+  # fixtures, then the agent-side health score with this repository's approved scan policy. Never
+  # skips silently: with no image pinned it fails and says why. Blocking: codescan gating findings or
+  # an incomplete scan, or a health score below AIDW_CODE_HEALTH_FLOOR.
+  dogfood:
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      scanned: ${{ steps.scan.outputs.scanned }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: codescan image
+        id: image
+        run: |
+          digest=$(tr -d '[:space:]' < .github/codescan.digest)
+          if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::error file=.github/codescan.digest::not a sha256 digest: '$digest'"
+            exit 1
+          fi
+          if [ "$digest" = "sha256:$(printf '%064d' 0)" ]; then
+            echo "::error file=.github/codescan.digest::No codescan image is pinned (all-zero placeholder), so this gate has measured nothing. Write the digest ratifyr/images publishes for ghcr.io/ratifyr/codescan into .github/codescan.digest."
+            exit 1
+          fi
+          echo "ref=ghcr.io/ratifyr/codescan@${digest}" >> "$GITHUB_OUTPUT"
+      - name: scan tree
+        run: |
+          mkdir scan-src
+          git archive HEAD | tar -x -C scan-src
+          excluded="agent/sandbox-image/semgrep/aidw-platform agent/sandbox-image/fakeidp docs/superpowers"
+          for d in $excluded; do rm -rf "scan-src/$d"; done
+          {
+            echo "### Dogfood scope"
+            echo "Excluded: intentionally insecure fixtures (the semgrep pack's tests, the fake IdP) and planning docs the public seed drops:"
+            for d in $excluded; do echo "- $d"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: codescan
+        id: scan
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          mkdir -p dogfood
+          rc=0
+          # --exceptions: the vendor-blocked advisories (osv-scanner.toml, unexpired) leave codescan's gate and
+          # score too, so its per-leg badges and its score are the agent's (the parity step checks it).
+          # --severity-floor low (owner 2026-11-29): any low-or-higher finding fails the build, as in the org repos.
+          docker run --rm --network none --user "$(id -u):$(id -g)" --tmpfs /tmp -e HOME=/tmp \
+            -v "$PWD/scan-src:/src:ro" -v "$PWD/.github/scan-policy.json:/policy.json:ro" \
+            -v "$PWD/osv-scanner.toml:/exceptions.toml:ro" -v "$PWD/dogfood:/out" \
+            "$IMAGE" scan /src --policy /policy.json --exceptions /exceptions.toml --severity-floor low \
+            --format json --out /out/codescan.json \
+            --sarif /out/codescan.sarif --md /out/codescan.md --badge /out/codescan-badge.json --badges /out/badges || rc=$?
+          if [ -s dogfood/codescan.json ]; then echo "scanned=true" >> "$GITHUB_OUTPUT"; fi
+          if [ -s dogfood/codescan.md ]; then cat dogfood/codescan.md >> "$GITHUB_STEP_SUMMARY"; fi
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          case "$rc" in
+            0) ;;
+            1) echo "::error::codescan found gating findings (see the job summary)" ;;
+            *) echo "::error::codescan exited $rc: a tool failed or was missing, so the result is incomplete" ;;
+          esac
+      - name: dogfood artifact
+        if: always() && steps.scan.outputs.scanned == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dogfood
+          path: dogfood/
+          retention-days: 30
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        if: steps.scan.outputs.scanned == 'true'
+      - name: health score (agent side)
+        if: steps.scan.outputs.scanned == 'true'
+        working-directory: agent
+        run: |
+          if [ ! -f src/codescan_adapter.py ]; then
+            echo "::error::The agent-side codescan adapter (agent/src/codescan_adapter.py, plan Phase 1b) is not built yet, so the health score and its floor cannot be computed."
+            exit 1
+          fi
+          uv sync --frozen
+          # --exceptions: vendor-blocked advisories in osv-scanner.toml (unexpired) are left out of the
+          # score and listed by name in the summary (owner decision 2026-11-22); expired ones count.
+          uv run python -m src.codescan_adapter ../dogfood/codescan.json --scan-policy ../.github/scan-policy.json \
+            --exceptions ../osv-scanner.toml --badge ../dogfood/health-badge.json >> "$GITHUB_STEP_SUMMARY"
+      # codescan carries an MIT copy of health_score (ratifyr/images codescan/src/codescan/health.py, owner
+      # decision 2026-11-29): the score any other repository's codescan badge shows must be this one.
+      - name: Code Health parity (codescan's own score equals the agent's)
+        if: steps.scan.outputs.scanned == 'true'
+        working-directory: agent
+        run: |
+          uv run python -m src.codescan_adapter ../dogfood/codescan.json --scan-policy ../.github/scan-policy.json \
+            --check-parity >> "$GITHUB_STEP_SUMMARY"
+      - name: codescan verdict
+        if: steps.scan.outputs.rc != '0'
+        run: exit 1
+      - name: badges
+        if: always() && steps.scan.outputs.scanned == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p badges
+          cp dogfood/codescan-badge.json badges/codescan.json
+          if [ -s dogfood/health-badge.json ]; then cp dogfood/health-badge.json badges/health.json; fi
+          for leg in security maintainability complexity duplication; do
+            if [ -s "dogfood/badges/$leg.json" ]; then cp "dogfood/badges/$leg.json" "badges/$leg.json"; fi
+          done
+      - if: always() && steps.scan.outputs.scanned == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: badge-dogfood
+          path: badges/
+          retention-days: 7
+
+  # Code scanning upload of dogfood's SARIF, kept apart so dogfood itself holds no write permission.
+  sarif:
+    needs: dogfood
+    if: >-
+      always() && needs.dogfood.outputs.scanned == 'true' && github.event_name != 'schedule'
+      && github.event.repository.private == false
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dogfood
+          path: dogfood
+      - uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          sarif_file: dogfood/codescan.sarif
+          category: codescan
+
+  # Sandbox image L0/L1 (design section U): build it, then the selftests that exist today, each with
+  # the invocation its own header documents. Runs on a same-repo PR or push that changes a sandbox
+  # build input, and nightly / on dispatch. The L0 version-lock selftest and the bootstrap.sh fixtures
+  # join when the Phase 5 image cycle adds them.
+  images:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: sandbox build inputs changed?
+        id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          inputs='^agent/sandbox-image/|^agent/src/gates/|^agent/src/(config_names|full_read_checks|failure_classification|text_truncate|probe_schema|fake_idp)\.py$|^\.github/workflows/ci\.yml$'
+          case "$EVENT" in
+            pull_request) range="$BASE...HEAD" ;;
+            push) range="$BEFORE..HEAD" ;;
+            *) echo "run=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
+          if ! changed=$(git diff --name-only "$range" 2>/dev/null); then
+            echo "run=true" >> "$GITHUB_OUTPUT"  # an unknown base (a new branch): build
+          elif printf '%s\n' "$changed" | grep -Eq "$inputs"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No sandbox build input changed in $range; the sandbox selftests did not run here (they run nightly)."
+          fi
+      - name: free disk space
+        if: steps.changed.outputs.run == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/powershell \
+            /usr/local/share/chromium /usr/lib/jvm
+          df -h /
+      - name: build the sandbox
+        if: steps.changed.outputs.run == 'true'
+        run: scripts/security-checks/build-image.sh ratifyr-sandbox:latest agent/sandbox-image --build-context src=agent/src --build-context repo=.
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        if: steps.changed.outputs.run == 'true'
+      # The same script release.yml runs on every candidate: ZAP (no network), fake IdP, Playwright
+      # wrapper, the run-as-agent boundary, the turn watchdog's scope and the bootstrap fixtures.
+      - name: sandbox selftests (L0 + L1)
+        if: steps.changed.outputs.run == 'true'
+        run: bash scripts/sandbox-selftests.sh ratifyr-sandbox:latest
+      - if: always() && steps.changed.outputs.run == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/badge
+        with:
+          name: images
+          label: sandbox selftests
+          status: ${{ job.status }}
+
+  # Commits every badge artifact this run produced to the `badges` branch: pushes to main only. The
+  # `badges` ruleset admits pushes from GitHub Actions alone; `main`'s blocks GITHUB_TOKEN pushes.
+  publish-badges:
+    needs: [frontend, agent, tests, bicep, sast, quality, oss, license, secrets, dogfood, images]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: badge-*
+          merge-multiple: true
+          path: badges
+      - name: commit to the badges branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          ls badges/*.json > /dev/null
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git init -q site
+          cd site
+          git remote add origin "https://github.com/${REPO}.git"
+          if git -c "http.extraheader=$auth" fetch -q --depth 1 origin badges; then
+            git checkout -q -b badges FETCH_HEAD
+          else
+            git checkout -q --orphan badges
+          fi
+          cp ../badges/*.json .
+          git add -A
+          if git diff --cached --quiet; then echo "badges unchanged"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Badges for ${SHA}"
+          git -c "http.extraheader=$auth" push -q origin HEAD:badges

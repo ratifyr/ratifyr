@@ -1,0 +1,21 @@
+PLAN ACCESS RULES -- who may use each route this ticket builds. A deterministic gate checks them, and the Plan review shows them to the person who approves the plan.
+
+Write this ticket's access-rule changes to `.ai-dev-workflow/plan/_draft/access-rules.json`, shaped `{"rules": [...], "retired_rule_ids": [...]}`. Create it in this same turn when it doesn't exist yet -- it never does at the start of a ticket. Unlike `steps.json` it holds only THIS ticket's changes: every live rule below that you neither change nor retire stays exactly as it is. If the file still holds an earlier ticket's entries, remove those.
+
+- One rule per route this ticket adds or changes: `{"origin": "ui", "method": "GET", "route": "/orders/{id}", "access": "roles", "roles": ["Admin"], "resource_scoped": false, "story_ids": ["US-0001"]}`. `origin` is `ui` for a page a browser opens and `api` for an endpoint code calls. `method` is the HTTP method, or `*` for every method. Write the route as the app declares it -- `/orders/[id]`, `/orders/{id}` and `/orders/:id` are the same route.
+- `access` is `anonymous` (reachable signed out), `signed_in` (any signed-in user) or `roles` (only users holding at least one of `roles`). A rule decides who is let through, and everyone else is refused: a signed-in user without the role who opens a `roles` route gets the app's access-denied answer (for `ui`, a redirect to the `/access-denied` page, decided before the response starts -- in the segment's layout or at the top of the page, with no loading boundary above it; for `api`, 401/403). Plan `/access-denied` itself as a `ui` rule with `access: "signed_in"`, outside every role-checked layout. An `api` rule's route is the path the API service itself routes, not the web app's `/api/...` proxy path. A story or criterion that describes that refusal is the rule working, never a conflict with it -- keep the rule as narrow as the stories, and never open the route so the refusal can be reached. `roles` are exact values from the role catalog below, given only with `access: "roles"`. `resource_scoped: true` when each user may reach only their own records on that route (their orders, their profile).
+- A new rule has no `id` -- the platform numbers it. To change who may use a live rule's route, write the same origin, method and route without an `id`. To move a live rule to another route, method or origin, give its `id`. To remove a rule, put its `id` in `retired_rule_ids` and leave it out of `rules`. Never invent an id, and never name one the live rules below don't list.
+- `story_ids` cites the stories the route serves, by their exact ids in the approved Specification. A rule you add or change cites only the stories below, plus stories its live version already cites. A rule is never broader than its stories: `anonymous` only when every cited story is `anonymous`; `signed_in` only when every cited story is `anonymous` or `signed_in`; `roles` names only roles every cited `roles` story allows. This holds for live rules you don't change too: when a story below is narrower than a live rule citing it, narrow that rule. Never cite a `no_route` story.
+- Every story below except a `no_route` one needs at least one rule citing it. A deferred story needs no rule.
+- Write rules only for the routes the stories below need. A route from earlier work that no story below serves gets no rule from this ticket, even when there are no live rules yet (a repository planned before access rules existed): leave it out, never cite a story that is not listed below to cover it.
+- Where this repository enforces sign-in, an `anonymous` rule's route must be on the anonymous allowlist in the authentication requirement (or be the sign-in plumbing itself); anything else is a policy conflict, not a rule.
+- A change broader than the repository's verified rules -- a role added, a role rule opened to every signed-in user, a route made public, own-records-only dropped, or a verified rule retired or moved with no rule left for its route -- is allowed when its stories say so, and then the Plan review needs a repository administrator's approval. Never loosen a rule the stories don't require.
+
+Live access rules (ids are the platform's):
+<<rules>>
+
+This ticket's stories and who may use them:
+<<stories>>
+
+Role catalog:
+<<roles>>

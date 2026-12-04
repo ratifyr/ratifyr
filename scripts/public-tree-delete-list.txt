@@ -1,0 +1,18 @@
+# Paths the public seed removes or moves to the private ops repo (design §B "Scrub"). One prefix per
+# line; a trailing / means the whole directory. scripts/check-public-tree.mjs skips these (they never
+# reach the public tree) and Phase 13's seed deletes exactly these from `git archive main`.
+docs/superpowers/
+docs/PLAN.md
+docs/screenshots/
+E2E_SCENARIOS.md
+agent/resume-requirements.md
+.github/refactor.prompt.md
+.github/workflows/deploy.yml
+.github/workflows/seed-config-vault.yml
+.github/deploy-targets.json
+infra/params/
+.gstack/
+.vscode/settings.json
+.superpowers/
+.env.pre-vault-backup
+scripts/seed-config-vault.sh

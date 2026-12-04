@@ -1,0 +1,123 @@
+# Weekly refresh of agent/src/sandbox/tools.lock.json (Claude Code CLI on demand, Copilot CLI baked,
+# Azure Functions Core Tools on demand): scripts/tools-lock-refresh.py picks the newest stable release
+# outside a 7-day cool-off, recomputes every hash from the downloaded artifact against the vendor's
+# published value, and this workflow opens a PR with what moved. needs-human when a major moved
+# (dispatch with allow_major) or Copilot's LICENSE.md changed; automerge-candidate otherwise. A failed
+# fetch or verification fails the run and opens nothing. A PR opened with GITHUB_TOKEN does not trigger
+# other workflows, so the required checks only run once someone pushes to the branch or re-runs them;
+# swap in a GitHub App token here to have CI run on the PR by itself.
+name: tools lock bump
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      allow_major:
+        description: Let a tool move to a new major version (the PR is then needs-human)
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: tools-lock-bump
+  cancel-in-progress: false
+
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
+  COPILOTKIT_TELEMETRY_DISABLED: "true"
+  npm_config_update_notifier: "false"
+  npm_config_fund: "false"
+  YARN_ENABLE_TELEMETRY: "0"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  DOCKER_CLI_HINTS: "false"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+  POWERSHELL_TELEMETRY_OPTOUT: "1"
+  POWERSHELL_UPDATECHECK: "Off"
+  NG_CLI_ANALYTICS: "false"
+  FUNCTIONS_CORE_TOOLS_TELEMETRY_OPTOUT: "1"
+  AZURE_CORE_COLLECT_TELEMETRY: "false"
+  AZURE_CORE_SURVEY_MESSAGE: "false"
+  GH_NO_UPDATE_NOTIFIER: "1"
+  MISE_DISABLE_UPDATE_WARNING: "1"
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+  DISABLE_TELEMETRY: "1"
+  DISABLE_ERROR_REPORTING: "1"
+  DISABLE_AUTOUPDATER: "1"
+  DISABLE_BUG_COMMAND: "1"
+  RTK_TELEMETRY_DISABLED: "1"
+  SEMGREP_SEND_METRICS: "off"
+  SEMGREP_ENABLE_VERSION_CHECK: "0"
+  DOTNET_SDK_VULNERABILITY_CHECK_DISABLE: "true"
+  TRIVY_SKIP_VERSION_CHECK: "true"
+  GRYPE_CHECK_FOR_APP_UPDATE: "false"
+  SYFT_CHECK_FOR_APP_UPDATE: "false"
+  NUXT_TELEMETRY_DISABLED: "1"
+  ASTRO_TELEMETRY_DISABLED: "1"
+  TURBO_TELEMETRY_DISABLED: "1"
+  STORYBOOK_DISABLE_TELEMETRY: "1"
+  GATSBY_TELEMETRY_DISABLED: "1"
+  CHECKPOINT_DISABLE: "1"
+  EXPO_NO_TELEMETRY: "1"
+  VERCEL_TELEMETRY_DISABLED: "1"
+  WRANGLER_SEND_METRICS: "false"
+  NETLIFY_TELEMETRY_DISABLED: "1"
+  DENO_NO_UPDATE_CHECK: "1"
+  DO_NOT_TRACK: "1"
+  SAM_CLI_TELEMETRY: "0"
+  CLOUDSDK_CORE_DISABLE_USAGE_REPORTING: "true"
+  PULUMI_SKIP_UPDATE_CHECK: "true"
+  STRIPE_CLI_TELEMETRY_OPTOUT: "1"
+  K6_NO_USAGE_REPORT: "true"
+
+
+jobs:
+  bump:
+    # This repository's own runs only: never on a fork's copy of the schedule.
+    if: github.repository_owner == 'ratifyr'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # npm audit signatures for the Claude Code package.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: refresh
+        id: refresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_MAJOR: ${{ inputs.allow_major }}
+        run: |
+          args=(--report bump.md)
+          if [ "$ALLOW_MAJOR" = "true" ]; then args+=(--allow-major); fi
+          python3 scripts/tools-lock-refresh.py "${args[@]}"
+          cat bump.md >> "$GITHUB_STEP_SUMMARY"
+      - name: open PR
+        if: steps.refresh.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ steps.refresh.outputs.label }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          branch="tools-lock-bump/$(date -u +%Y-%m-%d)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add agent/src/sandbox/tools.lock.json
+          git commit -m "tools.lock.json: refresh pinned agent CLIs and on-demand tools"
+          git push --force origin "$branch"
+          if gh pr view "$branch" >/dev/null 2>&1; then
+            gh pr edit "$branch" --body-file bump.md --add-label "$LABEL"
+          else
+            gh pr create --base "$BASE" --head "$branch" --title "tools.lock.json: refresh pinned agent CLIs and on-demand tools" \
+              --body-file bump.md --label "$LABEL" --label dependencies
+          fi

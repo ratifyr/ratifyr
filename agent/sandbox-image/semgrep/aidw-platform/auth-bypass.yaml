@@ -1,0 +1,114 @@
+# Platform-owned no_auth_bypass rules (design spec 2026-10-04 §0, "Static scan
+# security.no_auth_bypass"; Phase 2 decisions U2, U6). Every rule here GATES (repo_scan.is_bypass_rule,
+# is_gating): whatever the severity floor says, and remediation's known_gaps can never close one
+# (gates/remediation_evaluate_checks.accounted_for). Only two things make a hit advisory: a test
+# file (repo_scan.is_bypass_test_path) and, on a brownfield repo, a finding already in the run's
+# baseline snapshot no more often than there (exit criterion 1, bypass_counts). So every pattern is
+# narrow -- a hit must mean sign-in is switched off, never "this might be risky".
+# repo_scan.BYPASS_RULE_INCLUDES lists the ids and each rule's paths.include (its _demo pins both to
+# this file) and the platform pass attests every id loaded. Messages never name the platform: they
+# can end up copied into a repository.
+rules:
+  - id: auth-bypass-token-validation-off-dotnet
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include: ["*.cs", "*.razor", "*.cshtml"]
+    message: >-
+      Token validation is switched off or replaced, so a forged or expired token, or one issued for
+      another app or tenant, would be accepted. Keep issuer, audience, lifetime, signing-key and
+      HTTPS-metadata validation on, and never replace the signature check with a custom validator.
+    pattern-either:
+      - pattern-regex: \b(ValidateIssuer|ValidateAudience|ValidateLifetime|ValidateIssuerSigningKey|RequireSignedTokens|RequireExpirationTime|RequireHttpsMetadata)\s*=\s*(?:/\*.*?\*/\s*|\(\s*)*(?:false|!\s*true|default)\b
+      - pattern-regex: \bSignatureValidator\s*=(?!=)
+      - pattern-regex: \b(AudienceValidator|LifetimeValidator)\s*=\s*\([^)]*\)\s*=>\s*true\b
+    metadata:
+      category: security
+      cwe: "CWE-347: Improper Verification of Cryptographic Signature"
+  - id: auth-bypass-jwt-verification-off-python
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include: ["*.py"]
+    message: >-
+      JWT verification is switched off, so a forged, expired or foreign token would be accepted.
+      Verify the signature, audience, expiry and issuer, with an algorithm list that never
+      includes "none".
+    pattern-either:
+      - pattern-regex: '\bverify_(signature|aud|exp|iss)["'']?\s*\]?\s*[:=]\s*False\b'
+      - pattern-regex: '\bjwt\.decode\((?:[^()]|\([^()]*\))*?\bverify\s*=\s*False\b'
+      - pattern-regex: '\balgorithms\s*=\s*\[[^\]]*["'']none["'']'
+    metadata:
+      category: security
+      cwe: "CWE-347: Improper Verification of Cryptographic Signature"
+  - id: auth-bypass-jwt-verification-off-node
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include: ["*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs", "*.vue", "*.svelte", "*.astro"]
+    message: >-
+      JWT verification is weakened (expiry ignored, or the "none" algorithm allowed), so a forged
+      or expired token would be accepted. Verify expiry and pin a real signing algorithm.
+    pattern-regex: '\bignoreExpiration["'']?\s*\]?\s*[:=]\s*true\b|\balgorithms\s*:\s*\[[^\]]*["'']none["'']'
+    metadata:
+      category: security
+      cwe: "CWE-347: Improper Verification of Cryptographic Signature"
+  - id: auth-bypass-any-tenant-authority
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include: ["*.cs", "*.razor", "*.cshtml", "*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs", "*.vue", "*.svelte", "*.astro", "*.py", "*.html", "*.htm", ".env*", "*.json", "*.yaml", "*.yml", "*.bicep", "*.tf", "*.config"]
+    message: >-
+      The sign-in authority accepts any Microsoft tenant or personal account ("common",
+      "organizations" or "consumers"), so a user from outside the app's own organization could sign
+      in. Use the app's own tenant id. (The shared signing-key and token endpoints,
+      .../common/discovery/... and .../common/oauth2/..., are not an authority.)
+    pattern-either:
+      - pattern-regex: '(?i)(?<![a-z])tenant_?id["'']?\s*(?:[:=]|\bstring\s*=)\s*["'']?(common|organizations|consumers)\b(?![\w.(-])'
+      - pattern-regex: '(?i)tenant_?id["'']?\s*\n\s*value:\s*["'']?(common|organizations|consumers)\b(?![\w.(-])'
+      - pattern-regex: '(?i)\blogin\.microsoftonline\.com/(common|organizations|consumers)\b(?!/(discovery|oauth2)/)'
+    metadata:
+      category: security
+      cwe: "CWE-287: Improper Authentication"
+  - id: auth-bypass-authjs-credentials
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include: ["*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs", "*.vue", "*.svelte", "*.astro"]
+    message: >-
+      The Auth.js Credentials provider signs users in with a username and password the app checks
+      itself, bypassing the identity provider. Remove it and sign in through the configured
+      identity provider.
+    pattern-regex: '["''](next-auth|@auth/[\w-]+)/providers/credentials["'']'
+    metadata:
+      category: security
+      cwe: "CWE-288: Authentication Bypass Using an Alternate Path or Channel"
+  - id: auth-bypass-hardcoded-password-check
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include: ["*.cs", "*.razor", "*.cshtml", "*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs", "*.vue", "*.svelte", "*.astro", "*.py"]
+    message: >-
+      A password is compared with a value written in the code, so anyone who reads the source can
+      sign in. Check credentials through the identity provider instead.
+    pattern-either:
+      - pattern-regex: '(?i)\b(password|passwd|pwd)(?:\s*\.\s*\w+\s*\(\s*\))*\s*(===?|!==?)\s*("[^"\n]+"|''[^''\n]+'')'
+      - pattern-regex: '(?i)("[^"\n]+"|''[^''\n]+'')\s*(===?|!==?)\s*(password|passwd|pwd)\b'
+      - pattern-regex: '(?i)\b(password|passwd|pwd)\s*\.\s*Equals\(\s*"[^"\n]+"'
+    metadata:
+      category: security
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+  - id: auth-bypass-test-auth-handler-dotnet
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include: ["*.cs", "*.razor", "*.cshtml"]
+    message: >-
+      A test or fake authentication handler is part of the application: it signs requests in
+      without checking any credential. Keep test sign-in handlers in test projects only.
+    pattern-either:
+      - pattern-regex: '\bclass\s+\w*(Test|Fake|Mock|Dummy|Stub|Bypass|Local(?=[A-Z])|Dev(?:elopment)?(?=[A-Z]))\w*\s*:\s*AuthenticationHandler<'
+      - pattern-regex: '\bAddScheme<[^>]*\b\w*(Test|Fake|Mock|Dummy|Stub|Bypass|Local(?=[A-Z])|Dev(?:elopment)?(?=[A-Z]))\w*Handler>'
+    metadata:
+      category: security
+      cwe: "CWE-288: Authentication Bypass Using an Alternate Path or Channel"

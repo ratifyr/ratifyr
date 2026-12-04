@@ -1,0 +1,1 @@
+The repository's sign-in setting was changed after this draft, to settle the policy conflicts shown at review. Redraft the specification against the authentication requirement as it is now: a requirement the new setting allows becomes ordinary stories; one that still conflicts stays a recorded conflict, not a story. Nothing else about the requirements changed.

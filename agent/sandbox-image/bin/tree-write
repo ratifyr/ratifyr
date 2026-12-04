@@ -1,0 +1,84 @@
+#!/usr/bin/python3 -I
+"""tree-write <relpath>: the platform's one way to write a file into the agent-shared work tree.
+
+Auth Phase 3a, ruling R5. The work tree (/workspace/repo) is group-writable by the `agent` user, so
+any directory or file in it may be a symlink the agent planted -- a plain `open(path, "w")` by the
+platform (`vscode`) would follow it and overwrite a platform secret. So this never resolves a path:
+
+  * it walks from /workspace/repo one component at a time with O_DIRECTORY|O_NOFOLLOW, holding each
+    directory open, and creates a missing directory as 2775 group aidw -- a symlinked component
+    fails (ELOOP/ENOTDIR) instead of being followed;
+  * it writes a temp file through the final directory's fd (O_EXCL|O_NOFOLLOW), sets it 0664 group
+    aidw with fchown/fchmod (the agent must be able to edit what the platform wrote, and a 0600
+    mkstemp file broke every .NET build), and renames it over the target within that same fd. The
+    rename replaces whatever entry is there, a symlink included, and never writes through it.
+
+Nothing is checked and then used later, so there is nothing to race. Content comes on stdin. Exit 0
+on success; otherwise non-zero with a one-line reason on stderr. <relpath> is relative to
+/workspace/repo and may not be absolute or hold `..`, `.` or empty components.
+"""
+import grp
+import os
+import secrets
+import sys
+
+ROOT = "/workspace/repo"
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def fail(reason: str) -> None:
+    print(f"tree-write: {reason}", file=sys.stderr)
+    sys.exit(1)
+
+
+def open_or_create_dir(name: str, parent: int, gid: int) -> int:
+    try:
+        return os.open(name, DIR_FLAGS, dir_fd=parent)
+    except FileNotFoundError:
+        pass
+    try:
+        os.mkdir(name, 0o775, dir_fd=parent)
+    except FileExistsError:
+        pass
+    fd = os.open(name, DIR_FLAGS, dir_fd=parent)
+    os.fchown(fd, -1, gid)
+    os.fchmod(fd, 0o2775)
+    return fd
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        fail("usage: tree-write <relpath>  (content on stdin)")
+    rel = sys.argv[1]
+    parts = rel.split("/")
+    if rel.startswith("/") or any(p in ("", ".", "..") for p in parts):
+        fail(f"{rel!r}: must be relative to {ROOT}, without '..', '.' or empty components")
+    data = sys.stdin.buffer.read()
+    gid = grp.getgrnam("aidw").gr_gid
+    try:
+        dfd = os.open(ROOT, DIR_FLAGS)
+        for name in parts[:-1]:
+            nxt = open_or_create_dir(name, dfd, gid)
+            os.close(dfd)
+            dfd = nxt
+        leaf = parts[-1]
+        tmp = f".{leaf}.tree-write-{secrets.token_hex(8)}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+        try:
+            os.fchown(fd, -1, gid)
+            os.fchmod(fd, 0o664)
+            with open(fd, "wb") as f:
+                f.write(data)
+            os.rename(tmp, leaf, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+    except OSError as e:
+        fail(f"{rel}: {e.strerror}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,40 @@
+# Platform-owned rules (design spec 2026-10-04 §0). The platform-artifact rules (`aidw-*`) are
+# ERROR since Phase 0b: they gate under every posture and can never be closed as a known gap
+# (repo_scan.is_gating, gates/remediation_evaluate_checks.accounted_for). The token-validation rules
+# that were report-only here moved to auth-bypass.yaml (Phase 2), where they gate. Messages never
+# name the platform prefix: they can end up copied into a repository.
+rules:
+  - id: aidw-test-auth-seam
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Platform-generated test sign-in backdoor: while this environment variable is set, anyone can
+      sign in as any user with any role. Delete the seam handler or endpoint and every reference to
+      the variable -- end-to-end tests sign in through the real identity provider.
+    pattern-regex: AIDW_TEST_AUTH
+    metadata:
+      category: security
+      cwe: "CWE-288: Authentication Bypass Using an Alternate Path or Channel"
+  - id: aidw-fixed-test-password
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Platform-generated fixed test password: anyone who knows it can sign in. Delete the seeded
+      users and the password entirely -- test personas come from the identity provider.
+    pattern-regex: AidwTest!1
+    metadata:
+      category: security
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+  - id: aidw-platform-name
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      A reference to the code-generation platform's internal names, left over from a retired test
+      sign-in setup (an environment variable, a sign-in script, or a platform path). Delete it --
+      the application and its tests must not depend on the platform that built them.
+    # Underscore / slash / the old setup file name only -- never `aidw-`, so this rule's own
+    # `ruleid:` test annotations (and every other aidw-* rule id) don't match it.
+    pattern-regex: (?i)\baidw(?:[_/]|\.global-setup)
+    metadata:
+      category: security
+      cwe: "CWE-288: Authentication Bypass Using an Alternate Path or Channel"

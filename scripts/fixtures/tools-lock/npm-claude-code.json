@@ -1,0 +1,52 @@
+{
+  "_note": "Recorded from registry.npmjs.org on 2026-11-23, trimmed to five versions; dist-tags.stable edited to 2.1.325 so the self-test exercises the cap. integrity values are rewritten by the self-test to match its stand-in tarballs.",
+  "name": "@anthropic-ai/claude-code",
+  "dist-tags": {
+    "stable": "2.1.325",
+    "latest": "2.1.330"
+  },
+  "time": {
+    "2.1.300": "2026-10-14T14:27:26.554Z",
+    "2.1.323": "2026-11-12T20:29:28.626Z",
+    "2.1.325": "2026-11-13T20:07:25.823Z",
+    "2.1.326": "2026-11-16T18:43:39.005Z",
+    "2.1.330": "2026-11-20T19:16:01.070Z"
+  },
+  "versions": {
+    "2.1.300": {
+      "version": "2.1.300",
+      "dist": {
+        "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.300.tgz",
+        "integrity": "sha512-EOOmbzTxKxiukfV8T7K2+uDIxt8kR1vn+hgLB464HdjH1fZWS+qAc/nY6GYThcbe4kTqQOCFnyOcFKMXOxl+PQ=="
+      }
+    },
+    "2.1.323": {
+      "version": "2.1.323",
+      "dist": {
+        "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.323.tgz",
+        "integrity": "sha512-6YjP5aY9xKZfYsYOoUDZ/AKNbPCSOnjMvSI2vdfoBjBN5adCeQIZ3u/QkEFK21Z0PMdssQWOyw75a1IeS0B65g=="
+      }
+    },
+    "2.1.325": {
+      "version": "2.1.325",
+      "dist": {
+        "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.325.tgz",
+        "integrity": "sha512-OUxCb0sx734zJh9zGTP9oF01gZ44DCGFaw7hgD4byepjRRGyvHzgUOwC7dlCgVIljV6CiEVDjq+anY3GUvKFQw=="
+      }
+    },
+    "2.1.326": {
+      "version": "2.1.326",
+      "dist": {
+        "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.326.tgz",
+        "integrity": "sha512-F7OqxXKogQYUs+RN1903IWlXGuxn8iwAykx+umRbDKvoBeK0Xm6cdgQx9auu5dtsB+DczN58/EFrlaU8pLfgJg=="
+      }
+    },
+    "2.1.330": {
+      "version": "2.1.330",
+      "dist": {
+        "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.330.tgz",
+        "integrity": "sha512-KQMl6kixLMGHRCDUhkUPebuBhw13MpxlH3+17QzHQx40FNVd1z3uFKUSqQXB5zF9vLQGcpoC/8wWe5R35lsWvQ=="
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "_note": "PLACEHOLDER keyring: one throwaway Ed25519 public key whose private half was discarded when it was generated (2026-11-21), so no token verifies against it. The release process replaces it with the issuer key from ratifyr/ops (the issuer CLI keeps the private key in the ops vault). Rotate by adding a kid, never by editing one.",
+  "keys": {
+    "placeholder-2026-11": "cmyf82skIj2TnirFkEKBjDIJ7E_oawrWqITwyUePrBQ"
+  }
+}

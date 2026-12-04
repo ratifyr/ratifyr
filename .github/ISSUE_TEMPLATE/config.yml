@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/ratifyr/ratifyr/security/advisories/new
+    about: Report vulnerabilities privately through GitHub's private vulnerability reporting, never in a public issue.
+  - name: Licensing and commercial questions
+    url: https://bancroftway.com
+    about: Prices, licenses and consulting.

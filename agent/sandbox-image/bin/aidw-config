@@ -1,0 +1,108 @@
+#!/usr/bin/python3 -I
+"""aidw-config -- the coding agent's side of the repository's config list (design spec 2026-10-21,
+Goals 3 and 5).
+
+  aidw-config declare NAME [--secret] [--value V] [--required-at-startup] --purpose "..."
+      Records that the code needs setting NAME: one JSON line appended to
+      <repo root>/agent-work/config-declarations.jsonl, which the platform harvests into the list after
+      the turn (config_harvest.harvest -> repo_test_config.merge_declared). The name is checked first
+      by the shared leaf (/opt/aidw-hooks/config_names.py: the env-name pattern, reserved names, the
+      platform's sign-in names). A secret never gets a value from the AI (C4): --value with --secret,
+      or on a name that looks like a credential (always a secret), is refused.
+  aidw-config env
+      Prints `export NAME='value'` for each ordinary setting with a value a person set or confirmed,
+      from the names snapshot agent-work/config-names.json, for `eval "$(aidw-config env)"` before the
+      agent's own test runs: the values the platform's test runs get (config.env). An AI-proposed
+      value is left out until a person confirms it, as for those runs. No secret is ever in the
+      snapshot, so none is ever printed.
+
+The repo root is CLAUDE_PROJECT_DIR when set, else git's top-level of the current directory (a `cd`
+into a subdirectory changes nothing), else the current directory. Root-owned and run as its caller
+(the agent): it writes only into the agent's own tree, and both files are the agent's -- input to
+the platform, never authority (the harvest re-checks every rule).
+"""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+sys.path.insert(0, "/opt/aidw-hooks")
+import config_names  # noqa: E402 -- the shared stdlib leaf, beside the Stop hooks
+
+DECLARATIONS = "agent-work/config-declarations.jsonl"
+SNAPSHOT = "agent-work/config-names.json"
+
+
+def repo_root() -> str:
+    start = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    try:
+        out = subprocess.run(["git", "-C", start, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return start
+    return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else start
+
+
+def refuse(message: str) -> int:
+    print(f"aidw-config: {message}", file=sys.stderr)
+    return 2
+
+
+def declare(args: argparse.Namespace) -> int:
+    name = args.name
+    if (error := config_names.validate_declared_name(name)) is not None:
+        return refuse(error)
+    secret = args.secret or config_names.is_secret_like(name)
+    if args.value is not None and secret:
+        why = "--secret was given" if args.secret else f"{name} looks like a credential, so it is always a secret"
+        return refuse(f"refused: {why}, and a secret never gets a value from the AI (C4). Declare it without "
+                      "--value; a person sets its value in the repository's Settings.")
+    purpose = " ".join(args.purpose.split())
+    if not purpose:
+        return refuse("--purpose must say, in one line, what the setting controls")
+    record = {"name": name, "secret": secret, "purpose": purpose, "required_at_startup": args.required_at_startup}
+    if args.value:
+        record["value"] = args.value
+    path = os.path.join(repo_root(), DECLARATIONS)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+    print(f"declared {name} ({'secret' if secret else 'ordinary'})")
+    return 0
+
+
+def env(_args: argparse.Namespace) -> int:
+    try:
+        with open(os.path.join(repo_root(), SNAPSHOT), encoding="utf-8") as fh:
+            rows = json.load(fh)
+    except (OSError, ValueError):
+        print(f"aidw-config: no config list in this sandbox yet ({SNAPSHOT})", file=sys.stderr)
+        return 0
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or row.get("kind") != "value" or row.get("proposed") is not False:
+            continue
+        name, value = row.get("name"), row.get("value")
+        if (isinstance(name, str) and isinstance(value, str) and value and config_names.ENV_NAME_RE.fullmatch(name)
+                and not config_names.is_reserved_env_name(name)):
+            print(f"export {name}={shlex.quote(value)}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="aidw-config", description="Declare and read the repository's config settings.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    dec = sub.add_parser("declare", help="declare a setting the code reads")
+    dec.add_argument("name")
+    dec.add_argument("--secret", action="store_true", help="a credential: a person sets its value, never the AI")
+    dec.add_argument("--value", help="a proposed value (ordinary settings only)")
+    dec.add_argument("--required-at-startup", action="store_true", help="the app cannot start without it")
+    dec.add_argument("--purpose", required=True, help="one line: what the setting controls")
+    dec.set_defaults(run=declare)
+    sub.add_parser("env", help="print export lines for the confirmed ordinary values").set_defaults(run=env)
+    args = parser.parse_args()
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

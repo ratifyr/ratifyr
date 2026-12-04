@@ -1,0 +1,366 @@
+{
+  "$defs": {
+    "AcceptanceCriterion": {
+      "description": "One acceptance criterion in a specification draft: the model's placeholder id, the ledger id it revises\n(if any) and its text.",
+      "properties": {
+        "deferred": {
+          "default": false,
+          "description": "True when the requirements mark this criterion for a LATER phase ('deferred', 'later', 'do not build yet'): specified and reviewed now, but excluded from this ticket's build/test scope. Deferral is NOT retirement -- the item stays in the document, parked. A criterion inside a deferred story is deferred automatically.",
+          "title": "Deferred",
+          "type": "boolean"
+        },
+        "description": {
+          "description": "One specific, testable condition and its expected outcome.",
+          "title": "Description",
+          "type": "string"
+        },
+        "existing_ac_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stable id of the Acceptance Criterion this revises -- copied CHARACTER-FOR-CHARACTER from your immediately-prior draft or the approved Specification you were given, never reformatted, never re-derived. The real format is the parent story's own id plus '.' plus a number, e.g. 'US-0001.1' for the 1st criterion of story US-0001 -- ALWAYS a 'US-' prefix (never 'AC-'), always the parent story's full zero-padded number (never 'US-1.1' for 'US-0001.1'). Copy it, do not reconstruct it. None means this is a genuinely new Acceptance Criterion.",
+          "title": "Existing Ac Id"
+        },
+        "id": {
+          "description": "Your own placeholder id for this AC in this response (e.g. 'ac-a') -- the real, stable id is assigned deterministically by the caller from existing_ac_id/None, never by you; this field is ignored when existing_ac_id is set. Never write a real-looking id here (US-####.#) unless it is copied from existing_ac_id -- a placeholder that merely LOOKS real is treated as an attempted renumbering and rejected.",
+          "title": "Id",
+          "type": "string"
+        },
+        "ui_related": {
+          "default": false,
+          "description": "True when satisfying this criterion involves something the user sees or interacts with (a screen, a component, layout, client-side behavior) -- False for pure backend/API/data logic with no visible surface. A deterministic Plan gate demands at least one wireframe (Wireframe.ac_ids) cite every live ui_related criterion -- set this honestly, not defensively; marking a backend-only criterion true forces an unneeded wireframe, and marking a real UI criterion false lets it slip through unreviewed.",
+          "title": "Ui Related",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "description"
+      ],
+      "title": "AcceptanceCriterion",
+      "type": "object"
+    },
+    "PrdChangeWithoutStory": {
+      "description": "A PRD change this round no story covers -- see check_prd_changes_addressed.",
+      "properties": {
+        "change_id": {
+          "description": "The PRD change id (`PC-n`), copied exactly.",
+          "title": "Change Id",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "description": "One line: why no story in the specification is affected.",
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "change_id"
+      ],
+      "title": "PrdChangeWithoutStory",
+      "type": "object"
+    },
+    "PresenceList": {
+      "description": "Typed replacement for a bare `list[str]` field whenever an empty list is ambiguous: did the\ndetector look and find nothing, or did it never look? `status` makes that explicit instead of\nforcing every reader to guess from an empty list alone.",
+      "properties": {
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "present",
+            "absent"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "values": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Values",
+          "type": "array"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "PresenceList",
+      "type": "object"
+    },
+    "SpecQuestion": {
+      "description": "One entry in the Specification's durable question ledger (user requirement 2026-08-31:\nevery question ever raised is tracked with its resolution, so provenance always traces back\nto the requirements document). The FULL history is re-emitted on every draft -- answered and\nassumed entries included, never dropped.",
+      "properties": {
+        "answer": {
+          "default": "",
+          "description": "For 'answered': the answer, citing the requirements wording that settles it. For 'assumed': the assumption taken. Empty only while 'open'.",
+          "title": "Answer",
+          "type": "string"
+        },
+        "id": {
+          "description": "Stable question id you assign once (e.g. 'q-empty-title') and copy character-for-character on every later draft -- never renumber or re-slug a question that already exists in the ledger.",
+          "title": "Id",
+          "type": "string"
+        },
+        "question": {
+          "title": "Question",
+          "type": "string"
+        },
+        "status": {
+          "description": "'open' = only the human can decide (forces the clarification pause); 'answered' = the requirements document now answers it; 'assumed' = you chose an explicit assumption instead (also recorded in `assumptions`).",
+          "enum": [
+            "open",
+            "answered",
+            "assumed"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "suggested_choices": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Suggested Choices",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "question",
+        "status"
+      ],
+      "title": "SpecQuestion",
+      "type": "object"
+    },
+    "StoryDecision": {
+      "description": "What this ticket does to one story of the last-approved specification -- see\ngates/ledger_sync_checks.check_story_decisions, which requires one row per approved story and\nchecks the decision against what the draft actually does.",
+      "properties": {
+        "decision": {
+          "anyOf": [
+            {
+              "enum": [
+                "unchanged",
+                "modified",
+                "retired"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "'unchanged': this ticket's requirements leave the story as it is. 'modified': they change it -- you re-emit it citing existing_us_id with the new wording or criteria, add a criterion, retire one of its criteria, or reopen one via bug_affected_ac_ids (a bug fix changes what must be delivered even with the wording untouched). 'retired': they remove it -- you list it in retired_us_ids. A new requirement that contradicts, narrows or replaces the story changes it even when it never names it. Seeded null; never leave it null.",
+          "title": "Decision"
+        },
+        "prd_change_ids": {
+          "description": "This round's PRD changes (`PC-n`, from the requirements PRD merge) this decision accounts for -- only on a 'modified' or 'retired' decision. Copy the ids exactly.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Prd Change Ids",
+          "type": "array"
+        },
+        "reason": {
+          "default": "",
+          "description": "One line: why, weighed against this ticket's requirements (for a change, which requirement drives it).",
+          "title": "Reason",
+          "type": "string"
+        },
+        "us_id": {
+          "description": "The approved story's id, copied character-for-character (e.g. 'US-0003').",
+          "title": "Us Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "us_id"
+      ],
+      "title": "StoryDecision",
+      "type": "object"
+    },
+    "UserStory": {
+      "description": "One user story in a specification draft: the model's placeholder id, the ledger id it revises (if any),\nits narrative and its acceptance criteria.",
+      "properties": {
+        "acceptance_criteria": {
+          "items": {
+            "$ref": "#/$defs/AcceptanceCriterion"
+          },
+          "title": "Acceptance Criteria",
+          "type": "array"
+        },
+        "access": {
+          "default": null,
+          "description": "Who may use this story: 'anonymous' (no sign-in), 'signed_in' (any signed-in user), 'roles' (only users holding one of `roles`), or 'no_route' (the story has no page or API of its own). Exactly one per story you add or change. Re-citing a story without it keeps the access it already has; a story never tagged reads as signed_in.",
+          "enum": [
+            "anonymous",
+            "signed_in",
+            "roles",
+            "no_route",
+            null
+          ],
+          "title": "Access"
+        },
+        "deferred": {
+          "default": false,
+          "description": "True when the requirements mark this story for a LATER phase ('deferred', 'later', 'do not build yet', a 'Later' section): still fully specified -- title, narrative, acceptance criteria -- and shown to the reviewer, but parked: no tests or code are demanded for it in this ticket, and all of its criteria defer with it. Deferral is NOT retirement: never put a merely-deferred item in retired_us_ids. When a later revision moves it into the build-now scope, re-emit it citing its existing id with deferred=false.",
+          "title": "Deferred",
+          "type": "boolean"
+        },
+        "existing_us_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The stable id of the User Story this revises -- copied CHARACTER-FOR-CHARACTER from your immediately-prior draft or the approved Specification you were given, never reformatted, never re-derived. The real format is always 4-digit zero-padded, e.g. 'US-0001' (never 'US-1'). Copy it, do not reconstruct it -- never invented, never a retired id. None means this is a genuinely new User Story. Citing a currently-DEFERRED story id is how you promote it when the requirements move it into the build-now scope.",
+          "title": "Existing Us Id"
+        },
+        "id": {
+          "description": "Your own placeholder id for this story in this response (e.g. 'story-a') -- the real, stable id is assigned deterministically by the caller from existing_us_id/None, never by you; this field is ignored when existing_us_id is set. Never write a real-looking id here (US-####) unless it is copied from existing_us_id -- a placeholder that merely LOOKS real is treated as an attempted renumbering and rejected.",
+          "title": "Id",
+          "type": "string"
+        },
+        "narrative": {
+          "description": "\"As a <role>, I want <capability>, so that <benefit>\".",
+          "title": "Narrative",
+          "type": "string"
+        },
+        "roles": {
+          "description": "Only with access='roles': the role values (copied exactly from the repository's role catalog) that may use this story -- a user needs any one of them. Empty for every other access.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Roles",
+          "type": "array"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "narrative"
+      ],
+      "title": "UserStory",
+      "type": "object"
+    }
+  },
+  "description": "A specification draft: title, summary, the kind of work, the user stories and what the ticket retires\nor reopens.",
+  "properties": {
+    "assumptions": {
+      "$ref": "#/$defs/PresenceList",
+      "description": "Explicit assumptions taken during drafting -- mirrors any question answered with status='assumed' (see SpecQuestion.status) -- or an explicit absent+reason when none were needed."
+    },
+    "attachment_notes": {
+      "description": "Your own distillation of what each provided attachment (screenshot, document, etc.) actually showed and how it informed this specification -- one entry per attachment, in the order given. Empty when no attachments were provided; never invent an entry for a ticket that had none.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Attachment Notes",
+      "type": "array"
+    },
+    "bug_affected_ac_ids": {
+      "description": "Stable ids of existing, LIVE Acceptance Criteria (copied CHARACTER-FOR-CHARACTER, e.g. 'US-0001.1') that a bug report in the raw requirements is actually about, even though their wording is unchanged -- the criterion was always correctly specified, the built code just doesn't implement it. Only meaningful when work_kind='bug'; leave empty when the ticket needs no action (duplicate, already-fixed, user error) or when a real wording fix already covers it via existing_ac_id -- do not force-populate this just because work_kind='bug'. Naming an id here reopens it for delivery (clears its coded/tested stamps on approval) without treating its wording as changed. Never name an id you're also retiring via retired_ac_ids in this same response -- reopening and removing are contradictory.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Bug Affected Ac Ids",
+      "type": "array"
+    },
+    "out_of_scope": {
+      "$ref": "#/$defs/PresenceList",
+      "description": "Things explicitly decided NOT to build for this ticket, or an explicit absent+reason when nothing was excluded."
+    },
+    "prd_changes_without_story": {
+      "description": "This round's PRD changes (`PC-n`) that no story covers -- e.g. a requirement the specification never had -- each with a reason. Every PRD change is either cited by a modified/retired story decision or listed here.",
+      "items": {
+        "$ref": "#/$defs/PrdChangeWithoutStory"
+      },
+      "title": "Prd Changes Without Story",
+      "type": "array"
+    },
+    "questions": {
+      "description": "The COMPLETE question ledger -- every question ever raised across all drafts of this ticket with its current status, answered and assumed entries included. Any 'open' entry routes the draft to the clarification pause instead of the human gate.",
+      "items": {
+        "$ref": "#/$defs/SpecQuestion"
+      },
+      "title": "Questions",
+      "type": "array"
+    },
+    "retired_ac_ids": {
+      "description": "Stable ids of Acceptance Criteria (from the ledger/approved Specification you were given -- copied CHARACTER-FOR-CHARACTER, e.g. 'US-0001.1', always a 'US-' prefix, never 'AC-') that no longer belong in this specification -- cut, descoped, or superseded. Name them here explicitly; simply leaving an old AC out of this draft does NOT retire it (a deterministic gate only ever retires an id you name). Never list an id you're also revising via existing_ac_id in this same response -- revise or retire, not both.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Retired Ac Ids",
+      "type": "array"
+    },
+    "retired_us_ids": {
+      "description": "Same as retired_ac_ids, for stable User Story ids (e.g. 'US-0001', copied character-for-character). Retiring a story also retires its still-active acceptance criteria automatically -- you don't need to repeat them in retired_ac_ids too, though you may.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Retired Us Ids",
+      "type": "array"
+    },
+    "story_decisions": {
+      "description": "Ticket mode only (the project already has an approved specification): exactly one row per story in that approved specification -- seeded for you, one undecided row each. Empty on a project's first ticket.",
+      "items": {
+        "$ref": "#/$defs/StoryDecision"
+      },
+      "title": "Story Decisions",
+      "type": "array"
+    },
+    "summary": {
+      "minLength": 1,
+      "title": "Summary",
+      "type": "string"
+    },
+    "title": {
+      "minLength": 1,
+      "title": "Title",
+      "type": "string"
+    },
+    "user_stories": {
+      "items": {
+        "$ref": "#/$defs/UserStory"
+      },
+      "title": "User Stories",
+      "type": "array"
+    },
+    "work_kind": {
+      "default": "feature",
+      "description": "What this ticket's raw requirements actually ask for: 'bug' when the text reports something broken/regressed/failing in EXISTING behavior (error reports, 'X stopped working', wrong output); 'feature' for new or changed capability, including enhancements and chores. Classify from the requirements text itself -- downstream stages gate a reproduce-first debugging discipline on 'bug', so a misclassified feature costs a pointless debugging pass and a misclassified bug skips the discipline the fix depends on.",
+      "enum": [
+        "bug",
+        "feature"
+      ],
+      "title": "Work Kind",
+      "type": "string"
+    }
+  },
+  "required": [
+    "title",
+    "summary",
+    "assumptions",
+    "out_of_scope"
+  ],
+  "title": "Specification",
+  "type": "object"
+}

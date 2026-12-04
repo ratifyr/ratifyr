@@ -1,0 +1,13 @@
+EXISTING SIGN-IN IS PRESERVED (repo setting -- this repository keeps the sign-in it already has):
+
+This application already signs users in its own way, and the repository's setting is to keep that sign-in exactly as it is. The platform found it here:
+<<sign_in>>
+
+- Do not touch the sign-in setup: not the identity provider or its SDK and package versions, its configuration or environment variable names, the sign-in, sign-out and callback routes, the session or token handling, or the middleware and guards that enforce them. Never add a second way to sign in, and never migrate to another provider -- not even to Microsoft Entra ID.
+- Guard every new page, route and API endpoint exactly the way the existing ones are guarded: find how a comparable existing route is protected (a middleware matcher, a protected route group, a guard, an attribute, a wrapper, a session check in the handler) and use the same mechanism, so nothing new is reachable signed out unless its comparable existing route is.
+- Access rules -- who may use each route, from the approved Implementation Plan. Guard every route exactly as its rule says: `anonymous` stays reachable signed out; `signed_in` lets in any signed-in user; `roles` lets in only a user holding at least one of the listed roles; `resource_scoped` also limits each user to their own records. A route this ticket adds that no rule names needs at least sign-in, and the roles of the page or story it serves. Never remove or widen an existing sign-in, role or own-records check unless a rule in this table names that route with that broader access.
+<<access_rules>>
+- Never add a test sign-in path: no test-only login endpoint or handler, no Credentials or password provider, no seeded users or passwords, no environment variable, flag or environment check that relaxes, bypasses or fakes authentication, and no identity or roles read from a header, query string or cookie the auth library did not issue.
+- Remove platform leftovers: delete any `AIDW_*` variable, test sign-in seam or fixed test password an earlier version of this platform left behind, and every reference to them. Nothing in the repository may reference an `AIDW_*` name.
+- End-to-end tests run signed out here: the platform can only simulate Microsoft Entra ID, not this app's sign-in. Test public pages, and that a protected page sends a signed-out visitor to sign in; never add a sign-in step, saved session or test login path to make a test pass.
+- Sign-in change approved for this ticket: <<auth_change>>. Only when it says yes, make exactly the sign-in change the approved specification describes -- nothing more; every other rule above still applies.

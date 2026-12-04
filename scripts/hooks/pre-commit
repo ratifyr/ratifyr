@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Opt-in local pre-commit (scripts/hooks/install.sh): gitleaks over the repository, then each image
+# built on this machine checked by the imagescan image with the policy files release.yml uses
+# (scripts/security-checks/imagescan.sh: size budget, trivy with the image's accepted findings, dockle,
+# hadolint). Building stays dev.ps1's job (the bases need local digests): an image not built here is
+# skipped with a note, never built by the hook.
+#   AIDW_IMAGESCAN_IMAGE        imagescan image (default ratifyr-imagescan:dev, built from ratifyr/images)
+#   AIDW_HOOK_<NAME>_IMAGE      image to check per name (default ratifyr-<name>:latest)
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+export IMAGESCAN="${AIDW_IMAGESCAN_IMAGE:-ratifyr-imagescan:dev}"
+
+fail=0
+run() { echo "== $* =="; "$@" || { echo "FAILED: $*"; fail=1; }; }
+
+run scripts/security-checks/gitleaks.sh .
+out="$(mktemp -d)"
+for name in frontend agent sandbox; do
+  var="AIDW_HOOK_$(echo "$name" | tr '[:lower:]' '[:upper:]')_IMAGE"
+  image="${!var:-ratifyr-$name:latest}"
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+    echo "== $name: $image is not built locally; skipped (set $var to check another tag) =="
+    continue
+  fi
+  # Scan it under a candidate tag, as release.yml does: dockle's DKL-DI-0006 rejects any image
+  # referenced by `latest`, which is only the local dev tag here, never what a release ships.
+  candidate="ratifyr-$name:candidate-local"
+  docker tag "$image" "$candidate"
+  run bash scripts/security-checks/imagescan.sh "$name" "$candidate" "$out"
+  docker rmi "$candidate" >/dev/null
+done
+exit $fail

@@ -1,0 +1,14 @@
+# SHA-256 of lowercased values that must never reach the public tree (scripts/check-public-tree.mjs).
+# Never write the value itself here; add one with: node scripts/check-public-tree.mjs --hash <value>
+d961e8452d4043369409f92c399c10df61d38c64c6cdf5b4214414ec390e96d4  # Azure tenant id of the development subscription
+d3f410500ebaa4159b6b8cef9aa0e1c5091c10c297794686009e22eeb14b0074  # Azure subscription id
+3e15d0ce1a8952be76f8d34215229a9dd7c64cb914897f57a72cb168b2ac6ef8  # Azure account sign-in name
+171adbcd70ce4c21912de3125637b987cfb34331b7e096c0cea3c687c479dbd2  # infra/params/nonprod.bicepparam identifier (tenant / app / Entra object)
+79991998abd1a78e460abe8ba3618f293bd46d92b19d5aabb20c8cc442601455  # infra/params/nonprod.bicepparam identifier (tenant / app / Entra object)
+651bcbb01a3e5c3d60720870da8c9bba1ae3f46680a8c9e7616f155d3e12a7d1  # the development config vault name
+8401cfcdc68e26f3d4b9afca63b55e84e27ae8304741614a9dca2be94e8fab0f  # the owner's git email
+856f44c3ceab1a7c24e11c21b21a3f539f406a8c644eee087b5a5edb778fbabb  # the owner's email
+1e1e7abd721e818141e63a195a10428b7d665717651a0249d1f36d24e8819fca  # the owner's email domain
+3107c6e6bd81ce8f6d99aaa7737d04274019977e01f0f3d07d6429b55b23a2b9  # the development machine's user profile name
+1ca629fd3b6e66368eca5529a1ca555252f6c0b2516493e29cdc651439fc29b1  # the owner's surname
+ff0280c0da08ef6ce0dfaf9c7733f3110a75fb5eb1c65565bbe0838eb69a1a52  # the development Entra app registration id

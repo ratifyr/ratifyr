@@ -1,0 +1,39 @@
+name: Badge
+description: >
+  Writes one CI job's shields.io endpoint JSON (badges/<name>.json) and uploads it as the artifact
+  badge-<name>. ci.yml calls it only on pushes to main, and its publish-badges job commits the files to
+  the `badges` branch.
+inputs:
+  name:
+    description: Badge file name, also the label unless `label` is set.
+    required: true
+  status:
+    description: The calling job's `job.status`.
+    required: true
+  label:
+    description: Badge label.
+    required: false
+    default: ""
+  message:
+    description: Message when the job succeeded (default "passing"); a failed job always reads "failing".
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        LABEL: ${{ inputs.label }}
+        STATUS: ${{ inputs.status }}
+        MESSAGE: ${{ inputs.message }}
+      run: |
+        mkdir -p badges
+        if [ "$STATUS" = success ]; then color=brightgreen; msg="${MESSAGE:-passing}"; else color=red; msg=failing; fi
+        jq -n --arg l "${LABEL:-$NAME}" --arg m "$msg" --arg c "$color" \
+          '{schemaVersion: 1, label: $l, message: $m, color: $c}' > "badges/$NAME.json"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: badge-${{ inputs.name }}
+        path: badges/${{ inputs.name }}.json
+        retention-days: 7

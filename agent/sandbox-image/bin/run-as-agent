@@ -1,0 +1,105 @@
+#!/bin/bash
+# run-as-agent <run|verify|app|cli> -- <command>
+#
+# The ONE sudoers entry in this image (sudoers.d/aidw): `vscode` (the platform) runs every piece of
+# repo content -- installs, builds, tests, the app, the agent CLIs, scanners on agent-written files
+# -- as the separate `agent` user through this root-owned script, with `sudo -n`. Auth Phase 3a,
+# rulings R1/R4 (docs/superpowers/plans/2026-10-14-auth-phase-3a-agent-boundary.md).
+#
+# It validates the SHAPE of its arguments only (known mode, literal `--`, exactly one command
+# argument) and never filters the command's content: the command is handed whole to /bin/sh -c as
+# the agent, so compound commands work and there is nothing to inject into -- the agent already
+# runs arbitrary code by design; the boundary is the uid, not the command text.
+#
+# The child environment is built from scratch with `env -i` from an argument array (never eval,
+# never sourced), in this order -- a later entry replaces an earlier one of the same name:
+#   1. /etc/aidw/image.env   the image's own ENV, generated at build time (Dockerfile, last stage)
+#   2. app mode:             /home/vscode/aidw-env/app.env -- the repo's config values, its secrets
+#                            and the platform's values, for the booted app
+#      run mode:             /home/vscode/aidw-env/config.env -- the ordinary config values a person
+#                            set or confirmed, for the platform's test runs (design spec 2026-10-21, C1)
+#      verify, cli:          neither. A person-set ordinary name (ANTHROPIC_BASE_URL, say) must
+#                            never steer the agent's own CLI.
+#      Both files are vscode's, on a RAM-only tmpfs (0700), written by app_config.prepare_app_env.
+#      A secret thus never enters an agent turn's or a run/verify process's own environment, nor any
+#      on-disk file. A RUNNING app's environment is still readable by every process of the agent uid
+#      (/proc/<pid>/environ), as the app's own code holds it: app values must be test credentials.
+#   3. the operator names sudo's env_keep let through: AIDW_* MIN_* MAX_* AGENT_PROVIDER
+#   4. HOME=/home/agent HUSKY=0 LEFTHOOK=0
+#   5. verify mode: a root-owned-only PATH, a fresh empty HOME, PYTHONNOUSERSITE=1
+#      cli mode:    the CLI credentials (sudo keeps them for every mode; only cli forwards them)
+# Nothing else the caller had survives: sudo's env_reset already dropped it, and step 3 re-filters
+# by name anyway. NODE_OPTIONS, LD_PRELOAD and BASH_ENV come from none of these sources.
+#
+# Env files are NUL-separated KEY=VALUE records: a value is raw bytes, never shell-parsed, so it may
+# hold quotes, `$(...)` or newlines. A malformed key or an unterminated last record refuses the
+# whole launch (fail closed) -- a half-loaded app env would boot an app that misbehaves quietly.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+
+die() { echo "run-as-agent: $*" >&2; exit 64; }
+
+(( $# == 3 )) || die "usage: run-as-agent <run|verify|app|cli> -- <command>"
+mode=$1 sep=$2 cmd=$3
+case $mode in run|verify|app|cli) ;; *) die "unknown mode (expected run, verify, app or cli)" ;; esac
+[[ $sep == -- ]] || die "second argument must be --"
+
+child_env=()
+
+# $1 = file, $2 = the user who must own it. The file is opened FIRST and the open descriptor is
+# what gets checked, so a path swapped after the check can't redirect the read -- and a symlink
+# planted at the path to some root-only file is refused (wrong owner), not read as root.
+read_env_file() {
+  local rec=
+  exec 3<"$1" || die "cannot open $1"
+  [[ $(stat -L -c '%U %F' /dev/fd/3) == "$2 regular"* ]] || die "$1 is not a regular file owned by $2"
+  while IFS= read -r -d '' rec <&3; do
+    [[ $rec =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || die "malformed record in $1"
+    child_env+=("$rec")
+  done
+  [[ -z $rec ]] || die "unterminated last record in $1"
+  exec 3<&-
+}
+
+read_env_file /etc/aidw/image.env root
+# No env file is a valid state: nothing written yet (a fresh tmpfs) means no repo values.
+case $mode in
+  app) env_file=/home/vscode/aidw-env/app.env ;;
+  run) env_file=/home/vscode/aidw-env/config.env ;;
+  *) env_file= ;;
+esac
+if [[ -n $env_file && -e $env_file ]]; then
+  read_env_file "$env_file" vscode
+fi
+
+while IFS= read -r name; do
+  case $name in AIDW_*|MIN_*|MAX_*|AGENT_PROVIDER) child_env+=("$name=${!name}") ;; esac
+done < <(compgen -e)
+
+child_env+=(HOME=/home/agent HUSKY=0 LEFTHOOK=0)
+
+case $mode in
+  verify)
+    # Every dir here is root-owned with no group/other write, so nothing the agent planted (a mise
+    # shim, an /opt/aidw/tools/bin entry, a ~/.bashrc, a usercustomize.py) can answer for a tool.
+    # ponytail: the fresh HOME is never removed (exec below); a few KB per call in a container's
+    # own /tmp -- sweep /tmp/aidw-verify-home.* if a long session ever notices.
+    home=$(mktemp -d /tmp/aidw-verify-home.XXXXXXXXXX)
+    chown agent:aidw "$home"
+    child_env+=(PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "HOME=$home" PYTHONNOUSERSITE=1)
+    ;;
+  cli)
+    for name in COPILOT_GITHUB_TOKEN ANTHROPIC_API_KEY; do
+      if [[ -v $name ]]; then child_env+=("$name=${!name}"); fi
+    done
+    ;;
+esac
+
+cd /workspace/repo || die "no /workspace/repo"
+umask 002
+# --no-new-privs is the one guard that neuters every setuid binary (sudo, su, mount, newgrp...) and
+# file capability for the agent: execve never grants privilege again. --securebits noroot (locked)
+# is belt and braces: should uid 0 ever be reached anyway, it gains no capabilities. The test pins
+# both in every mode (run-as-agent.test.sh).
+exec setpriv --reuid=agent --regid=aidw --init-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
+  --securebits=+noroot,+noroot_locked -- env -i "${child_env[@]}" /bin/sh -c "$cmd"

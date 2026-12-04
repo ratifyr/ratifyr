@@ -1,0 +1,267 @@
+{
+  "_readme": "Provenance record for the 9 third-party skill packs fetch-vendor-plugins.sh builds at Docker build time (and locally, on demand). Since 2026-10-05 (user directive) every pack is fetched at its LATEST upstream commit on every build -- nothing is pinned. The commit each image was actually built from is recorded IN the image (/opt/ai-dev-workflow-plugins/vendor/resolved.txt, also folded into /opt/aidw/tools/agent-clis.json and the deploy run's step summary). `reviewedSha` is the commit a human last reviewed this curation against -- usable as a break-glass pin via VENDOR_REFS=\"name=sha,...\". Every curation assumption (paths, patches, required skills, plugin names, no MCP/LSP/bin/settings) is checked by the script's guards and fails the build when upstream breaks it. This file is tracked in git; the fetched plugin content it describes is NOT (see .gitignore). destDir/wrapper/stripped_paths/extra_files/patches describe what the script does for each entry; they are not machine-parsed -- keep them in sync with the script by hand. The exception: `license`, `license_file` and `license_sha256` ARE machine-read -- the script checks the sha256 of `license_file` in the fetched commit against `license_sha256` and fails the build when upstream changes its license file (re-review the license, then update both), and it writes a MODIFICATIONS.md into each pack root (upstream, commit, license, what was changed or removed) for Apache-2.0 section 4(b). The `skipped` array records plugins that were EVALUATED and deliberately not vendored, with why.",
+  "vendored": [
+    {
+      "name": "superpowers",
+      "license": "MIT",
+      "license_file": "LICENSE",
+      "license_sha256": "a37e0e9697144819e1d965176ac4ae5bc3fa02d11e7812036bbcadf6dafe2400",
+      "sourceUrl": "https://github.com/obra/superpowers.git",
+      "sourcePath": "skills/",
+      "ref": "HEAD (latest at every build)",
+      "reviewedSha": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797",
+      "vendoredAt": "2026-08-12",
+      "vendoredBy": "Bancroftway Systems",
+      "destDir": "obra-superpowers/superpowers/skills",
+      "wrapper": null,
+      "extra_files": [
+        {"from": ".claude-plugin/plugin.json", "to": ".claude-plugin/plugin.json"},
+        {"from": ".claude-plugin/marketplace.json", "to": ".claude-plugin/marketplace.json"}
+      ],
+      "stripped_paths": [],
+      "patches": [],
+      "notes": "All 14 skills copied verbatim with the repo's own .claude-plugin/{plugin,marketplace}.json. hooks/, assets/, docs/, scripts/, tests/, and other-platform (.codex-plugin/, .cursor-plugin/, etc.) directories are top-level repo dirs, siblings of skills/ -- excluded automatically by sourcePath scoping alone, no stripping needed within skills/ itself (verified against a real clone at the pinned sha: byte-identical)."
+    },
+    {
+      "name": "ponytail",
+      "license": "MIT",
+      "license_file": "LICENSE",
+      "license_sha256": "fb1bc6909ac3ef82d5c22106e32ef682b0cff66788fa915fb9b53b15c9d2f3ab",
+      "sourceUrl": "https://github.com/dietrichgebert/ponytail.git",
+      "sourcePath": "skills/",
+      "ref": "2961b52fc1fe6a5a87c7a959a79512e5c2f3ffe5 (v5.2.0, pinned via the Dockerfile's VENDOR_REFS default -- ruling P33: v5.3.0+ declares userConfig, a ~/.config ledger plus an optional webhook bearer token, unvalidated outbound surface)",
+      "reviewedSha": "2ed6c52c9d7e5e56942508591085fd45dea277d3",
+      "vendoredAt": "2026-08-12",
+      "vendoredBy": "Bancroftway Systems",
+      "destDir": "dietrichgebert-ponytail/ponytail/skills",
+      "wrapper": null,
+      "extra_files": [],
+      "stripped_paths": [],
+      "patches": [],
+      "notes": "skills/, hooks/ and the repo's own .claude-plugin/plugin.json (which wires hooks/claude-codex-hooks.json: SessionStart, SubagentStart, UserPromptSubmit -- node scripts) are vendored; since 2026-10-05 plugin hooks ship (user directive), so ponytail's mode is always on where the server enables it -- claude_chat_model._plugin_hook_env_prefix sets PONYTAIL_DEFAULT_MODE per turn (config.PONYTAIL_MODE_BY_STAGE; off elsewhere) and AIDW_PLUGIN_HOOKS_OFF switches it off live. The image pre-sets ~/.claude/.ponytail-statusline-nudged so the hook never asks a headless session to set up a statusline. commands/ (TOML, not Claude Code's .md convention), ponytail-mcp/ (an MCP server) and the .github/ Copilot packaging (it points at the unvendored commands/) are not vendored. LICENSE copied to the plugin root."
+    },
+    {
+      "name": "caveman",
+      "license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "license_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "sourceUrl": "https://github.com/JuliusBrussee/caveman.git",
+      "sourcePath": "skills/caveman/",
+      "ref": "HEAD (latest at every build)",
+      "reviewedSha": "099327780ef69ad88c4cfc15c54314579ac367a4",
+      "vendoredAt": "2026-08-12",
+      "vendoredBy": "Bancroftway Systems",
+      "destDir": "juliusbrussee-caveman/caveman/skills/caveman",
+      "wrapper": null,
+      "extra_files": [],
+      "stripped_paths": [],
+      "patches": [],
+      "notes": "The caveman skill (skills/caveman), its hooks (src/hooks -- SessionStart activation + UserPromptSubmit tracker, node scripts) and the repo's own .claude-plugin/plugin.json (which declares those hooks) are vendored; the rest of the monorepo (engine, proxy, browser extension, MCP server, other caveman-* skills) is not. Since 2026-10-05 plugin hooks ship (user directive): caveman's mode is set per turn by claude_chat_model._plugin_hook_env_prefix (CAVEMAN_DEFAULT_MODE: off for document stages whose prose gates parse, config.PLUGIN_HOOK_DOC_STAGES; on elsewhere) and AIDW_PLUGIN_HOOKS_OFF switches it off live. The image pre-sets ~/.claude/.caveman-nudge-shown so the hook never asks a headless session to set up a statusline. Since 3.0.0 the whole repo is Apache-2.0 (LICENSING.md); LICENSE, NOTICE and LICENSE-MIT (the formerly-MIT skill's notice, which must travel with it) are copied to the plugin root."
+    },
+    {
+      "name": "security-review",
+      "license": "MIT",
+      "license_file": "LICENSE",
+      "license_sha256": "e32449d23085399adc1222f7a17408b730550258e51627c153cb108ca9955823",
+      "sourceUrl": "https://github.com/github/awesome-copilot.git",
+      "sourcePath": "skills/security-review/",
+      "ref": "HEAD (latest at every build)",
+      "reviewedSha": "0a6e37e4e242c944380228fa29dbd14e64ac1b63",
+      "vendoredAt": "2026-08-12",
+      "vendoredBy": "Bancroftway Systems",
+      "destDir": "github-awesome-copilot/security-review/skills/security-review",
+      "wrapper": "wrappers/github-awesome-copilot/plugin.json",
+      "extra_files": [],
+      "stripped_paths": [],
+      "patches": [],
+      "notes": "Skill + its references/ subfolder (bundled reference docs, a legitimate skill component) copied verbatim. No .claude-plugin/plugin.json in source (it's one skill among many in a shared collection repo); wrapper authored fresh. Verified against a real clone at the pinned sha: byte-identical."
+    },
+    {
+      "name": "impeccable",
+      "license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "license_sha256": "02bb8c3b4e70190e3986c0404ad2fd8d639b4f534252d82379cc1b502b6d1812",
+      "sourceUrl": "https://github.com/pbakaus/impeccable.git",
+      "sourcePath": "plugin/",
+      "ref": "HEAD (latest at every build)",
+      "reviewedSha": "5a149f3fdb1b5793f10567233b1dcab98fc305fd",
+      "vendoredAt": "2026-08-14",
+      "vendoredBy": "Bancroftway Systems",
+      "destDir": "pbakaus-impeccable/impeccable",
+      "wrapper": null,
+      "extra_files": [
+        {"from": "LICENSE", "to": "LICENSE"},
+        {"from": "NOTICE.md", "to": "NOTICE.md"}
+      ],
+      "stripped_paths": [
+        ".grok-plugin",
+        "agents",
+        "skills/impeccable/reference/hooks.md",
+        "skills/impeccable/reference/live.md",
+        "skills/impeccable/reference/live-setup.md",
+        "skills/impeccable/scripts/live.mjs",
+        "skills/impeccable/scripts/live-accept.mjs",
+        "skills/impeccable/scripts/live-browser.js",
+        "skills/impeccable/scripts/live-browser-dom.js",
+        "skills/impeccable/scripts/live-browser-ignores.js",
+        "skills/impeccable/scripts/live-browser-session.js",
+        "skills/impeccable/scripts/live-commit-manual-edits.mjs",
+        "skills/impeccable/scripts/live-complete.mjs",
+        "skills/impeccable/scripts/live-copy-edit-agent.mjs",
+        "skills/impeccable/scripts/live-discard-manual-edits.mjs",
+        "skills/impeccable/scripts/live-inject.mjs",
+        "skills/impeccable/scripts/live-insert.mjs",
+        "skills/impeccable/scripts/live-manual-edit-evidence.mjs",
+        "skills/impeccable/scripts/live-poll.mjs",
+        "skills/impeccable/scripts/live-resume.mjs",
+        "skills/impeccable/scripts/live-server.mjs",
+        "skills/impeccable/scripts/live-status.mjs",
+        "skills/impeccable/scripts/live-target.mjs",
+        "skills/impeccable/scripts/live-wrap.mjs",
+        "skills/impeccable/scripts/live"
+      ],
+      "patches": [
+        {
+          "files": "skills/impeccable/**/*.md",
+          "find": "${CLAUDE_SKILL_DIR} | <skill-base-dir> | .claude/skills/impeccable",
+          "replace": "/opt/ai-dev-workflow-plugins/vendor/pbakaus-impeccable/impeccable/skills/impeccable",
+          "reason": "SKILL.md and reference/*.md name the skill's own scripts through a skill-directory placeholder -- Copilot CLI does not reliably resolve a skill's base directory the way Claude Code does, so every form must resolve to where this image actually places the skill. A guard fails the build if any placeholder survives."
+        },
+        {
+          "files": "skills/impeccable/SKILL.md",
+          "find": "extract|live]",
+          "replace": "extract]",
+          "reason": "Removes the just-stripped `live` command from the argument-hint token list."
+        },
+        {
+          "files": "skills/impeccable/SKILL.md",
+          "find": "| `live` | Iterate | Visual variant mode: pick elements in the browser, generate alternatives | [reference/live.md](reference/live.md) |\n",
+          "replace": "",
+          "reason": "Removes the Commands table row pointing at the stripped reference/live.md."
+        },
+        {
+          "files": "skills/impeccable/SKILL.md",
+          "find": "\n**Hooks:** `/impeccable hooks <on|off|status|ignore-rule|ignore-file|ignore-value|reset>` manages the design detector hook for this project (auto-runs the detector after UI file edits and surfaces findings). Load [reference/hooks.md](reference/hooks.md) when the user invokes it with any argument.",
+          "replace": "",
+          "reason": "Removes the paragraph describing the stripped hooks system."
+        }
+      ],
+      "notes": "Apache-2.0 (LICENSE + NOTICE.md copied to the plugin root per Apache attribution requirement -- see extra_files above). Source repo ships an official Claude plugin at plugin/ (v4.1.1); its .claude-plugin/plugin.json and skills/impeccable payload copied. Its hooks/ (SessionStart, PostToolUse design detector after UI edits, Stop deep pass -- all run the baked engine) ship since 2026-10-05 (user directive); the server enables them per turn only where the pipeline already asks for impeccable's design rules (config.IMPECCABLE_HOOK_STAGES; IMPECCABLE_HOOK_DISABLED=1 elsewhere) and the image sets IMPECCABLE_HOOK_QUIET=1. Stripped as interactive/unvalidated in a headless pipeline: the .grok-plugin (other-platform) directory, the impeccable-* subagents, the `/impeccable hooks` admin command (reference/hooks.md -- it writes hook configs into the customer's repo), and the whole 'live' visual-iteration feature (server, browser injection, per-framework adapters) -- see stripped_paths above. The SKILL.md rows/paragraphs referencing the stripped features are removed so no instruction points at a missing file -- see patches above. Every skill-directory placeholder the skill names its scripts through (`${CLAUDE_SKILL_DIR}` in SKILL.md, `<skill-base-dir>` in reference/*.md, the older '.claude/skills/impeccable' fallback) is rewritten to the absolute in-container path -- Copilot CLI does not resolve a skill's base directory. The skill's engine binary (scripts/impeccable is only a launcher that would download it at session runtime) is baked by the Dockerfile at the exact scripts/VERSION, checksum-verified, and proven to run offline. scripts/ (everything not stripped) is left byte-identical -- they resolve their own paths relative to the module. Used by graph.py's UI-repo-gated prompt segments: shape (P3, methodology only), design rules + document (P6), critique (P11a), audit detectors + polish (P11b)."
+    },
+    {
+      "name": "frontend-design",
+      "license": "Apache-2.0",
+      "license_file": "plugins/frontend-design/LICENSE",
+      "license_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "sourceUrl": "https://github.com/anthropics/claude-plugins-official.git",
+      "sourcePath": "plugins/frontend-design/",
+      "ref": "HEAD (latest at every build)",
+      "reviewedSha": "340e33aef211d95769d252324854497af871dafe",
+      "vendoredAt": "2026-08-24",
+      "vendoredBy": "Bancroftway Systems",
+      "destDir": "anthropics-claude-plugins-official/frontend-design",
+      "wrapper": null,
+      "extra_files": [],
+      "stripped_paths": [],
+      "patches": [],
+      "notes": "One skill (skills/frontend-design/SKILL.md), ships its own .claude-plugin/plugin.json and LICENSE (Apache-2.0) inside the plugin dir -- copied verbatim, no curation needed. Prompt-encouraged (UI repos only) at minimal-code-to-green via graph.py's FRONTEND_DESIGN_SEGMENT, alongside the impeccable segments."
+    },
+    {
+      "name": "code-review",
+      "license": "Apache-2.0",
+      "license_file": "plugins/code-review/LICENSE",
+      "license_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "sourceUrl": "https://github.com/anthropics/claude-plugins-official.git",
+      "sourcePath": "plugins/code-review/",
+      "ref": "HEAD (latest at every build)",
+      "reviewedSha": "340e33aef211d95769d252324854497af871dafe",
+      "vendoredAt": "2026-08-24",
+      "vendoredBy": "Bancroftway Systems",
+      "destDir": "anthropics-claude-plugins-official/code-review",
+      "wrapper": null,
+      "extra_files": [],
+      "stripped_paths": [],
+      "patches": [],
+      "notes": "One model-invocable command (commands/code-review.md, disable-model-invocation: false). CAUTION: the command body is GitHub-PR-centric (allowed-tools all Bash(gh pr ...) forms, aborts without an open PR) and fans out ~10 subagents (5 parallel Sonnet reviewers + Haiku scorers) -- real token cost. The CLI's own BUILT-IN code-review skill is preferred for the minimal-code-to-green requirement if the container spike shows it is model-invocable headless; this vendored plugin is the fallback and exists mainly for local-parity with the team's plugin set."
+    },
+    {
+      "name": "code-simplifier",
+      "license": "Apache-2.0",
+      "license_file": "plugins/code-simplifier/LICENSE",
+      "license_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "sourceUrl": "https://github.com/anthropics/claude-plugins-official.git",
+      "sourcePath": "plugins/code-simplifier/",
+      "ref": "HEAD (latest at every build)",
+      "reviewedSha": "340e33aef211d95769d252324854497af871dafe",
+      "vendoredAt": "2026-08-24",
+      "vendoredBy": "Bancroftway Systems",
+      "destDir": "anthropics-claude-plugins-official/code-simplifier",
+      "wrapper": null,
+      "extra_files": [],
+      "stripped_paths": [],
+      "patches": [],
+      "notes": "One agent (agents/code-simplifier.md). Upstream pins `model: opus` in its frontmatter; the fetch script rewrites every vendored agent's `model:` to `inherit` (and its guards fail the build if one survives), so it runs on the remediation stage's own model -- the product's roster carries no Opus (model_config.py). Launched via the Task tool (requires builtin:task in the stage's available_tools -- see claude_chat_model._TOOL_NAME_MAP)."
+    },
+    {
+      "name": "mattpocock-skills",
+      "license": "MIT",
+      "license_file": "LICENSE",
+      "license_sha256": "0e7ac423bf2c6e223b7c5b156f8cf72da49d748e56a1641402c31f22ad07dbb5",
+      "sourceUrl": "https://github.com/mattpocock/skills.git",
+      "sourcePath": "skills/{productivity,engineering}/<7 skills>",
+      "ref": "HEAD (latest at every build)",
+      "reviewedSha": "6654f6b60cd9d5be8b54c6fafe44346dabeb3b76",
+      "vendoredAt": "2026-08-24",
+      "vendoredBy": "Bancroftway Systems",
+      "destDir": "mattpocock-skills/mattpocock-skills",
+      "wrapper": "wrappers/mattpocock-skills/plugin.json",
+      "extra_files": [
+        {"from": "LICENSE", "to": "LICENSE"}
+      ],
+      "stripped_paths": [
+        "skills/*/agents (other-platform openai.yaml packaging, per skill)"
+      ],
+      "patches": [
+        {
+          "files": "skills/{grill-me,grill-with-docs,improve-codebase-architecture}/SKILL.md",
+          "find": "disable-model-invocation: true",
+          "replace": "disable-model-invocation: false",
+          "reason": "Upstream marks user-invoked skills non-model-invocable -- correct for a human-driven chat, fatal in this headless pipeline where the model IS the invoker. Flipped so prompt-encouraged stages can actually reach them via the Skill tool."
+        }
+      ],
+      "notes": "MIT (LICENSE copied to plugin root). 7 of ~25 skills vendored: the requested grill-me, grill-with-docs, diagnosing-bugs, improve-codebase-architecture PLUS the three support skills their own SKILL.md bodies invoke via the Skill tool (grilling, domain-modeling, codebase-design) -- vendoring the four without the three would leave dangling Skill calls. diagnosing-bugs/scripts/hitl-loop.template.sh, improve-codebase-architecture/HTML-REPORT.md, domain-modeling/{ADR,CONTEXT}-FORMAT.md, codebase-design/{DEEPENING,DESIGN-IT-TWICE}.md kept -- all referenced from their own SKILL.md. All prompt-ENCOURAGED (not gate-required) initially; promotion to REQUIRED_SKILLS_BY_STAGE is telemetry-driven from persisted skills evidence."
+    }
+  ],
+  "skipped": [
+    {
+      "name": "security-guidance",
+      "sourceUrl": "https://github.com/anthropics/claude-plugins-official.git",
+      "evaluatedAt": "2026-08-24",
+      "reason": "Hooks-ONLY plugin (no skills/commands/agents). Its SessionStart hook (ensure_agent_sdk.py) pip-installs claude-agent-sdk into a venv at session runtime -- a network fetch inside the sandbox, which must stay network-independent (it runs untrusted repos). Its UserPromptSubmit/PostToolUse/Stop hooks use asyncRewake background-rewake semantics that are undefined under this pipeline's per-turn headless `claude -p` runner. Stripping hooks (the impeccable precedent for unvalidated mechanisms) would leave an empty plugin. Security coverage already exists: the vendored security-review skill, the CLI's built-in security-review skill, and the deterministic semgrep/gitleaks/trivy/osv scan gates feeding remediation."
+    },
+    {
+      "name": "tdd (mattpocock/skills)",
+      "sourceUrl": "https://github.com/mattpocock/skills.git",
+      "evaluatedAt": "2026-08-24",
+      "reason": "Duplicates superpowers' test-driven-development, which is already REQUIRED at ac-to-tests and enforced by the skill gate. Requiring or even loading both invites a duplicate-methodology invocation with no added signal. Superpowers' version kept (user decision 2026-08-24)."
+    },
+    {
+      "name": "to-spec (mattpocock/skills)",
+      "sourceUrl": "https://github.com/mattpocock/skills.git",
+      "evaluatedAt": "2026-08-24",
+      "reason": "Publishes the synthesized spec to an issue tracker (gh) -- no network/auth in the sandbox -- and duplicates this pipeline's own specification stage + spec ledger machinery. Its conversation-to-spec synthesis discipline was folded into agent/src/prompts/specification_draft.md instead (user decision 2026-08-24)."
+    },
+    {
+      "name": "MCP-server plugins: context7, playwright, chrome-devtools-mcp, github, mintlify",
+      "sourceUrl": "https://github.com/anthropics/claude-plugins-official.git",
+      "evaluatedAt": "2026-08-24",
+      "reason": "All are MCP servers needing runtime network and/or auth (context7 API, GitHub API, live browser control). Sandbox sessions are network-independent by design; the @playwright/mcp server was previously REMOVED from this image deliberately (see Dockerfile's PLAYWRIGHT_VERSION header). Lighthouse/a11y needs are met by the lighthouse CLI baked into the image and driven deterministically from e2e_nodes.py -- no MCP required."
+    },
+    {
+      "name": "claude-code-setup, plugin-dev, skill-creator",
+      "sourceUrl": "https://github.com/anthropics/claude-plugins-official.git",
+      "evaluatedAt": "2026-08-24",
+      "reason": "Meta/authoring plugins (setup recommendations, plugin/skill development) with no role in a pipeline session. plugin-dev and skill-creator were explicitly excluded by the user (crossed out in the requesting screenshot)."
+    }
+  ]
+}

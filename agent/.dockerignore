@@ -1,0 +1,16 @@
+.venv
+__pycache__
+*.pyc
+.env
+sandbox-image
+# Local run state (gitignored): never baked into an image. compose mounts a volume at /app/data, and
+# Docker seeds a new volume from the image, so a baked checkpoints.sqlite would leak into it.
+data
+agent-work
+build
+*.log
+# setuptools metadata a local `pip install -e` leaves under src/ (gitignored): it would ship as a package.
+*.egg-info
+**/*.egg-info
+# The ratifyr/stacks checkout: the image takes the builder stage's fetch (Dockerfile), never a local copy.
+templates

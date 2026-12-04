@@ -1,0 +1,1 @@
+ratifyr — Human-ratified AI software delivery: specification, plan, tests-first code, audited and scored before it merges.

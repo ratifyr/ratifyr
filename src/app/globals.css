@@ -1,0 +1,269 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
+
+/* Brand tokens come from docs/brand/DESIGN.md (copy of the bw_com_website source of truth):
+ * §3.1 colours, §3.3 type, §3.4 shape/elevation. shadcn's semantic tokens below are remapped onto
+ * them so every `bg-background` / `text-muted-foreground` / `border-border` in src/ is on-brand. */
+@theme inline {
+  --color-ember: var(--ember);
+  --color-ember-deep: var(--ember-deep);
+  --color-ink: var(--ink);
+  --color-fog: var(--fog);
+  --color-mist: var(--mist);
+  /* DESIGN.md §13.5 status hues + tints. Ember is never a status colour. */
+  --color-success: var(--status-success);
+  --color-success-tint: var(--status-success-tint);
+  --color-warning: var(--status-warning);
+  --color-warning-tint: var(--status-warning-tint);
+  --color-danger: var(--status-danger);
+  --color-danger-tint: var(--status-danger-tint);
+  --color-info: var(--status-info);
+  --color-info-tint: var(--status-info-tint);
+  --color-success-soft: var(--status-success-soft);
+  --color-warning-soft: var(--status-warning-soft);
+  --color-danger-soft: var(--status-danger-soft);
+  --color-info-soft: var(--status-info-soft);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  /* §3.3: headings Noto Sans (loaded by next/font in layout.tsx), body on the system stack. */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, monospace;
+  --font-heading: var(--font-noto-sans), var(--font-sans);
+  /* §3.4 warm-tinted shadows (card / raised). */
+  --shadow-card: 0 0.125rem 0.75rem rgb(26 35 50 / 0.08);
+  --shadow-raised: 0 0.5rem 2rem rgb(26 35 50 / 0.14);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+:root {
+  --ember: #e4572e;
+  --ember-deep: #b5431f;
+  --ink: #1a2332;
+  --fog: #f6f3ec;
+  --mist: #b9b3a6;
+  /* §13.5: solid = text/icons on Fog or white (all AA) and solid badges; tint = surfaces, with Ink
+   * body text on top (status-coloured small text on its own tint fails AA for three of the four). */
+  --status-success: #237a4a;
+  --status-warning: #8f5f00;
+  --status-danger: #b01e3c;
+  --status-info: #1d6b82;
+  /* The same hues for small text/icons on an Ink surface (active tab, tooltip, toast): §20. */
+  --status-success-soft: #7bd39a;
+  --status-warning-soft: #e9b949;
+  --status-danger-soft: #f58c9b;
+  --status-info-soft: #7fcdd6;
+  --status-success-tint: color-mix(in srgb, var(--status-success) 12%, var(--fog));
+  --status-warning-tint: color-mix(in srgb, var(--status-warning) 12%, var(--fog));
+  --status-danger-tint: color-mix(in srgb, var(--status-danger) 12%, var(--fog));
+  --status-info-tint: color-mix(in srgb, var(--status-info) 12%, var(--fog));
+
+  /* Light theme (the brand default, §4): Ink on Fog, white cards, Ink primary button, Ember-deep
+   * for anything ember-coloured that is small (§3.2: Ember itself fails AA as small text). */
+  --background: var(--fog);
+  --foreground: var(--ink);
+  --card: #ffffff;
+  --card-foreground: var(--ink);
+  --popover: #ffffff;
+  --popover-foreground: var(--ink);
+  --primary: var(--ink);
+  --primary-foreground: var(--fog);
+  --secondary: color-mix(in srgb, var(--fog) 96%, var(--ink));
+  --secondary-foreground: var(--ink);
+  --muted: color-mix(in srgb, var(--fog) 94%, var(--ink));
+  --muted-foreground: color-mix(in srgb, var(--ink) 70%, var(--fog)); /* 5.6:1 on Fog */
+  /* DESIGN.md §12.3: shadcn paints menu/row hover with `accent`, so it is the hover surface, not Ember. */
+  --accent: color-mix(in srgb, var(--fog) 92%, var(--ink));
+  --accent-foreground: var(--ink);
+  /* Status colour, not brand (§13.5 danger, crimson so it never reads as Ember). 6.12:1 on Fog. */
+  --destructive: var(--status-danger);
+  --border: color-mix(in srgb, var(--mist) 50%, transparent); /* decorative hairline */
+  --input: color-mix(in srgb, var(--mist) 70%, var(--ink)); /* §13.3 border-strong, 3.20:1 (Mist alone is 1.88) */
+  --ring: var(--ember);
+  --chart-1: var(--ember);
+  --chart-2: var(--ink);
+  --chart-3: var(--ember-deep);
+  --chart-4: var(--mist);
+  --chart-5: color-mix(in srgb, var(--ink) 50%, var(--fog));
+  --radius: 0.75rem; /* §3.4: inputs/buttons 12px; cards rounded-2xl ≈ 20px */
+  --sidebar: var(--card);
+  --sidebar-foreground: var(--ink);
+  --sidebar-primary: var(--ink);
+  --sidebar-primary-foreground: var(--fog);
+  --sidebar-accent: var(--muted);
+  --sidebar-accent-foreground: var(--ink);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ember);
+}
+
+/* Dark tokens (§4 "dark sections": Fog on Ink, white/12% hairlines, Ember accents). Opt-in via the
+ * `.dark` class only: DESIGN.md makes light the default and says Ink is for sections, "not the
+ * whole page", so the OS dark-mode preference no longer flips the entire app. */
+.dark {
+  --background: var(--ink);
+  --foreground: var(--fog);
+  --card: color-mix(in srgb, var(--ink) 96%, white);
+  --card-foreground: var(--fog);
+  --popover: color-mix(in srgb, var(--ink) 96%, white);
+  --popover-foreground: var(--fog);
+  --primary: var(--fog);
+  --primary-foreground: var(--ink);
+  --secondary: color-mix(in srgb, var(--ink) 92%, white);
+  --secondary-foreground: var(--fog);
+  --muted: color-mix(in srgb, var(--ink) 88%, white);
+  --muted-foreground: var(--mist); /* 7.56:1 on Ink */
+  --accent: color-mix(in srgb, var(--ink) 90%, white);
+  --accent-foreground: var(--fog);
+  --status-success: var(--status-success-soft); /* §20 soft values, all >= 6.8:1 on Ink */
+  --status-warning: var(--status-warning-soft);
+  --status-danger: var(--status-danger-soft);
+  --status-info: var(--status-info-soft);
+  --status-success-tint: color-mix(in srgb, var(--status-success) 16%, var(--ink));
+  --status-warning-tint: color-mix(in srgb, var(--status-warning) 16%, var(--ink));
+  --status-danger-tint: color-mix(in srgb, var(--status-danger) 16%, var(--ink));
+  --status-info-tint: color-mix(in srgb, var(--status-info) 16%, var(--ink));
+  --destructive: var(--status-danger);
+  --border: rgb(255 255 255 / 12%);
+  --input: rgb(255 255 255 / 40%); /* §20 border-strong, 3.71:1 */
+  --ring: var(--ember);
+  --sidebar: var(--card);
+  --sidebar-foreground: var(--fog);
+  --sidebar-primary: var(--fog);
+  --sidebar-primary-foreground: var(--ink);
+  --sidebar-accent: var(--muted);
+  --sidebar-accent-foreground: var(--fog);
+  --sidebar-border: var(--border);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    @apply font-sans;
+  }
+  body {
+    @apply bg-background text-foreground;
+    line-height: 1.6; /* §3.3 body */
+  }
+  /* §3.3 / §26: numbers in tables line up -- every table, so no tabulated column can miss it. */
+  table {
+    font-variant-numeric: tabular-nums;
+  }
+  /* §5 Buttons: the focus state on every interactive element -- non-negotiable for a11y. */
+  :focus-visible {
+    outline: 0.125rem solid var(--ember);
+    outline-offset: 0.125rem;
+  }
+  /* §17 / §26: honour the user's reduced-motion preference everywhere. */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+/* ── Design roles (DESIGN.md §13 surfaces, §13.5 status, §18 controls) ───────────────────────────
+ * The ONE place a bordered box, a control or a status notice is styled. Views compose a role with
+ * layout/spacing only (`ui-panel p-4`, `ui-button px-3 py-1 text-xs`); they never hand-roll
+ * `rounded-* border border-* bg-*`, and never use a raw Tailwind palette colour (`red-50`,
+ * `amber-300`, `slate-500`, ...). scripts/check-design-system.mjs fails the build on either.
+ * Typography roles live in src/lib/typography.ts. */
+
+/* A card / section / list row / table frame: white on the Fog canvas (§13.1). */
+@utility ui-panel {
+  @apply rounded-lg border border-border bg-card;
+}
+/* A box that sits "behind" content: wells, quiet neutral notices, code/log blocks. */
+@utility ui-inset {
+  @apply rounded-lg border border-border bg-secondary;
+}
+/* Every control role is at least 1.5rem (24 CSS px) square: WCAG 2.2 AA 2.5.8 target size, §26.
+ * min-* only raises a control the site's padding left smaller (a `py-0.5 text-xs` button). */
+/* Text field, select, textarea: white fill, the 3:1 control border (§13.3). */
+@utility ui-input {
+  @apply min-h-6 min-w-6 rounded-lg border border-input bg-card text-foreground placeholder:text-muted-foreground disabled:opacity-50;
+}
+/* Secondary (outline) button -- and any button-looking link. */
+@utility ui-button {
+  @apply min-h-6 min-w-6 rounded-lg border border-input bg-card font-medium text-foreground transition-colors hover:bg-secondary disabled:opacity-40;
+}
+/* Primary button: Ink on Fog. One per view region. */
+@utility ui-button-primary {
+  @apply min-h-6 min-w-6 rounded-lg border border-transparent bg-primary font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-40;
+}
+/* Danger (outline) button: a destructive or refusing action -- status hue on white (§13.5). */
+@utility ui-button-danger {
+  @apply min-h-6 min-w-6 rounded-lg border border-danger/40 bg-card font-medium text-danger transition-colors hover:bg-secondary disabled:opacity-40;
+}
+/* Borderless button: icon buttons, row actions, header nav. Colour and padding at the site. */
+@utility ui-button-ghost {
+  @apply inline-flex min-h-6 min-w-6 items-center justify-center rounded-lg transition-colors disabled:opacity-40;
+}
+/* A button that reads as a link: inline actions, expand/collapse. Colour at the site. */
+@utility ui-button-link {
+  @apply inline-flex min-h-6 items-center underline underline-offset-2 transition-colors disabled:opacity-40;
+}
+/* A tab or segmented-control option; selected/idle colours stay at the site (they are state). */
+@utility ui-tab {
+  @apply inline-flex min-h-6 min-w-6 items-center rounded-lg font-medium transition-colors disabled:opacity-40;
+}
+/* A pill (clickable or not): rounded-full hairline; its tone (border, tint, text) at the site. */
+@utility ui-chip {
+  @apply inline-flex min-h-6 items-center rounded-full border text-xs;
+}
+/* Status notices / banners / tinted rows: tint surface, status hairline, Ink text (§13.5). */
+@utility ui-notice-success {
+  @apply rounded-lg border border-success/40 bg-success-tint text-foreground;
+}
+@utility ui-notice-warning {
+  @apply rounded-lg border border-warning/40 bg-warning-tint text-foreground;
+}
+@utility ui-notice-danger {
+  @apply rounded-lg border border-danger/40 bg-danger-tint text-foreground;
+}
+@utility ui-notice-info {
+  @apply rounded-lg border border-info/40 bg-info-tint text-foreground;
+}

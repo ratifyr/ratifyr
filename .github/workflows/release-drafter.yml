@@ -1,0 +1,21 @@
+# Keeps a draft GitHub release up to date from merged pull requests and their labels
+# (.github/release-drafter.yml). Publishing a release is a person's act at tag time (release.yml).
+name: Release drafter
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: release-drafter/release-drafter@978bb0b30c5ee8cdd332ced253758157150d43f0 # v7.10.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
