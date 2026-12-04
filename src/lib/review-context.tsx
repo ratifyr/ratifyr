@@ -11,7 +11,7 @@ import { useWorkflowThread } from "@/lib/workflow-thread-context";
 // second tab all see the same review. This file knows no stage, copy or rule -- it fetches, posts
 // an action id, and tracks the click.
 
-export interface ReviewSegment {
+interface ReviewSegment {
   text: string;
   bold: boolean;
 }
@@ -77,7 +77,7 @@ export const REVIEW_ACTION_CLASS: Record<ReviewAction["style"], string> = {
 };
 
 /** GET /sessions/{id}/review. Closed reviews carry only open/id/stage/kind/requirements. */
-export interface ReviewView {
+interface ReviewView {
   open: boolean;
   id: string | null;
   stage: string | null;

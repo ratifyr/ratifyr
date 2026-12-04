@@ -41,5 +41,3 @@ export const typo = {
    *  (globals.css also sets them on every `<table>`; this covers grid "tables" built from divs). */
   tableCell: "text-xs tabular-nums",
 } as const;
-
-export type TypoRole = keyof typeof typo;

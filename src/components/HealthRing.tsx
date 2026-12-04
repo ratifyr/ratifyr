@@ -2,7 +2,7 @@ import type { ScanSummary } from "@/lib/workflow-types";
 import { typo } from "@/lib/typography";
 
 /** Human labels for repo_scan.py's health subscore keys, in weight order. */
-export const HEALTH_SUBSCORE_LABELS: ReadonlyArray<[key: string, label: string]> = [
+const HEALTH_SUBSCORE_LABELS: ReadonlyArray<[key: string, label: string]> = [
   ["security", "Security"],
   ["coverage", "Coverage"],
   ["dependencies", "Dependencies"],
@@ -18,7 +18,7 @@ export const HEALTH_SUBSCORE_LABELS: ReadonlyArray<[key: string, label: string]>
  * clears WCAG 1.4.11's 3:1 on BOTH the light strip and a dark page (green@55% is 1.9:1 on
  * neutral-50), so the hue is deliberately redundant encoding -- the score is always also
  * rendered as text -- and 45% favors the light surfaces this app actually styles for. */
-export function healthColor(score: number): string {
+function healthColor(score: number): string {
   const clamped = Math.max(0, Math.min(100, score));
   return `color-mix(in oklch, var(--status-success) ${clamped}%, var(--status-danger))`;
 }

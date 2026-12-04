@@ -71,7 +71,7 @@ export interface RunLogEvent {
  * future backend change to include one doesn't get double-corrected) is the fix -- applied once
  * here rather than at each of the 6 call sites across EventLogView.tsx/Swimlane.tsx that parse a
  * `.ts` string. */
-export function parseEventTs(ts: string): number {
+function parseEventTs(ts: string): number {
   const qualified = /Z$|[+-]\d\d:?\d\d$/.test(ts) ? ts : `${ts}Z`;
   return new Date(qualified).getTime();
 }
@@ -153,7 +153,7 @@ export const NODE_PHASE_LABEL: Record<string, string> = {
 // earlier node's span dangling (no matching node_finished, e.g. an infra-exhausted attempt); a
 // node_finished only closes the entry if it matches the currently-open node, so a late/stale
 // finished event for an already-superseded node can't wrongly clear the real one.
-export function computeRunningPhases(events: RunLogEvent[], runActive?: boolean | null): Map<string, string> {
+function computeRunningPhases(events: RunLogEvent[], runActive?: boolean | null): Map<string, string> {
   if (runActive === false) return new Map();
   const latestRunId = events.length > 0 ? events[events.length - 1].run_id : null;
   const openByStage = new Map<string, string>();
@@ -165,9 +165,6 @@ export function computeRunningPhases(events: RunLogEvent[], runActive?: boolean 
   return openByStage;
 }
 
-export function computeRunningStages(events: RunLogEvent[], runActive?: boolean | null): Set<string> {
-  return new Set(computeRunningPhases(events, runActive).keys());
-}
 
 interface StreamState {
   events: RunLogEvent[];
@@ -346,8 +343,8 @@ export function useRunEvents(): RunLogEvent[] {
 }
 
 /** `node_started`/`node_finished`/`gate_paused`/`gate_resolved` events only -- what
- * AppShell/BuildView/QualityView/LiveCostChip/SessionOverview actually read (computeRunningPhases/
- * computeRunningStages, or a `token_usage` check -- token_usage never appears on a tool_call/
+ * AppShell/BuildView/QualityView/LiveCostChip/SessionOverview actually read (computeRunningPhases,
+ * or a `token_usage` check -- token_usage never appears on a tool_call/
  * reasoning event). A long session's event count is dominated by tool_call/reasoning volume (a
  * single LLM turn issues dozens of tool calls; a node only ever gets one start/finish pair), so
  * this is a substantially smaller array than the full stream for every one of these consumers. */

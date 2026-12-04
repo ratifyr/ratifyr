@@ -2,7 +2,7 @@
 """Guardrail: assert draft/audit stage pairs have different models.
 
 When models.yaml retired, model selection moved into each agent file's own `model:` field.
-This script runs as a pre-commit check to ensure every <stage>-draft.md / <stage>-audit.md
+CI runs it (.github/actions/agent-demo-checks) to ensure every <stage>-draft.md / <stage>-audit.md
 pair declares different models — enforcing the "adversarial second opinion, different vendor"
 design principle at authoring time, not deployment time.
 

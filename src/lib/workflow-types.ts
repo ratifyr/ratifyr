@@ -1,7 +1,7 @@
 // Mirrors agent/src/graph.py's GraphState/StageState shape (SPECIFICATION.md Section 4/5).
 
 /** One reported check row, as the agent's CheckLog records it (agent/src/gates/checks.py). */
-export interface ReportedCheck {
+interface ReportedCheck {
   id: string;
   status: "passed" | "failed" | "infra" | "skipped" | "advisory";
   detail: string | null;
@@ -9,7 +9,7 @@ export interface ReportedCheck {
   uncatalogued?: boolean;
 }
 
-export type StageStatus =
+type StageStatus =
   | "not_started"
   | "drafting"
   | "needs_clarification"
@@ -23,7 +23,7 @@ export interface ClarifyingQuestion {
 }
 
 /** Mirrors graph.py's VerificationResult, as stored on StageState.last_verification. */
-export interface StageVerification {
+interface StageVerification {
   passed: boolean;
   feedback: string;
   report: unknown;
@@ -126,7 +126,7 @@ export interface RebuildPlacement {
  * rebuild.py's own state (rb.status) only updates when the node FUNCTION RETURNS -- same lag every
  * other non-gated stage has (see BuildView.tsx's StageCard comment) -- so "running" here is
  * best-effort: this placement has been entered but the next real stage hasn't started, AND the run
- * isn't known to be idle. `runActive` is the same tri-state signal computeRunningStages/
+ * isn't known to be idle. `runActive` is the same tri-state signal computeRunningPhases/
  * isProvisional already trust: `undefined`/`null` (not loaded yet) must NOT read as "stopped",
  * only an explicit `false` does.
  *
@@ -272,7 +272,7 @@ export interface HotspotEntry {
 /** repo_scan.py's `metrics.churn` section (parse_git_churn + the hotspot join). Absent when
  * `git-churn` didn't run this scan; `hotspots`/`ownership` absent when `lizard` didn't run
  * alongside it (no complexity data to join against). */
-export interface ChurnMetrics {
+interface ChurnMetrics {
   window_days?: number;
   commits?: number;
   files_touched?: number;
@@ -282,7 +282,7 @@ export interface ChurnMetrics {
 
 /** repo_scan.py's per-metric delta entry (`_metric_deltas`), keyed by metric name (e.g.
  * "health_score", "coverage_line_rate") on DeltaSummary.metrics. */
-export interface MetricDelta {
+interface MetricDelta {
   from: number;
   to: number;
   delta: number;
@@ -310,7 +310,7 @@ export interface CoverageState {
 
 /** Curated scan snapshot streamed on GraphState.repo_scan for the metrics bar -- small keys only,
  * full findings stay in the committed .ai-dev-workflow/repo-scan-*.json files. */
-export interface RepoScanState {
+interface RepoScanState {
   baseline?: string | null;
   baseline_summary?: ScanSummary | null;
   baseline_coverage?: CoverageState | null;
@@ -413,7 +413,7 @@ export interface RemediationContent {
 
 /** agent/src/schemas_audit.py's DivergenceFinding -- one plan/code mismatch the
  * adversarial-compliance stage found. */
-export interface DivergenceFinding {
+interface DivergenceFinding {
   id: string;
   severity: "critical" | "major" | "minor" | "informational";
   plan_reference: string;
@@ -432,7 +432,7 @@ export interface AdversarialComplianceReport {
   overall_verdict: "conforms" | "minor_gaps" | "major_gaps" | "fails_to_conform";
 }
 
-export interface TestHardeningState {
+interface TestHardeningState {
   stable_fail?: string[];
   flaky?: string[];
   last_exit_ok?: boolean;
@@ -459,7 +459,7 @@ export interface MetricsReportState {
 
 /** One row of agent/src/metrics_report.py build_report's `scores` -- the MetricsBar rings' view model,
  * stamped on state by report_gate (state.report_gate.scores). Label and basis are server copy. */
-export interface ReportScoreRow {
+interface ReportScoreRow {
   key: string;
   label: string;
   score: number | null;
@@ -489,7 +489,7 @@ export interface E2EState {
  * per-branch `ai-dev-workflow/<branch>` naming and its "exactly one writer" invariant that made a
  * plain force safe). ok=false means GitHub persistence is currently failing (e.g. no push
  * permission) -- local commits continue regardless. */
-export interface PushStatus {
+interface PushStatus {
   ok: boolean;
   error?: string | null;
   at?: string;
@@ -530,7 +530,7 @@ export interface WorkflowState {
 
 /** Escalation interrupt payloads (graph.py make_escalate_node, security gate, audit exit gate).
  * Distinct from the plain approval gate interrupt, which has no `type`. */
-export interface EscalationPayload {
+interface EscalationPayload {
   stage?: string;
   type?:
     | "cannot_verify"

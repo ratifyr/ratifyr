@@ -10,7 +10,7 @@ import type { RebuildPlacement } from "@/lib/workflow-types";
 
 export type GatePolicy = "off" | "advisory" | "blocking";
 
-export interface PipelineCheck {
+interface PipelineCheck {
   id: string;
   label: string;
   description: string;
@@ -19,14 +19,14 @@ export interface PipelineCheck {
   needs_audit: boolean;
 }
 
-export interface PipelineGate {
+interface PipelineGate {
   id: string;
   /** Keyed by code-gen mode id (PipelineMode.id). */
   policy: Record<string, GatePolicy>;
   checks: PipelineCheck[];
 }
 
-export interface PipelineStage {
+interface PipelineStage {
   key: string;
   label: string;
   description: string;
@@ -58,7 +58,7 @@ export interface PipelineMode {
 
 /** One card in the new-session popup (descriptor `mode_picker`): the real modes plus a disabled
  * warning card that is not a mode. Popup copy only -- use `modes` everywhere else. */
-export interface PipelinePickerMode extends PipelineMode {
+interface PipelinePickerMode extends PipelineMode {
   disabled: boolean;
   tone: "danger" | null;
 }
@@ -80,7 +80,7 @@ export interface PipelineDescriptor {
 }
 
 /** Pure lookups over one descriptor -- built once per descriptor (usePipeline memoises it). */
-export function makePipeline(d: PipelineDescriptor) {
+function makePipeline(d: PipelineDescriptor) {
   const stages = new Map(d.tabs.flatMap((t) => t.stages.map((s) => [s.key, s] as const)));
   const tabOf = new Map(d.tabs.flatMap((t) => t.stages.map((s) => [s.key, t] as const)));
   const legacyKeys = Object.keys(d.legacy_labels);

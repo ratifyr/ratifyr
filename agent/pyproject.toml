@@ -213,8 +213,8 @@ ignore_errors = true
 extend_exclude = ["sandbox-image", "templates", "data", "agent-work"]
 # The dependency-free leaf modules the gates import by bare name inside the sandbox image.
 known_first_party = [
-    "failure_classification", "probe_schema", "sast_parsers", "suppression_checks", "test_quality_checks",
-    "text_truncate", "wireframe_linkage_checks", "write_scope_checks",
+    "failure_classification", "probe_schema", "remediation_evaluate_checks", "sast_parsers", "suppression_checks",
+    "test_quality_checks", "text_truncate", "wireframe_linkage_checks", "write_scope_checks",
 ]
 
 [tool.deptry.package_module_name_map]
@@ -226,6 +226,5 @@ azure-identity = "azure"
 # the Entra assertion check (drop it from `dependencies` at the next lock bump, then this entry).
 DEP002 = ["aiohttp", "azure-identity", "pyjwt"]
 # DEP003: imported directly but installed through a direct dependency (ag-ui-langgraph brings ag_ui and
-# ag_ui_a2ui_toolkit, fastapi brings starlette, langgraph-checkpoint-sqlite brings aiosqlite, pydantic
-# brings typing_extensions). Declare them in pyproject at the next lock bump, then drop this line.
-DEP003 = ["ag_ui", "ag_ui_a2ui_toolkit", "aiosqlite", "starlette", "typing_extensions"]
+# ag_ui_a2ui_toolkit, fastapi brings starlette, langgraph-checkpoint-sqlite brings aiosqlite). Declare them in pyproject at the next lock bump, then drop this line.
+DEP003 = ["ag_ui", "ag_ui_a2ui_toolkit", "aiosqlite", "starlette"]

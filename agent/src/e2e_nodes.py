@@ -4576,7 +4576,7 @@ async def _run_zap(
 
 def _record_zap_result(
     e2e: dict[str, Any], record: Any, thread_id: str, *, run: Any, final_raw: str | None, anon_raw: str | None,
-    sites_raw: str | None, passes: list[str], budget: int, filters: Any, targets: list[dict[str, Any]],
+    passes: list[str], budget: int, filters: Any, targets: list[dict[str, Any]],
 ) -> None:
     """Records the scan through `record`: no report is a failed or unfinished scan; otherwise the final (or,
     when only the anonymous pass finished, its) report is parsed and recorded, and every alert sent to the
@@ -4584,7 +4584,7 @@ def _record_zap_result(
     # P15/P20 + plan rev 4 B: the status comes from the exit code and the files present BEFORE
     # parsing; a partial scan's report is still parsed (its alerts go to the fixer).
     status, which = zap_report.scan_status(run.returncode, final=final_raw is not None,
-                                           anonymous=anon_raw is not None, export=sites_raw is not None)
+                                           anonymous=anon_raw is not None)
     if which is None:
         record(status, passes=passes, reason=(f"the scan did not finish within {budget}s" if status == "incomplete"
                                               else f"ZAP wrote no report (exit {run.returncode})"))
@@ -4668,7 +4668,7 @@ async def _run_zap_scan(
         else:
             covered.update(coverage)
         _record_zap_result(
-            e2e, record, thread_id, run=run, final_raw=final_raw, anon_raw=anon_raw, sites_raw=sites_raw,
+            e2e, record, thread_id, run=run, final_raw=final_raw, anon_raw=anon_raw,
             passes=passes, budget=budget, filters=filters, targets=targets,
         )
     except Exception as exc:  # noqa: BLE001 -- a scan error is a measurement gap, never a crash of the run

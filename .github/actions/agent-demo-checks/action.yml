@@ -49,6 +49,11 @@ runs:
       shell: bash
       working-directory: agent
       run: timeout 120 uv run python -c "from src import db_migrate; db_migrate._demo()"
+    # Every <stage>-draft / <stage>-audit agent pair names different models (adversarial second opinion).
+    - name: draft/audit model diversity
+      shell: bash
+      working-directory: agent
+      run: uv run python src/agents/_check_model_diversity.py
     # The sandbox's same-turn hook scripts carry their own node:test files (no deps beyond node).
     - name: sandbox hook tests
       shell: bash

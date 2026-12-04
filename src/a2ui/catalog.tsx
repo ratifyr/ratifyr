@@ -5,7 +5,6 @@ import { CATALOG_ID } from "@/lib/a2ui-surface-ids";
 import { MermaidDiagram } from "@/components/MermaidDiagram";
 import { typo } from "@/lib/typography";
 
-export { CATALOG_ID };
 
 // Mirrors agent/src/schemas.py field-for-field (SPECIFICATION.md Section 4).
 // Field names are snake_case to match the Pydantic JSON dump verbatim.

@@ -6,7 +6,7 @@ import { createContext, useContext, useState, type ReactNode } from "react";
  * (`/api/sessions/{threadId}`) -- lifted into a context so child views (BuildView,
  * SessionOverview, SpecificationView, PlanView, RequirementsView) can read `runActive`/
  * `interrupted` without a second fetch. `null` until the first poll resolves -- callers must
- * treat that as "unknown, don't override", never as `runActive: false` (see computeRunningStages'
+ * treat that as "unknown, don't override", never as `runActive: false` (see computeRunningPhases'
  * own tri-state handling, use-run-events.ts). */
 export type RunActivityInfo = {
   runActive: boolean;
@@ -68,8 +68,3 @@ export function useRunActivity() {
   return ctx;
 }
 
-/** Same context, but `null` outside a RunActivityProvider instead of throwing -- for views that
- * may render without a live workflow thread. */
-export function useOptionalRunActivity() {
-  return useContext(RunActivityContext);
-}

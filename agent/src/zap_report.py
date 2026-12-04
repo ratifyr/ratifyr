@@ -280,7 +280,7 @@ def fixable(result: ZapResult, risks: frozenset[str] = BLOCKING_RISKS) -> list[Z
     return [alert for alert in result.get("alerts") or [] if alert["risk"] in risks]
 
 
-def scan_status(returncode: int, *, final: bool, anonymous: bool, export: bool) -> tuple[str, str | None]:
+def scan_status(returncode: int, *, final: bool, anonymous: bool) -> tuple[str, str | None]:
     """(status, which report to parse: "final" | "anonymous" | None) from ZAP's exit code and the
     files its plan wrote (zap_plan: the anonymous pass's report, the final report, then the site-tree
     export LAST). The plan runs with failOnError, so the final report on disk proves every scan job
@@ -738,22 +738,18 @@ def _demo() -> None:
 
         # --- Plan 2026-11-02 rev 4 B: scan status from the exit code and the files present ---------------
         # (final report, anonymous-pass report, site-tree export) -> (status, which report to parse).
-        assert scan_status(0, final=True, anonymous=True, export=True) == ("complete", "final")
-        assert scan_status(2, final=True, anonymous=False, export=True) == ("complete", "final")  # 2 = ZAP warning
+        assert scan_status(0, final=True, anonymous=True) == ("complete", "final")
+        assert scan_status(2, final=True, anonymous=False) == ("complete", "final")  # 2 = ZAP warning
         # Spike: an export that fails exits 1 with both reports written -- the scan itself completed.
-        assert scan_status(1, final=True, anonymous=True, export=False) == ("complete", "final")
-        assert scan_status(124, final=True, anonymous=True, export=False) == ("complete", "final")  # budget ran out in the export
-        # Final review M2: the final report proves every scan job finished, whatever the export did --
-        # more evidence never reads worse (a timeout in ZAP's shutdown after the export is still complete).
-        assert scan_status(1, final=True, anonymous=True, export=True) == ("complete", "final")
-        assert scan_status(124, final=True, anonymous=True, export=True) == ("complete", "final")
-        assert scan_status(137, final=True, anonymous=True, export=True) == ("incomplete", "final")  # killed: fail closed
+        assert scan_status(1, final=True, anonymous=True) == ("complete", "final")
+        assert scan_status(124, final=True, anonymous=True) == ("complete", "final")  # budget ran out in the export
+        assert scan_status(137, final=True, anonymous=True) == ("incomplete", "final")  # killed: fail closed
         # Spike: killed in the signed-in pass -- only the anonymous report exists: its alerts are salvaged.
-        assert scan_status(124, final=False, anonymous=True, export=False) == ("incomplete", "anonymous")
-        assert scan_status(1, final=False, anonymous=True, export=False) == ("incomplete", "anonymous")
-        assert scan_status(124, final=False, anonymous=False, export=False) == ("incomplete", None)
-        assert scan_status(1, final=False, anonymous=False, export=False) == ("failed", None)
-        assert scan_status(0, final=False, anonymous=False, export=False) == ("failed", None)
+        assert scan_status(124, final=False, anonymous=True) == ("incomplete", "anonymous")
+        assert scan_status(1, final=False, anonymous=True) == ("incomplete", "anonymous")
+        assert scan_status(124, final=False, anonymous=False) == ("incomplete", None)
+        assert scan_status(1, final=False, anonymous=False) == ("failed", None)
+        assert scan_status(0, final=False, anonymous=False) == ("failed", None)
 
         # fixable: Medium/High (or `risks`) from a production boot, WHATEVER the status -- a partial
         # scan's findings are real and go to the fixer; blocking() still needs a complete scan.

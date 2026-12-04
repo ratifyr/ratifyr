@@ -11,17 +11,8 @@
     // shadcn's `utils` alias target (components.json): components the shadcn CLI adds import it.
     "src/lib/utils.ts"
   ],
-  "ignoreDependencies": [
-    // Declared for a DiffView component that no longer imports it. Remove at the next Linux lockfile
-    // regeneration (package-lock.json must be regenerated on Linux).
-    "shiki",
-    // @copilotkit/runtime/langgraph brings its own exact version; this direct declaration is redundant.
-    // Remove at the next Linux lockfile regeneration.
-    "@ag-ui/langgraph",
-    // Imported by the copilotkit route, pinned through `overrides` and installed by @copilotkit/runtime.
-    // Declare it in `dependencies` at the next Linux lockfile regeneration.
-    "undici"
-  ],
+  // Run by hand (it regenerates src/app/opengraph-image.png), so nothing imports it.
+  "entry": ["scripts/generate-og-image.mjs"],
   // Unused exports and exported types are advisory for one release (design section F): 27 exports and
   // 22 types today, mostly shadcn component parts and view-model types. Turn these to "error" once
   // the list is cleaned.

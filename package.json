@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "@ag-ui/a2ui-middleware": "^0.0.10",
-    "@ag-ui/langgraph": "^0.0.42",
+    "@ag-ui/core": "^1.0.5",
     "@base-ui/react": "^1.8.0",
     "@copilotkit/a2ui-renderer": "^1.66.4",
     "@copilotkit/react-core": "^1.66.4",
@@ -30,12 +30,12 @@
     "react-dom": "19.2.8",
     "react-markdown": "^10.1.0",
     "server-only": "^0.0.1",
-    "shiki": "^3.23.0",
     "tw-animate-css": "^1.4.0",
+    "undici": "^8.5.0",
     "zod": "^3.25.76"
   },
   "overrides": {
-    "undici": "^8.5.0",
+    "undici": "$undici",
     "qs": "^6.16.0",
     "graphql-scalars": "^2.0.1",
     "@hono/node-server": "^2.1.11",

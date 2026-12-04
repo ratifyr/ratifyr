@@ -218,7 +218,7 @@ function FindingRow({
   );
 }
 
-export function FindingsTable({
+function FindingsTable({
   findings,
   decisions,
   sourceUrl,

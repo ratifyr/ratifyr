@@ -276,7 +276,7 @@ export function AppShell({
   const { copilotkit } = useCopilotKit();
   const [sandboxStatus, setSandboxStatus] = useSandboxStatus();
   // Declared early (not down by the poll that populates it) so runningStages below can read it --
-  // `null` until that poll's first response arrives; see computeRunningStages' own tri-state note.
+  // `null` until that poll's first response arrives; see computeRunningPhases' own tri-state note.
   const [runActivity, setRunActivity] = useRunActivity();
   const router = useRouter();
   // GitHub-branch icon (root-caused 2026-09-16, user-reported: icon never appeared even once
@@ -604,7 +604,7 @@ export function AppShell({
   // this banner's own "pipeline keeps running in the background" copy is a lie next to the
   // Interrupted banner's "this run appears to have stopped" a few pixels below it. `interrupted`
   // is a definitive signal (server-computed from run_active + awaiting_gate); `runActivity == null`
-  // (not yet loaded) still allows this branch, same tri-state caution as computeRunningStages.
+  // (not yet loaded) still allows this branch, same tri-state caution as computeRunningPhases.
   const isReattaching = isReattachGap(state, durableRow, pipeline.order[0], runActivity?.interrupted);
 
   // Workflow Liveness Fix false positive (found live 2026-09-06): graph.py's

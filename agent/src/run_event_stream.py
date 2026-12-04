@@ -98,7 +98,7 @@ async def _demo() -> None:
     from copilotkit import LangGraphAGUIAgent
     from langgraph.checkpoint.memory import InMemorySaver
     from langgraph.graph import END, START, StateGraph
-    from typing_extensions import TypedDict
+    from typing import TypedDict
 
     from .run_events import RunEventType
 
