@@ -3,6 +3,7 @@ import GitHub from "next-auth/providers/github";
 import { getToken, type JWT } from "next-auth/jwt";
 import { cookies } from "next/headers";
 import { agentFetch } from "@/lib/agent-client";
+import { accessSettings } from "@/lib/access-settings";
 import { accessNow, githubApiBase, orgRecheckDue, orgResults, signInAllowed, withoutTrailingSlashes } from "@/lib/github-access.mjs";
 
 // GitHub-only sign-in (public-release design D14, R1, R2). A GitHub App (or an OAuth App as the
@@ -40,7 +41,8 @@ declare module "next-auth/jwt" {
     githubRefreshTokenExpiresAt?: number;
     /** Org half of the access rules (github-access.mjs): an active member of an allowed org / an
      * owner of the admin org. Re-checked with GitHub when the token refreshes and at least every
-     * ORG_RECHECK_SECONDS; the env lists are never cached here -- accessNow reads them live. */
+     * ORG_RECHECK_SECONDS; the lists themselves are never cached here -- accessSettings() supplies
+     * them on every check. */
     allowedByOrg?: boolean;
     adminByOrg?: boolean;
     /** Epoch seconds of the last org check. */
@@ -48,22 +50,12 @@ declare module "next-auth/jwt" {
   }
 }
 
-/** The access settings, read live on every check so a change applies on the next request. */
-function accessEnv() {
-  return {
-    allowedOrgs: process.env.AIDW_ALLOWED_GITHUB_ORGS,
-    allowedLogins: process.env.AIDW_ALLOWED_GITHUB_LOGINS,
-    adminLogins: process.env.AIDW_ADMIN_GITHUB_LOGINS,
-    adminOrg: process.env.AIDW_ADMIN_GITHUB_ORG,
-  };
-}
-
 /** Re-checks the org half with GitHub and stamps the time of the last SUCCESSFUL check. On a GitHub
  * outage the cached result stays, but accessNow honours it only for ORG_RESULT_MAX_AGE_SECONDS after
  * that stamp; past it the org half counts as "no" until a check succeeds (fail closed). */
 async function recheckOrgs(token: JWT, nowSeconds: number): Promise<void> {
-  const env = accessEnv();
-  const results = await orgResults({ ...env, accessToken: token.accessToken, apiBase: GITHUB_API_BASE });
+  const settings = await accessSettings();
+  const results = await orgResults({ ...settings, accessToken: token.accessToken, apiBase: GITHUB_API_BASE });
   if (!results) return; // GitHub did not answer: retry on the next read; the stamp is NOT renewed
   token.allowedByOrg = results.allowedByOrg;
   token.adminByOrg = results.adminByOrg;
@@ -112,9 +104,9 @@ export function auditIdentity(token: JWT | null): string | undefined {
 export async function isAdminRequest(): Promise<boolean> {
   const token = await getServerAuthToken();
   if (!token) return false;
-  // The env lists live on every call (a removed admin loses it on the next request); the org-owner
+  // The lists from accessSettings() (a removed admin loses it within its short cache); the org-owner
   // part from the JWT, at most ORG_RECHECK_SECONDS old.
-  return accessNow(accessEnv(), token).admin;
+  return accessNow(await accessSettings(), token).admin;
 }
 
 /** Hands a freshly refreshed pair to the agent, which keeps its own copy live for long runs
@@ -197,12 +189,12 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
   callbacks: {
     async signIn({ account, profile }) {
       // Deliberately OPEN by default (owner decision R1, public-release design): any GitHub account
-      // may sign in unless AIDW_ALLOWED_GITHUB_ORGS / AIDW_ALLOWED_GITHUB_LOGINS is set. Not fail-
-      // closed on purpose -- src/instrumentation.ts warns at every server start while it is open.
-      const env = accessEnv();
+      // may sign in unless an allowed-orgs / allowed-logins list is set (Settings or .env). Not fail-
+      // closed on purpose -- src/lib/access-settings.ts warns while it is open.
+      const settings = await accessSettings();
       return signInAllowed({
-        allowedOrgs: env.allowedOrgs,
-        allowedLogins: env.allowedLogins,
+        allowedOrgs: settings.allowedOrgs,
+        allowedLogins: settings.allowedLogins,
         login: (profile as { login?: string } | undefined)?.login,
         githubId: account?.providerAccountId,
         accessToken: account?.access_token,
@@ -228,7 +220,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       const now = Math.floor(Date.now() / 1000);
       if (outcome === "refreshed" || orgRecheckDue(token.accessCheckedAt, now)) await recheckOrgs(token, now);
       // Removed from the allowlist (or no longer in an allowed org): signed out on this request.
-      if (!accessNow(accessEnv(), token).allowed) return null;
+      if (!accessNow(await accessSettings(), token).allowed) return null;
       return token;
     },
     async session({ session, token }) {
@@ -236,7 +228,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       session.githubId = token.githubId;
       session.login = token.login;
       session.githubConnected = Boolean(token.accessToken);
-      session.isAdmin = accessNow(accessEnv(), token).admin;
+      session.isAdmin = accessNow(await accessSettings(), token).admin;
       return session;
     },
   },

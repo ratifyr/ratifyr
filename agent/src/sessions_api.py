@@ -2928,6 +2928,34 @@ async def list_runtime_settings_endpoint(request: Request) -> RuntimeSettingsLis
     )
 
 
+_ACCESS_SETTINGS = {
+    "allowed_orgs": "ALLOWED_GITHUB_ORGS",
+    "allowed_logins": "ALLOWED_GITHUB_LOGINS",
+    "admin_logins": "ADMIN_GITHUB_LOGINS",
+    "admin_org": "ADMIN_GITHUB_ORG",
+}
+
+
+class AccessSettingsResponse(BaseModel):
+    """The sign-in and admin lists an admin saved in Settings; None = nothing saved (the frontend then
+    uses its own .env value, which only the frontend process holds in compose and Azure)."""
+    allowed_orgs: str | None
+    allowed_logins: str | None
+    admin_logins: str | None
+    admin_org: str | None
+
+
+@runtime_settings_router.get("/access", response_model=AccessSettingsResponse)
+async def access_settings_endpoint(request: Request) -> AccessSettingsResponse:
+    """The frontend's sign-in and admin checks read this (src/lib/access-settings.ts): a fresh DB read
+    of the four saved values, so a change applies within the frontend's short cache."""
+    _check_shared_secret(request)
+    overrides = await runtime_settings.list_overrides()
+    return AccessSettingsResponse(
+        **{field: (overrides.get(name) or {}).get("value") for field, name in _ACCESS_SETTINGS.items()}
+    )
+
+
 class RuntimeSettingPutRequest(BaseModel):
     """A new value for one runtime setting, with who set it."""
     value: Any
@@ -2975,10 +3003,18 @@ async def _runtime_setting_response(name: str) -> RuntimeSettingResponse:
 
 def _setting_response(meta: dict[str, Any], override: dict[str, Any] | None) -> RuntimeSettingResponse:
     """One setting's response from its config.list_settings() metadata and its runtime_settings
-    override row (None when unset): the default, the live current value and who overrode it, when."""
+    override row (None when unset): the default, the live current value and who overrode it, when.
+    Current = the override, else the env var, else the default -- config.__getattr__'s own order."""
     name = meta["name"]
     default = config.default_value(name)
-    current = config.parse_setting(name, override["value"]) if override else default
+    env_raw = os.environ.get(meta["env_var"])
+    if override:
+        current = config.parse_setting(name, override["value"])
+    else:
+        try:
+            current = config.parse_setting(name, env_raw) if env_raw is not None else default
+        except Exception:  # a malformed env value: the page still lists every setting
+            current = default
     return RuntimeSettingResponse(
         **meta,
         default_value=_jsonable(default),
@@ -4270,6 +4306,22 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
             delete_body = delete_resp.json()
             assert delete_body["current_value"] == 5 and delete_body["is_overridden"] is False, delete_body
             assert "SPEC_MAX_VERIFY_CYCLES" not in _rt_store
+
+            # The sign-in/admin lists: None until saved, then the saved text; the frontend owns the
+            # .env fallback. The list shows the env tier when nothing is saved.
+            assert rt_test_client.get("/runtime-settings/access").json() == {
+                "allowed_orgs": None, "allowed_logins": None, "admin_logins": None, "admin_org": None
+            }
+            assert rt_test_client.put(
+                "/runtime-settings/ALLOWED_GITHUB_LOGINS", json={"value": "id:42, octocat", "updated_by": "tester"}
+            ).status_code == 200
+            access = rt_test_client.get("/runtime-settings/access").json()
+            assert access["allowed_logins"] == "id:42, octocat" and access["admin_org"] is None, access
+            from unittest.mock import patch as _acc_patch
+            with _acc_patch.dict(os.environ, {"AIDW_ADMIN_GITHUB_ORG": "acme"}):
+                listed = {s["name"]: s for s in rt_test_client.get("/runtime-settings").json()["settings"]}
+            assert listed["ADMIN_GITHUB_ORG"]["current_value"] == "acme", listed["ADMIN_GITHUB_ORG"]
+            assert listed["ADMIN_GITHUB_ORG"]["is_overridden"] is False
         finally:
             runtime_settings.list_overrides = original_list_overrides  # type: ignore[assignment]
             runtime_settings.set_value = original_set_value  # type: ignore[assignment]

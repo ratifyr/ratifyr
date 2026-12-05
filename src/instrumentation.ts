@@ -22,28 +22,6 @@ export async function register() {
     );
   }
 
-  // R1 (public-release design): sign-in is open by default -- deliberate, but never silent.
-  if (!process.env.AIDW_ALLOWED_GITHUB_ORGS?.trim() && !process.env.AIDW_ALLOWED_GITHUB_LOGINS?.trim()) {
-    console.warn(
-      "[auth] WARNING: sign-in is OPEN to any GitHub account that can reach this URL, and every " +
-        "signed-in user can run code as the agent host's Docker daemon owner. Restrict it with " +
-        "AIDW_ALLOWED_GITHUB_ORGS and/or AIDW_ALLOWED_GITHUB_LOGINS (comma-separated), or keep the " +
-        "service on a private network (docs/CONFIG.md).",
-    );
-  }
-
-  // A bare login in an access list matches whoever owns that name: GitHub frees a renamed login for
-  // anyone to register. Ids never change. Warn, don't resolve: looking the login up here would bind
-  // to whoever owns it today -- the same risk -- and spend the API rate limit on every start.
-  const { bareLogins } = await import("./lib/github-access.mjs");
-  for (const name of ["AIDW_ADMIN_GITHUB_LOGINS", "AIDW_ALLOWED_GITHUB_LOGINS"]) {
-    const bare = bareLogins(process.env[name]);
-    if (bare.length) {
-      console.warn(
-        `[auth] WARNING: ${name} lists bare logins (${bare.join(", ")}). A renamed login can be ` +
-          "registered by someone else, who would then match. Use the immutable id form instead, " +
-          "id:<number>; find a number with: gh api users/<login> --jq .id",
-      );
-    }
-  }
+  // The open-sign-in and bare-login warnings moved to src/lib/access-settings.ts: the lists can now be
+  // saved in Settings, which only the agent knows, so they are judged when access is first checked.
 }

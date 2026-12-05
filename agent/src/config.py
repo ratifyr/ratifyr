@@ -1119,6 +1119,33 @@ _SETTINGS: dict[str, _Setting] = {
         "Higher lets a repository admin declare more rule classes as not applying to the repository's nature; every scope is still listed with its count on every report. Lower caps the list; a save over the cap is refused with the cap named.",
         "positive integer",
     ),
+    # Who may sign in and who is an admin. The frontend applies them (src/lib/access-settings.ts): a value
+    # saved here wins over the frontend's own .env value; the admins in the frontend's .env always stay
+    # admins. The agent only stores them (GET /runtime-settings/access).
+    "ALLOWED_GITHUB_ORGS": _Setting(
+        "str", "AIDW_ALLOWED_GITHUB_ORGS", "", "access",
+        "GitHub organizations whose active members may sign in, comma-separated.",
+        "Set (here or in the frontend's .env): only people on the allowed lists may sign in, and anyone no longer allowed is signed out within a minute. A value saved here replaces the .env value. With this and Allowed GitHub logins both empty, anyone with a GitHub account who can reach the app may sign in and run code on the agent's host.",
+        "organization names, comma-separated, or empty",
+    ),
+    "ALLOWED_GITHUB_LOGINS": _Setting(
+        "str", "AIDW_ALLOWED_GITHUB_LOGINS", "", "access",
+        "People who may sign in, comma-separated: id:<number> (gh api users/<login> --jq .id) or a GitHub login.",
+        "Set (here or in the frontend's .env): only listed people and members of the allowed organizations may sign in; anyone removed is signed out within a minute. A value saved here replaces the .env value. Prefer id:<number>: GitHub frees a renamed login for anyone to register, who would then match.",
+        "id:<number> or login entries, comma-separated, or empty",
+    ),
+    "ADMIN_GITHUB_LOGINS": _Setting(
+        "str", "AIDW_ADMIN_GITHUB_LOGINS", "", "access",
+        "Admins (who can open Settings), comma-separated: id:<number> or a GitHub login.",
+        "People listed here become admins on their next page load and lose it when removed. The admins in the frontend's .env (AIDW_ADMIN_GITHUB_LOGINS) always stay admins, whatever is saved here, so nobody can lock the deployment out. Prefer id:<number>, as for the sign-in list.",
+        "id:<number> or login entries, comma-separated, or empty",
+    ),
+    "ADMIN_GITHUB_ORG": _Setting(
+        "str", "AIDW_ADMIN_GITHUB_ORG", "", "access",
+        "A GitHub organization whose owners are admins too.",
+        "Set: owners of this organization are admins; ownership is re-checked with GitHub at least every 15 minutes. A value saved here replaces the frontend's .env value. Empty: admins come from the admin lists only.",
+        "one organization name, or empty",
+    ),
     "LICENSE_ID": _Setting(
         "str", "AIDW_LICENSE_ID", "", "licensing",
         "The commercial license token Bancroftway issued for this deployment (a signed Ed25519 token; paste it exactly as delivered). Empty means evaluation mode.",

@@ -8,6 +8,10 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Added
 
+- **Settings → Advanced → Sign-in and admins**: who may sign in (GitHub organizations, people), more
+  admins and an organization whose owners are admins, changed while the app runs and applied within a
+  minute. A saved value wins over the frontend's `.env`; admins listed in `.env` always stay admins.
+  `.env` now needs only six values to start ([docs/CONFIG.md](docs/CONFIG.md)).
 - Self-hosting with Docker Compose: the web app, the agent, SQL Server Express and a one-shot
   migration service, with `scripts/selfhost-init.sh` and [SELF_HOSTING.md](SELF_HOSTING.md). The
   frontend binds to loopback and refuses a plain-http public `AUTH_URL`.

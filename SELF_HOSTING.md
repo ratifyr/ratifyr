@@ -3,8 +3,9 @@
 **Read this first.** Out of the box, anyone who can reach your ratifyr URL and has a GitHub account
 can sign in, and every signed-in user can run arbitrary code as the owner of the agent host's Docker
 daemon: a session builds and tests repository code, the agent holds the Docker socket to start those
-sandboxes, and no user or admin role contains that. Restrict sign-in with `AIDW_ALLOWED_GITHUB_ORGS`
-/ `AIDW_ALLOWED_GITHUB_LOGINS`, or keep the service on a private network, and run it on a dedicated
+sandboxes, and no user or admin role contains that. Restrict sign-in under **Settings → Advanced →
+Sign-in and admins** (or with `AIDW_ALLOWED_GITHUB_ORGS` / `AIDW_ALLOWED_GITHUB_LOGINS` in `.env` from
+the first start), or keep the service on a private network, and run it on a dedicated
 machine or VM, never a shared workstation. A Docker socket proxy does not help: the agent needs
 `docker create` with volumes and `--cap-add NET_ADMIN`, which is root on the host either way. It
 also cuts the other way: you, the operator, hold `AIDW_CONFIG_SECRET_KEY`, so you can read every
@@ -60,7 +61,8 @@ Docker socket's group filled in. It refuses to overwrite an existing `.env`. The
   [SQL Server EULA](https://go.microsoft.com/fwlink/?linkid=857698) and the license of the Microsoft
   ODBC Driver 18 for SQL Server, which the agent image includes (`/licenses/msodbcsql18/LICENSE.txt`).
   Setting it accepts both.
-- `AIDW_ALLOWED_GITHUB_ORGS` or `AIDW_ALLOWED_GITHUB_LOGINS`, unless anyone may sign in.
+- Optional: `AIDW_ALLOWED_GITHUB_ORGS` or `AIDW_ALLOWED_GITHUB_LOGINS` to restrict sign-in from the
+  first start. You can also set them later under **Settings → Advanced → Sign-in and admins**.
 - `ANTHROPIC_API_KEY`, or save the key later under **Settings → Organization**.
 
 ```sh

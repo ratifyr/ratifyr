@@ -26,6 +26,7 @@ type RuntimeSetting = {
 // every named one -- so a future config.py category addition is never silently dropped from the
 // page, just unlabeled until this list catches up.
 const CATEGORY_ORDER = [
+  "access",
   "verify_cycles",
   "clarification_cycles",
   "e2e",
@@ -40,6 +41,7 @@ const CATEGORY_ORDER = [
 ];
 
 const CATEGORY_LABELS: Record<string, string> = {
+  access: "Sign-in and admins",
   verify_cycles: "Verify-cycle budgets",
   clarification_cycles: "Clarification-cycle caps",
   e2e: "End-to-end testing",

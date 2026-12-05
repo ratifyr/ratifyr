@@ -1,3 +1,4 @@
+import { clearAccessSettingsCache } from "@/lib/access-settings";
 import { agentFetch } from "@/lib/agent-client";
 import { proxyAdminWrite, sendJson } from "@/lib/api-proxy";
 
@@ -11,15 +12,19 @@ export async function PUT(request: Request, { params }: { params: Promise<{ name
   return proxyAdminWrite(async (updatedBy) => {
     const { name } = await params;
     const { value } = (await request.json()) as { value?: unknown };
-    return sendJson(`runtime-settings/${encodeURIComponent(name)}`, "PUT", { value, updated_by: updatedBy });
+    const response = await sendJson(`runtime-settings/${encodeURIComponent(name)}`, "PUT", { value, updated_by: updatedBy });
+    clearAccessSettingsCache(); // after the write: a sign-in or admin list may be the one that changed
+    return response;
   });
 }
 
 export async function DELETE(_request: Request, { params }: { params: Promise<{ name: string }> }) {
   return proxyAdminWrite(async (updatedBy) => {
     const { name } = await params;
-    return agentFetch(`runtime-settings/${encodeURIComponent(name)}?updated_by=${encodeURIComponent(updatedBy)}`, {
+    const response = await agentFetch(`runtime-settings/${encodeURIComponent(name)}?updated_by=${encodeURIComponent(updatedBy)}`, {
       method: "DELETE",
     });
+    clearAccessSettingsCache();
+    return response;
   });
 }
