@@ -1,5 +1,5 @@
 {
-  "_doc": "Accepted image-scan findings (design \u00a7G). JSON, which is valid YAML: trivy reads it as its YAML ignore format through scripts/trivyignore.py for-image, which writes one file per image. Each entry is pinned to the paths (or purls) it was judged at and to the image digest or ARG its component comes from; scripts/trivyignore.py check fails on expiry and on drift.",
+  "_doc": "Accepted image-scan findings (design §G). JSON, which is valid YAML: trivy reads it as its YAML ignore format through scripts/trivyignore.py for-image, which writes one file per image. Each entry is pinned to the paths (or purls) it was judged at and to the image digest or ARG its component comes from; scripts/trivyignore.py check fails on expiry and on drift.",
   "vulnerabilities": [
     {
       "id": "CVE-2025-47273",
@@ -15,11 +15,11 @@
         {
           "tool": "toolchain CPython (pip's vendored list)",
           "tool_version": "3.15.2/3.14.10",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:78ceb154bf946ae925bb032678e402b662ccc17d9633a4854b4b0fff4e756d1f",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z",
       "vex_status": "not_affected",
       "justification": "vulnerable_code_not_present"
@@ -38,11 +38,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -59,11 +59,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -80,11 +80,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -103,13 +103,13 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
           "tool": "scc",
           "tool_version": "4.1.0",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -119,7 +119,7 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -136,11 +136,11 @@
         {
           "tool": "semgrep (mcp)",
           "tool_version": "1.185.0",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -157,11 +157,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -178,11 +178,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -199,11 +199,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -220,11 +220,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -241,11 +241,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -262,11 +262,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -283,11 +283,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -305,7 +305,7 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -315,7 +315,7 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -332,11 +332,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -355,13 +355,13 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
           "tool": "scc",
           "tool_version": "4.1.0",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -371,7 +371,7 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -389,7 +389,7 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -399,7 +399,7 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -416,11 +416,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -437,11 +437,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -458,11 +458,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -479,11 +479,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -500,11 +500,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -521,11 +521,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -542,11 +542,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -563,11 +563,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -584,11 +584,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -605,11 +605,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -626,11 +626,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -670,13 +670,13 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
           "tool": "scc",
           "tool_version": "4.1.0",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -686,7 +686,7 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -704,7 +704,7 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -714,7 +714,7 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -732,7 +732,7 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -742,7 +742,7 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -760,17 +760,17 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
           "tool": "scc",
           "tool_version": "4.1.0",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -788,7 +788,7 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -798,7 +798,7 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -816,7 +816,7 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -826,7 +826,7 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -844,7 +844,7 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -854,7 +854,7 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -872,7 +872,7 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -882,7 +882,7 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -899,11 +899,11 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -920,11 +920,11 @@
         {
           "tool": "scc",
           "tool_version": "4.1.0",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-28T00:00:00Z"
     },
     {
@@ -943,13 +943,13 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
           "tool": "scc",
           "tool_version": "4.1.0",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -959,7 +959,7 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -978,13 +978,13 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
           "tool": "scc",
           "tool_version": "4.1.0",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -994,7 +994,7 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
     },
     {
@@ -1013,13 +1013,13 @@
         {
           "tool": "gitleaks",
           "tool_version": "8.30.1",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
           "tool": "scc",
           "tool_version": "4.1.0",
-          "version": "ghcr.io/ratifyr/codescan@sha256:7ddb4b8d537e9cf0b31fb966a0b49687660e6eb39d81054dbc65957e99dfd37c",
+          "version": "ghcr.io/ratifyr/codescan@sha256:33b5b7fe61ab91e0311dbb46225e12987e2b5702574874ad2e9f5e4cac46311b",
           "pin": ".github/base-images.lock:CODESCAN_IMAGE"
         },
         {
@@ -1029,8 +1029,426 @@
           "pin": "agent/sandbox-image/Dockerfile:TYPESCRIPT_VERSION"
         }
       ],
-      "judged_on": "2026-12-01",
+      "judged_on": "2026-12-04",
       "expired_at": "2027-02-20T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140230",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140231",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140234",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140235",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140236",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140238",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140239",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140240",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140241",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140242",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140244",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140245",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140246",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140247",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140248",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140249",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140250",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140251",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
+    },
+    {
+      "id": "CVE-2026-140252",
+      "package": "tar bundled in the toolchain's npm (sandbox)",
+      "images": [
+        "sandbox"
+      ],
+      "paths": [
+        "usr/local/share/mise/installs/node/24.22.3/lib/node_modules/npm/node_modules/tar/package.json",
+        "usr/local/share/mise/installs/node/26.13.1/lib/node_modules/npm/node_modules/tar/package.json"
+      ],
+      "statement": "npm 11.21.2, which the toolchain installs into both baked Node versions, bundles tar 7.5.22. Every npm release to date (11.21.3, 12.2.3) bundles the same tar and depends on tar ^7.5.22, while these advisories are fixed only in tar 8.0.0 (CVE-2026-140240: 8.0.2, CVE-2026-140242: 7.5.24); upstream: https://github.com/npm/cli/issues/10404. npm unpacks registry tarballs with it when a session installs a repository's dependencies, which already runs those packages' install scripts in the same sandbox, so a crafted archive gains no more than installing the package does.",
+      "judged_against": [
+        {
+          "tool": "npm (toolchain)",
+          "tool_version": "11.21.2",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "pin": ".github/base-images.lock:BASE_IMAGE"
+        }
+      ],
+      "judged_on": "2026-12-04",
+      "expired_at": "2027-03-03T00:00:00Z"
     }
   ]
 }
