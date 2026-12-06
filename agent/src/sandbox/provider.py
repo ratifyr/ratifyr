@@ -132,9 +132,9 @@ class SandboxProvider(abc.ABC):
         chat_model.get_runtime_auth_token(provider=provider) for this SAME `provider` value
         (Phase E audit I-3: no longer a second, independent call to chat_model.get_provider() that
         could silently disagree with the `provider` argument above) -- written into the sandbox as
-        COPILOT_GITHUB_TOKEN or ANTHROPIC_API_KEY (runtime_auth_env below). A Claude subscription
-        token (`CLAUDE_CODE_OAUTH_TOKEN`) is never accepted: Anthropic's terms forbid a product
-        intermediating Claude.ai credentials (public-release design section N), so that mode was removed. (Was documented here
+        COPILOT_GITHUB_TOKEN, ANTHROPIC_API_KEY or, for the session starter's own Claude subscription
+        token saved on My settings, CLAUDE_CODE_OAUTH_TOKEN (runtime_auth_env below). A
+        subscription token is personal: it is never an org credential. (Was documented here
         as COPILOT_SDK_AUTH_TOKEN, the correct name only for the old, fully-retired SDK-based
         `copilot --server` process -- task-12-report.md BUG B / task-12b traced this docstring as
         the design doc for what turned out to be a real defect in local_docker.py/azure_aci.py's
@@ -450,7 +450,9 @@ def runtime_auth_env(provider: str, runtime_auth_token: str) -> list[tuple[str, 
     task-12b fix-round-1: `gh`, git credential helpers, and repo-supplied scripts all read a plain
     GITHUB_TOKEN ambiently under --no-ask-user, exactly the ambient-long-lived-credential pattern
     provision()'s docstring above says to avoid; the CLI reads COPILOT_GITHUB_TOKEN identically
-    without that exposure.) When provider == "claude", ANTHROPIC_API_KEY carries the key.
+    without that exposure.) When provider == "claude", ANTHROPIC_API_KEY carries an API key and
+    CLAUDE_CODE_OAUTH_TOKEN a subscription token (told apart by SUBSCRIPTION_TOKEN_PREFIX) -- never
+    both, since the CLI prefers the API key when it sees two.
 
     An empty runtime_auth_token yields NO pairs at all: a scan-only sandbox (the light Code Health
     report job, health_report.py) never drives an agent turn, so its container carries no model
@@ -462,8 +464,14 @@ def runtime_auth_env(provider: str, runtime_auth_token: str) -> list[tuple[str, 
         return []
     pairs = [("COPILOT_GITHUB_TOKEN", runtime_auth_token if provider == "copilot" else "")]
     if provider == "claude":
-        pairs.append(("ANTHROPIC_API_KEY", runtime_auth_token))
+        subscription = runtime_auth_token.startswith(SUBSCRIPTION_TOKEN_PREFIX)
+        pairs.append(("CLAUDE_CODE_OAUTH_TOKEN" if subscription else "ANTHROPIC_API_KEY", runtime_auth_token))
     return pairs
+
+
+# What `claude setup-token` prints starts with this: a person's Claude subscription token, which the
+# CLI reads from CLAUDE_CODE_OAUTH_TOKEN (an API key starts sk-ant-api).
+SUBSCRIPTION_TOKEN_PREFIX = "sk-ant-oat"
 
 
 # The readiness wait's own deadline exit (timeout(1)'s convention), so a container that died under
@@ -531,6 +539,12 @@ def _demo() -> None:
     from unittest.mock import patch
 
     from .. import config
+
+    # The credential's env name: a subscription token never rides in ANTHROPIC_API_KEY, nor both.
+    assert runtime_auth_env("claude", "sk-ant-api03-k") == [("COPILOT_GITHUB_TOKEN", ""), ("ANTHROPIC_API_KEY", "sk-ant-api03-k")]
+    assert runtime_auth_env("claude", "sk-ant-oat01-t") == [("COPILOT_GITHUB_TOKEN", ""), ("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-t")]
+    assert runtime_auth_env("copilot", "ghp_x") == [("COPILOT_GITHUB_TOKEN", "ghp_x")]
+    assert runtime_auth_env("claude", "") == []
 
     sent: list[str] = []
 

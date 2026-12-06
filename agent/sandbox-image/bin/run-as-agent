@@ -89,7 +89,7 @@ case $mode in
     child_env+=(PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "HOME=$home" PYTHONNOUSERSITE=1)
     ;;
   cli)
-    for name in COPILOT_GITHUB_TOKEN ANTHROPIC_API_KEY; do
+    for name in COPILOT_GITHUB_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN; do
       if [[ -v $name ]]; then child_env+=("$name=${!name}"); fi
     done
     ;;

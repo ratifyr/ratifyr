@@ -8,10 +8,21 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Added
 
+- **My settings → Your Claude subscription**: each person can save their own Claude subscription
+  token (from `claude setup-token`) and run the sessions they start on their own Claude plan instead
+  of the organization's Anthropic API key. The token is stored encrypted, used only for sessions that
+  person started (also when a teammate reopens one), and never becomes an organization credential.
+  Needs the sandbox image built from this release.
 - **Settings → Advanced → Sign-in and admins**: who may sign in (GitHub organizations, people), more
   admins and an organization whose owners are admins, changed while the app runs and applied within a
   minute. A saved value wins over the frontend's `.env`; admins listed in `.env` always stay admins.
   `.env` now needs only six values to start ([docs/CONFIG.md](docs/CONFIG.md)).
+
+### Fixed
+
+- People who are not admins can start sessions again: the settings banner read the admin-only
+  organization settings, so it always reported "no usable coding-agent credential" to everyone else
+  and kept the New Ticket form disabled.
 - Self-hosting with Docker Compose: the web app, the agent, SQL Server Express and a one-shot
   migration service, with `scripts/selfhost-init.sh` and [SELF_HOSTING.md](SELF_HOSTING.md). The
   frontend binds to loopback and refuses a plain-http public `AUTH_URL`.

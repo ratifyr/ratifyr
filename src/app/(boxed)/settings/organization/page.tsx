@@ -37,8 +37,8 @@ type OrgSettings = {
   license?: LicenseSeatsView | null;
 };
 
-/** The credential field's label word for the selected provider. Claude takes an API key only:
- * subscription tokens are refused (the backend's 422 says why). */
+/** The credential field's label word for the selected provider. Claude takes an API key only: a
+ * subscription token is personal, saved on My settings (the backend's 422 says so). */
 function credentialKindLabel(provider: Provider): string {
   return provider === "claude" ? "API key" : PROVIDER_LABELS[provider];
 }

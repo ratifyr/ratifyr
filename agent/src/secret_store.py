@@ -9,6 +9,9 @@ response. What lives here:
   PAT); org_settings.credential_secret_name records the name.
 - GITHUB_SCOPE: each user's GitHub token pair, keyed by GitHub user id (JSON; sessions_api writes it
   from the provision body, github_tokens.py refreshes it).
+- CLAUDE_USER_SCOPE: each user's own Claude subscription token (`claude setup-token`), keyed by GitHub
+  user id, saved by that user on My settings (personal_settings.py); used only for
+  sessions that user started (chat_model.get_runtime_auth_token).
 - provenance_key(): the provenance record's MAC key, a PLAIN row in dbo.provenance_keys (D9) --
   generated once with MERGE WITH (HOLDLOCK), independent of the config key.
 
@@ -25,6 +28,7 @@ import hashlib
 import json
 import logging
 import os
+from datetime import datetime
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
@@ -36,6 +40,7 @@ logger = logging.getLogger(__name__)
 ORG_SCOPE = "org"
 ORG_CREDENTIAL_NAME = "org-provider-credential"
 GITHUB_SCOPE = "github-user"
+CLAUDE_USER_SCOPE = "claude-user"
 _MAC_KEY_BYTES = 32
 
 
@@ -89,6 +94,15 @@ async def put(scope: str, name: str, value: str, *, set_by: str | None) -> None:
             """,
             scope, name, blob, kid, set_by, scope, name, blob, kid, set_by,
         )
+
+
+async def saved_at(scope: str, name: str) -> datetime | None:
+    """When a secret was last set (UTC), or None when no row exists. Reads no ciphertext, so it needs no key."""
+    pool = await session_store._get_pool()  # noqa: SLF001
+    async with pool.acquire() as conn, conn.cursor() as cur:
+        await cur.execute("SELECT set_at FROM dbo.platform_secrets WHERE scope = ? AND name = ?", scope, name)
+        row = await cur.fetchone()
+    return row[0] if row else None
 
 
 async def delete(scope: str, name: str) -> None:
@@ -167,7 +181,7 @@ def _demo() -> None:
         statement."""
         def __init__(self) -> None:
             """Starts with no secrets, no provenance keys and no statements."""
-            self.secrets: dict[tuple[str, str], tuple[bytes, str, Any]] = {}
+            self.secrets: dict[tuple[str, str], tuple[bytes, str, Any, datetime]] = {}
             self.keys: list[tuple[str, bytes]] = []
             self.sql: list[str] = []
 
@@ -208,7 +222,10 @@ def _demo() -> None:
             db, sql = self.db, " ".join(sql.split())
             db.sql.append(sql)
             if sql.startswith("MERGE dbo.platform_secrets"):
-                db.secrets[(a[0], a[1])] = (a[2], a[3], a[4])
+                db.secrets[(a[0], a[1])] = (a[2], a[3], a[4], datetime(2026, 12, 5, 12, 0))
+            elif sql.startswith("SELECT set_at"):
+                hit = db.secrets.get((a[0], a[1]))
+                self.rows = [(hit[3],)] if hit else []
             elif sql.startswith("MERGE dbo.provenance_keys"):
                 if not db.keys:
                     db.keys.append((a[0], a[1]))
@@ -262,6 +279,9 @@ def _demo() -> None:
             assert "could not be decrypted" in _raises(get(GITHUB_SCOPE, "43"))
             asyncio.run(delete(GITHUB_SCOPE, "43"))
             assert asyncio.run(get_json(GITHUB_SCOPE, "43")) is None
+            # When a row was set, without decrypting it; None for a missing row.
+            assert asyncio.run(saved_at(GITHUB_SCOPE, "42")) == datetime(2026, 12, 5, 12, 0)
+            assert asyncio.run(saved_at(CLAUDE_USER_SCOPE, "42")) is None
         # Another key: the org credential read RAISES (never blanks) and names the fix.
         with patch.dict(os.environ, {"AIDW_CONFIG_SECRET_KEY": _key(2)}):
             assert "rekey" in _raises(get_org_credential(ORG_CREDENTIAL_NAME))

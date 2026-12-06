@@ -3972,9 +3972,9 @@ def select_tools(profile: str, tools: Sequence[str] | None, include_metrics: boo
 
 # The model credentials every provisioner bakes into the sandbox env (sandbox.provider.
 # runtime_auth_env). Stripped from every scan exec: scanners parse repository content, and a
-# repo-controlled config, plugin or shimmed binary must never see the org's coding-agent credential
+# repo-controlled config, plugin or shimmed binary must never see the coding-agent credential
 # (spec §5.1). _demo pins this tuple to runtime_auth_env, so a new credential name cannot slip by.
-_TOOL_ENV_STRIP: tuple[str, ...] = ("ANTHROPIC_API_KEY", "COPILOT_GITHUB_TOKEN")
+_TOOL_ENV_STRIP: tuple[str, ...] = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "COPILOT_GITHUB_TOKEN")
 
 
 def tool_shell(command: str, *, root: str | None = None) -> str:
@@ -6605,10 +6605,10 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
 
         # tool_shell: credentials unset for the WHOLE compound command, inside `root` when given.
         from .sandbox.provider import runtime_auth_env
-        for _prov in ("copilot", "claude"):
-            assert {n for n, _ in runtime_auth_env(_prov, "t")} <= set(_TOOL_ENV_STRIP), _prov
+        for _prov, _token in (("copilot", "t"), ("claude", "t"), ("claude", "sk-ant-oat01-t")):
+            assert {n for n, _ in runtime_auth_env(_prov, _token)} <= set(_TOOL_ENV_STRIP), _prov
         _line = shlex.split(tool_shell("a && b", root="/tmp/x y"))
-        assert _line[0] == "env" and _line[1:5] == ["-u", "ANTHROPIC_API_KEY", "-u", "COPILOT_GITHUB_TOKEN"]
+        assert _line[0] == "env" and _line[1:7] == ["-u", "ANTHROPIC_API_KEY", "-u", "CLAUDE_CODE_OAUTH_TOKEN", "-u", "COPILOT_GITHUB_TOKEN"]
         assert _line[-4:] == ["sh", "-c", "cd '/tmp/x y' && a && b", "2>&1"], _line
 
         # run_repo_scan(root=...): commands run inside root, output read from root, paths repo-relative.

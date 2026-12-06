@@ -51,6 +51,13 @@ export function WorkspaceHeader() {
                 Org settings
               </Link>
             )}
+            <Link
+              href="/settings/personal"
+              aria-current={pathname.startsWith("/settings/personal") ? "page" : undefined}
+              className={NAV_CLASS}
+            >
+              My settings
+            </Link>
             <span className="text-muted-foreground">{session.user.name ?? session.user.email}</span>
             <DisconnectGithubButton />
             <button onClick={() => signOut({ redirectTo: "/" })} className={NAV_CLASS}>

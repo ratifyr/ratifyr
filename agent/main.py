@@ -37,6 +37,7 @@ from src.sandbox import get_sandbox_provider
 from src.sandbox import registry as sandbox_registry
 from src.health_report import reap_orphaned_jobs
 from src.health_report_api import router as health_reports_router
+from src.personal_settings import router as personal_settings_router
 from src.sessions_api import catalog_router as tech_stack_catalog_router
 from src.sessions_api import github_tokens_router
 from src.sessions_api import org_settings_router
@@ -222,6 +223,7 @@ app.add_exception_handler(pyodbc.Error, _database_unavailable)
 app.include_router(sessions_router)
 app.include_router(health_reports_router)
 app.include_router(org_settings_router)
+app.include_router(personal_settings_router)
 app.include_router(runtime_settings_router)
 app.include_router(tech_stack_catalog_router)
 app.include_router(repo_auth_settings_router)

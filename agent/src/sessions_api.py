@@ -75,6 +75,7 @@ from .gates.checks import CODE_GEN_MODES, resolve_code_gen_mode
 from .pipeline_layout import PIPELINE
 from .run_events import RunEvent, RunEventType
 from .sandbox import get_sandbox_provider, registry
+from .sandbox.provider import SUBSCRIPTION_TOKEN_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -282,6 +283,7 @@ async def _record_provision_failure(
                     title="(untitled session)",
                     provider=chat_provider,
                     code_gen_mode=resolved_code_gen_mode,
+                    github_id=body.github_id,
                 )
             except Exception:  # noqa: BLE001 -- best-effort; must not mask the original 502
                 logger.warning(
@@ -343,7 +345,11 @@ async def provision_session(body: ProvisionRequest, request: Request) -> Provisi
     # provider=chat_provider (I-3): fetches the credential for the PINNED provider, not whatever
     # chat_model.get_provider() would say live -- the exact fix this finding calls for; without it,
     # a reprovision could still 200 with a real token, just the wrong provider's.
-    runtime_auth_token = await chat_model.get_runtime_auth_token(provider=chat_provider)
+    #
+    # github_id: the session STARTER's (dbo.sessions.github_id, or this caller for a new session), so
+    # a Claude session keeps running on its starter's own subscription token, whoever reopens it.
+    starter_id = existing.get("github_id") if existing is not None else body.github_id
+    runtime_auth_token = await chat_model.get_runtime_auth_token(provider=chat_provider, github_id=starter_id or None)
     if not runtime_auth_token:
         # I-2(c), the real backstop (whole-branch review): a session with no usable credential
         # used to sail straight into provider.provision() -- minutes of container boot/clone/
@@ -352,10 +358,7 @@ async def provision_session(body: ProvisionRequest, request: Request) -> Provisi
         # check) -- that entry point already fails fast on exactly this; the one real users hit
         # (this one) did not, until now. The Settings-UI banner (I-2 a/b) is the advisory version
         # of this same check; this 409 is what actually enforces it when the banner goes unread.
-        raise HTTPException(
-            status_code=409,
-            detail="no coding-agent credential configured for this organization -- set one in Settings",
-        )
+        raise HTTPException(status_code=409, detail=no_credential_detail(chat_provider))
 
     await _backfill_session_pins(
         body.thread_id, existing, stored_provider=stored_provider, chat_provider=chat_provider,
@@ -465,6 +468,7 @@ async def provision_session(body: ProvisionRequest, request: Request) -> Provisi
             title="(untitled session)",
             provider=chat_provider,
             code_gen_mode=resolved_code_gen_mode,
+            github_id=body.github_id,
         )
 
     # The caller's seat this month (design D6): every provision -- a page load, a resume's reconnect
@@ -2531,6 +2535,19 @@ async def _maybe_reprobe_credential(settings: org_settings.OrgSettings) -> bool 
     return True
 
 
+async def org_session_ready(settings: org_settings.OrgSettings | None) -> bool:
+    """Whether a session would get a working ORG credential right now (no personal token counted): the
+    same resolution provisioning uses, plus the periodic re-probe of a saved credential. Fails closed."""
+    try:
+        session_ready = bool(await chat_model.get_runtime_auth_token())
+    except Exception:
+        logger.warning("get_runtime_auth_token() failed while checking session readiness", exc_info=True)
+        return False
+    if session_ready and settings is not None and await _maybe_reprobe_credential(settings) is False:
+        return False
+    return session_ready
+
+
 async def _org_settings_response() -> OrgSettingsResponse:
     """Shared GET/PUT response builder -- always a fresh, uncached DB read. The TTL cache lives
     one layer up (chat_model.get_provider(), config.PROVIDER_CACHE_TTL_SECONDS) for in-flight
@@ -2555,17 +2572,7 @@ async def _org_settings_response() -> OrgSettingsResponse:
     (stale, now-rejected) string value.
     """
     settings = await org_settings.get_org_settings()
-    try:
-        runtime_value = await chat_model.get_runtime_auth_token()
-        session_ready = bool(runtime_value)
-    except Exception:
-        logger.warning("get_runtime_auth_token() failed while building the org-settings response", exc_info=True)
-        session_ready = False
-
-    if session_ready and settings is not None:
-        validation_ok = await _maybe_reprobe_credential(settings)
-        if validation_ok is False:
-            session_ready = False
+    session_ready = await org_session_ready(settings)
 
     if settings is None:
         # Fresh deployment, nobody has saved a setting yet -- the exact same env-var fallback
@@ -2734,10 +2741,21 @@ _ANTHROPIC_API_VERSION = "2023-06-01"
 _GITHUB_USER_URL = "https://api.github.com/user"
 
 
-# A Claude subscription token (`claude setup-token`, documented prefix below) is refused outright:
-# a product may not intermediate Claude.ai credentials (Anthropic's terms; public-release design
-# section N). Only API keys are accepted, and those are probed live.
-_SUBSCRIPTION_TOKEN_PREFIX = "sk-ant-oat"
+# A Claude subscription token (`claude setup-token`) is one person's: each user saves their own under
+# My settings (personal_settings.py), used only for sessions they start. It is never the org
+# credential, which for Claude is an API key, probed live.
+_SUBSCRIPTION_TOKEN_PREFIX = SUBSCRIPTION_TOKEN_PREFIX
+
+
+def no_credential_detail(provider: str) -> str:
+    """Why a session cannot get a coding-agent credential, and who fixes it: the provision 409's detail and
+    the settings banner's copy (personal_settings.py)."""
+    if provider == "claude":
+        return (
+            "No Claude credential: save your own Claude subscription token on My settings, "
+            "or ask an admin to set the organization's Anthropic API key."
+        )
+    return "No GitHub Copilot credential is configured for this organization: an admin sets one under Settings > Organization."
 
 
 async def _probe_provider_credential(
@@ -2769,7 +2787,10 @@ async def _probe_provider_credential(
     if provider == "claude" and value.startswith(_SUBSCRIPTION_TOKEN_PREFIX):
         raise HTTPException(
             status_code=422,
-            detail="Claude subscription tokens are not accepted -- save an Anthropic API key instead",
+            detail=(
+                "That is a Claude subscription token, which is personal: save it on My settings. "
+                "The organization's Claude credential must be an Anthropic API key."
+            ),
         )
 
     if provider == "claude":
@@ -3902,7 +3923,7 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
         """Stand-in live provider read: claude."""
         return "claude"
 
-    async def _stub_empty_runtime_auth_token(provider: str | None = None) -> str:
+    async def _stub_empty_runtime_auth_token(provider: str | None = None, github_id: str | None = None) -> str:
         """Stand-in token read returning no credential, asserting the provider was resolved first."""
         assert provider == "claude", (
             f"provision_session must resolve chat_provider (stored-or-live) BEFORE fetching the "
@@ -3951,7 +3972,7 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
         """Stand-in session read: an in-progress session with a stored provider."""
         return {
             "source_branch": "main", "status": "in_progress", "provider": "claude",
-            "user_login": "i3-selfcheck-user",
+            "user_login": "i3-selfcheck-user", "github_id": "7",
         }
 
     async def _i3_get_provider_live_disagrees() -> str:
@@ -3959,9 +3980,10 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
         i3_calls.append(("get_provider", None))
         return "copilot"
 
-    async def _i3_get_runtime_auth_token(provider: str | None = None) -> str:
-        """Stand-in token read recording which provider it was asked for."""
+    async def _i3_get_runtime_auth_token(provider: str | None = None, github_id: str | None = None) -> str:
+        """Stand-in token read recording which provider it was asked for, and whose token."""
         i3_calls.append(("get_runtime_auth_token", provider))
+        i3_calls.append(("github_id", github_id))
         return "fake-token-i3"
 
     async def _i3_list_sessions_none_open(owner: str, repo: str) -> list[str]:
@@ -4020,6 +4042,7 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
             response = asyncio.run(provision_session(
                 ProvisionRequest(
                     thread_id="t-i3-selfcheck", owner="octocat", repo="already-connected-repo", branch="main",
+                    github_id="99",  # someone else reopening it: the starter's (7) token applies
                 ),
                 _FakeRequest(),  # type: ignore[arg-type]
             ))
@@ -4039,9 +4062,10 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
         repo_test_users.pop_for_thread("t-i3-selfcheck")
 
     assert i3_calls[-1] == ("prepare_app_env", "t-i3-selfcheck:octocat/already-connected-repo:None"), i3_calls
-    assert i3_calls[:-1] == [("get_runtime_auth_token", "claude"), ("provider.provision", "claude")], (
+    assert i3_calls[:-1] == [("get_runtime_auth_token", "claude"), ("github_id", "7"), ("provider.provision", "claude")], (
         f"the session's STORED provider ('claude') must reach both calls, and live get_provider() "
-        f"must never even be invoked (it would have returned the disagreeing 'copilot') -- got {i3_calls}"
+        f"must never even be invoked (it would have returned the disagreeing 'copilot'); the credential "
+        f"is the session STARTER's (7), never the caller's (99) -- got {i3_calls}"
     )
 
     # Minor 3 (Phase E audit I-3 review): a legacy pre-0008 row (existing, but provider=None) must
@@ -4061,7 +4085,7 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
         """Stand-in live provider read: claude."""
         return "claude"
 
-    async def _m3_get_runtime_auth_token(provider: str | None = None) -> str:
+    async def _m3_get_runtime_auth_token(provider: str | None = None, github_id: str | None = None) -> str:
         """Stand-in token read."""
         return "fake-token-m3"
 

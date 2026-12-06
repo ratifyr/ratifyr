@@ -38,6 +38,10 @@ anyone to register, who would then match. The frontend warns about every bare lo
 
 - **Settings → Organization**: the coding agent (Claude or GitHub Copilot) and its key, and the
   license.
+- **My settings** (every signed-in person, for themselves): their own Claude subscription token,
+  from `claude setup-token`. Claude sessions that person starts run on their own plan instead of the
+  organization's Anthropic API key, including after a teammate reopens one. With no organization key
+  at all, each person who saves a token can still run Claude sessions.
 - **Settings → Advanced**: every runtime setting, each with what it controls, what changing it does
   and its valid range. **Sign-in and admins** comes first: who may sign in (GitHub organizations,
   people), more admins, and an organization whose owners are admins. Sign-in is open to anyone with
@@ -57,8 +61,8 @@ Settings → Organization, and `AGENT_PROVIDER` when no provider is. The sign-in
 list) fall back to the frontend's environment, which is where compose and `infra/main.bicep` set
 them.
 
-**Secrets created while running** (the org's coding-agent key, each user's GitHub token pair, repo
-config values) are AES-GCM rows in the database (`dbo.platform_secrets`, `dbo.repo_config_secrets`)
+**Secrets created while running** (the org's coding-agent key, each user's GitHub token pair, each
+user's own Claude subscription token, repo config values) are AES-GCM rows in the database (`dbo.platform_secrets`, `dbo.repo_config_secrets`)
 sealed with `AIDW_CONFIG_SECRET_KEY`. Back up the database and the key together. To rotate the key,
 stop the agent, run `cd agent && uv run python -m src.config_secrets rekey OLD NEW` (it refuses
 while an agent runs), then start it with the new key.

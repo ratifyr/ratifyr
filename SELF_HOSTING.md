@@ -19,7 +19,8 @@ controller of your deployment.
 - Docker Engine 27 or later with the Compose plugin (`docker compose version`).
 - 5 to 7 GB of image downloads on the first start, and more for each session's sandbox image.
 - A GitHub account that can create a GitHub App for your user or organization.
-- An Anthropic API key. Subscription tokens are not supported.
+- An Anthropic API key for the organization, or none: each person can instead save their own Claude
+  subscription token under **My settings** and run the sessions they start on their own plan.
 
 The stack has four services in `docker-compose.yml`: `frontend` (the web app, port 3000 on
 loopback), `agent` (the API, not published), `mssql` (SQL Server 2022 Express on an internal
@@ -80,12 +81,14 @@ callback and the session cookie would cross the network unencrypted.
 ## 3. First sign-in and first run
 
 Open your `AUTH_URL` and sign in with GitHub. An admin login sees **Settings → Organization**; save
-the Anthropic API key there if `.env` does not set it. Pick a repository the App is installed on and
+the Anthropic API key there if `.env` does not set it, or save your own Claude subscription token
+under **My settings** (the page explains `claude setup-token`). Pick a repository the App is installed on and
 start a session with the ticket in `docs/scenarios/greenfield-hello-ticket.md`. The first session
 pulls the sandbox image, which takes several minutes.
 
 **LLM cost.** Every run spends your Anthropic API credit, and one run makes many model calls across
-its stages. Set a spend limit in the Anthropic Console before your first run.
+its stages. Set a spend limit in the Anthropic Console before your first run. A session on a
+person's own Claude subscription is bound by that plan's usage limits instead.
 
 ## Build the images yourself
 
@@ -237,7 +240,9 @@ Running the stack means accepting terms that are between you and each vendor:
 - **Microsoft ODBC Driver 18 for SQL Server**, inside the agent image: its license
   (`/licenses/msodbcsql18/LICENSE.txt` in the image), which you accept with the same `ACCEPT_EULA=Y`.
 - **Anthropic**: your API key is used under Anthropic's Commercial Terms, and the Claude Code CLI is
-  downloaded on demand under your own acceptance of its terms.
+  downloaded on demand under your own acceptance of its terms. A person who saves their own Claude
+  subscription token uses it under the terms of their own Claude plan; ratifyr never shares it with
+  anyone else's sessions.
 - **GitHub**: your GitHub App runs under the GitHub Terms of Service.
 - **Open-source components** in the images: `THIRD-PARTY-NOTICES.md`.
 

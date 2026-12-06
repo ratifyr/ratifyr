@@ -200,9 +200,9 @@ for m in run verify app; do
 done
 EOF
 
-check "cli carries exactly the two CLI credentials, never a git one or a subscription token" "$C" <<'EOF'
+check "cli carries the CLI credentials it was given, never a git one" "$C" <<'EOF'
 e=$(A cli -- env) || exit 1
-grep -qx ANTHROPIC_API_KEY=fake-anthropic-key <<<"$e" && ! grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' <<<"$e" &&
+grep -qx ANTHROPIC_API_KEY=fake-anthropic-key <<<"$e" && grep -qx CLAUDE_CODE_OAUTH_TOKEN=fake-oauth-token <<<"$e" &&
 grep -qx COPILOT_GITHUB_TOKEN=fake-copilot-token <<<"$e" && ! grep -E 'fake-(git|gh|github)-token' <<<"$e"
 EOF
 

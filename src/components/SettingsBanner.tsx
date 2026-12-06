@@ -13,7 +13,7 @@ import { runSettingsChecks, type MissingSetting } from "@/lib/settings-checks";
  * onReadyChange (I-2b, whole-branch review): fires with whether the org-credential check passed,
  * every time this banner's own single runSettingsChecks call resolves -- lets a page (tickets/new)
  * fold the SAME signal it's already displaying into its own submit-gating logic, without a second
- * fetch of /api/settings/organization. Optional and unused by every other mount site
+ * fetch of /api/settings/personal. Optional and unused by every other mount site
  * (select/page.tsx, the board page) -- this banner's own fetch-and-render behavior is unchanged
  * whether or not a caller passes it.
  */

@@ -12,14 +12,16 @@ export type MissingSetting = {
   fix: { kind: "link"; href: string; label: string } | { kind: "signin-github" };
 };
 
-// Shared across the "not ready", "non-2xx", and "fetch threw" branches below (M-9 fix: all three
-// now push this same finding -- fail CLOSED, not silently fail-open on the latter two).
-const ORG_CREDENTIAL_FINDING: MissingSetting = {
-  id: "org-credential",
-  label: "No usable coding-agent credential",
-  description: "No provider credential is configured or currently usable. Sessions can't run until an admin sets one for the organization.",
-  fix: { kind: "link", href: "/settings/organization", label: "Open Settings" },
-};
+// The "not ready" finding (M-9 fix: also pushed on a non-2xx or a thrown fetch -- fail CLOSED). The
+// agent's readiness_detail says why and who fixes it when it answered; this text covers "couldn't tell".
+function credentialFinding(detail?: string | null): MissingSetting {
+  return {
+    id: "org-credential",
+    label: "No usable coding-agent credential",
+    description: detail ?? "Could not check whether sessions you start get a coding-agent credential.",
+    fix: { kind: "link", href: "/settings/personal", label: "Open my settings" },
+  };
+}
 
 export async function runSettingsChecks(ctx: { session: Session | null }): Promise<MissingSetting[]> {
   const missing: MissingSetting[] = [];
@@ -34,21 +36,12 @@ export async function runSettingsChecks(ctx: { session: Session | null }): Promi
     });
   }
 
-  // Session-scoped, org-wide: no owner/repo needed. This
-  // codebase has no admin/role concept (checked src/lib/session-access.ts and grepped the rest of
-  // src/ -- confirmed again while wiring this in): every signed-in user already has the same
-  // access to /settings/organization, so there is no "admin vs. non-admin" copy to branch on here
-  // -- everyone gets the same actionable link.
-  //
-  // Keyed off `session_ready`, deliberately NOT the same field
-  // src/app/(boxed)/settings/organization/page.tsx keys its own UI off (`credential_configured`).
-  // That's not a bug, it's two different questions answered from the same response: the settings
-  // page asks "is a credential saved in the vault" (so it knows whether to show the masked-dots
-  // display or an empty input); this banner asks "would a session provisioned right now actually
-  // get a usable credential" (agent/src/sessions_api.py's own `_org_settings_response()` docstring
-  // spells out why they're deliberately different signals -- an env-var-only deployment is
-  // credential_configured=false but session_ready=true, and keying this banner off
-  // credential_configured would make it permanently, falsely warn on every such deployment).
+  // Per person, no owner/repo needed: /api/settings/personal (agent/src/personal_settings.py) answers
+  // "would a session THIS person starts get a usable credential" -- the org's (an env-var-only
+  // deployment counts) or their own Claude subscription token. Any signed-in user may read it; the
+  // org endpoint this used to read is admin-only, so every non-admin got a false "not ready" and the
+  // New Ticket form stayed disabled for them. Everyone gets the same link: My settings explains the
+  // detail and shows admins the way to organization settings.
   //
   // try/catch scoped to just this check: it runs unconditionally on every call, so a network failure here must
   // not reject the whole runSettingsChecks promise -- that would also discard the two synchronous,
@@ -61,17 +54,17 @@ export async function runSettingsChecks(ctx: { session: Session | null }): Promi
   // for that job. A transient blip reaching our own same-origin BFF route is rare enough that an
   // occasional false-positive banner is the cheaper mistake here, not the reverse.
   try {
-    const orgRes = await fetch("/api/settings/organization");
-    if (orgRes.ok) {
-      const orgSettings = (await orgRes.json()) as { session_ready?: boolean };
-      if (!orgSettings.session_ready) {
-        missing.push(ORG_CREDENTIAL_FINDING);
+    const res = await fetch("/api/settings/personal");
+    if (res.ok) {
+      const personal = (await res.json()) as { session_ready?: boolean; readiness_detail?: string | null };
+      if (!personal.session_ready) {
+        missing.push(credentialFinding(personal.readiness_detail));
       }
     } else {
-      missing.push(ORG_CREDENTIAL_FINDING);
+      missing.push(credentialFinding());
     }
   } catch {
-    missing.push(ORG_CREDENTIAL_FINDING);
+    missing.push(credentialFinding());
   }
 
   return missing;
