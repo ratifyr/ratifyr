@@ -200,10 +200,33 @@ for m in run verify app; do
 done
 EOF
 
-check "cli carries the CLI credentials it was given, never a git one" "$C" <<'EOF'
+check "cli carries exactly the two CLI credentials, never a git one or a container-env subscription token" "$C" <<'EOF'
 e=$(A cli -- env) || exit 1
-grep -qx ANTHROPIC_API_KEY=fake-anthropic-key <<<"$e" && grep -qx CLAUDE_CODE_OAUTH_TOKEN=fake-oauth-token <<<"$e" &&
+grep -qx ANTHROPIC_API_KEY=fake-anthropic-key <<<"$e" && ! grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' <<<"$e" &&
 grep -qx COPILOT_GITHUB_TOKEN=fake-copilot-token <<<"$e" && ! grep -E 'fake-(git|gh|github)-token' <<<"$e"
+EOF
+
+# cli.env: the Claude subscription token of whoever acted on the session last (sessions_api writes it).
+check "cli.env's token reaches cli only, replacing the API key; empty means the API key; read per launch" "$C" <<'EOF'
+f=/home/vscode/aidw-env/cli.env ok=1
+printf '%s\0' 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-person-a' > $f
+e=$(A cli -- env)
+grep -qx CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-person-a <<<"$e" && ! grep -q '^ANTHROPIC_API_KEY=' <<<"$e" || { echo "cli: $e"; ok=0; }
+for m in run verify app; do if A "$m" -- env | grep -q 'CLAUDE_CODE_OAUTH_TOKEN'; then echo "$m"; ok=0; fi; done
+printf '%s\0' 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-person-b' > $f
+[[ $(A cli -- 'printf %s "$CLAUDE_CODE_OAUTH_TOKEN"') == sk-ant-oat01-person-b ]] || { echo "not re-read"; ok=0; }
+: > $f
+e=$(A cli -- env)
+grep -qx ANTHROPIC_API_KEY=fake-anthropic-key <<<"$e" && ! grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' <<<"$e" || { echo "empty: $e"; ok=0; }
+rm -f $f; (( ok ))
+EOF
+
+check "cli.env with any other name, an empty token, or not vscode's own refuses the cli launch" "$C" <<'EOF'
+f=/home/vscode/aidw-env/cli.env
+printf '%s\0' 'CLAUDE_CODE_OAUTH_TOKEN=t' 'ANTHROPIC_BASE_URL=http://evil.test' > $f && refused A cli -- 'echo RAN' &&
+printf '%s\0' 'CLAUDE_CODE_OAUTH_TOKEN=' > $f && refused A cli -- 'echo RAN' &&
+ln -sf /etc/aidw/image.env $f && refused A cli -- 'echo RAN' && rm -f $f && A run -- 'true'
+rc=$?; rm -f $f; exit $rc
 EOF
 
 check "operator names sudo keeps (AIDW_*) reach every mode" "$C" <<'EOF'

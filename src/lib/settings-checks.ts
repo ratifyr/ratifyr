@@ -18,7 +18,7 @@ function credentialFinding(detail?: string | null): MissingSetting {
   return {
     id: "org-credential",
     label: "No usable coding-agent credential",
-    description: detail ?? "Could not check whether sessions you start get a coding-agent credential.",
+    description: detail ?? "Could not check whether sessions you open get a coding-agent credential.",
     fix: { kind: "link", href: "/settings/personal", label: "Open my settings" },
   };
 }

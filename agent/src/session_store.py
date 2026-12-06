@@ -122,7 +122,6 @@ async def create_session(
     title: str,
     provider: str | None = None,
     code_gen_mode: str | None = None,
-    github_id: str | None = None,
 ) -> None:
     """Idempotent: called from sessions_api.provision_session before the sandbox boots. A
     reattach (same session_id provisioned again) is a no-op here -- touch_run is what refreshes
@@ -141,20 +140,15 @@ async def create_session(
     for -- same write-once-here contract as provider above, mirrors GraphState.code_gen_mode one
     layer up. Optional/None because only a genuinely-new session's frontend call sends one at all
     (older frontend builds, headless/CI runs); graph.py's _resolve_thread_code_gen_mode is what
-    turns a NULL row into a real default ("mission_critical"), not this function.
-
-    github_id (0036_sessions_github_id.sql): the GitHub user id of the person who started the session
-    -- write-once like provider. A Claude session runs on that person's own subscription token when
-    they saved one (chat_model.get_runtime_auth_token); None (headless runs, rows from before 0036)
-    means the organization's credential."""
+    turns a NULL row into a real default ("mission_critical"), not this function."""
     pool = await _get_pool()
     async with pool.acquire() as conn, conn.cursor() as cur:
         await cur.execute(
             """
             IF NOT EXISTS (SELECT 1 FROM dbo.sessions WHERE session_id = ?)
             INSERT INTO dbo.sessions
-                (session_id, owner, repo, user_login, title, source_branch, work_branch, provider, code_gen_mode, github_id, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_progress')
+                (session_id, owner, repo, user_login, title, source_branch, work_branch, provider, code_gen_mode, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_progress')
             """,
             session_id,
             session_id,
@@ -166,7 +160,6 @@ async def create_session(
             work_branch,
             provider,
             code_gen_mode,
-            github_id or None,
         )
 
 
@@ -381,7 +374,7 @@ _COLUMNS = [
     "session_id", "owner", "repo", "user_login", "title", "source_branch", "work_branch",
     "run_id", "current_stage", "status", "started_at", "ended_at", "merge_ready",
     "pr_title", "pr_url", "failure_stage", "failure_type", "failure_message", "updated_at",
-    "awaiting_gate", "provider", "code_gen_mode", "github_id",
+    "awaiting_gate", "provider", "code_gen_mode",
 ]
 
 

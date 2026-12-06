@@ -91,9 +91,9 @@ export default function PersonalSettingsPage() {
         <div>
           <h2 className={typo.cardTitle}>Your Claude subscription</h2>
           <p className={`mt-1 ${typo.body} text-muted-foreground`}>
-            Run the sessions you start on your own Claude plan (Pro, Max, Team or Enterprise) instead of the
-            organization&apos;s Anthropic API key. The token is stored encrypted and used only for Claude
-            sessions you start.
+            Run Claude sessions on your own Claude plan (Pro, Max, Team or Enterprise) instead of the
+            organization&apos;s Anthropic API key. The token is stored encrypted and used only while you are
+            the one working on a session.
           </p>
         </div>
 
@@ -183,11 +183,13 @@ export default function PersonalSettingsPage() {
             Code that runs in your sessions (builds, tests, the agent&apos;s own commands) can read this token while
             the session runs, as it can the organization&apos;s key. Use it on repositories you trust.
           </li>
-          <li>A session you started keeps using your token when a teammate reopens it.</li>
+          <li>
+            A session always runs on the plan of the person who opened it or acted on it last: when a teammate opens
+            one of your sessions, its next steps run on their token (or the organization&apos;s key), not yours.
+          </li>
           <li>
             If sessions stop authenticating, run <code className="font-mono">claude setup-token</code> again and replace
-            the token here. A change reaches a session when it starts or reconnects; a running session keeps the
-            token it has.
+            the token here. A change reaches a session the next time you open it or act on it.
           </li>
         </ul>
       </section>

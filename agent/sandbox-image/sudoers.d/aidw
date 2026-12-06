@@ -3,11 +3,11 @@
 #
 # env_reset drops every variable the caller had except this env_keep list (`=` replaces sudo's
 # default list, it does not extend it). The operator knobs (AIDW_*, MIN_*, MAX_*, AGENT_PROVIDER)
-# reach the agent in every mode; the CLI credentials (the Copilot token, an Anthropic API key, or the
-# session starter's own Claude subscription token) reach the launcher in every mode, but run-as-agent
-# forwards them only in `cli` mode. GIT_USER_TOKEN is never kept.
+# reach the agent in every mode; the two CLI credentials reach the launcher in every mode, but
+# run-as-agent forwards them only in `cli` mode. A person's own Claude subscription token never
+# rides in the container env: run-as-agent reads it from cli.env. GIT_USER_TOKEN is never kept.
 # !use_pty: stdin/stdout/stderr pass straight through (Ubuntu's /etc/sudoers sets use_pty).
 # sudo's default closefrom=3 stays, so no other vscode file descriptor reaches the agent.
 Defaults:vscode env_reset, !use_pty
-Defaults:vscode env_keep = "AIDW_* MIN_* MAX_* AGENT_PROVIDER COPILOT_GITHUB_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN"
+Defaults:vscode env_keep = "AIDW_* MIN_* MAX_* AGENT_PROVIDER COPILOT_GITHUB_TOKEN ANTHROPIC_API_KEY"
 vscode ALL=(root) NOPASSWD: /opt/aidw/bin/run-as-agent

@@ -1,10 +1,12 @@
 """Each person's own settings (My settings): their own Claude subscription token.
 
 A person runs `claude setup-token` on their own computer and saves the token it prints here. It is
-sealed in the secret store (secret_store.CLAUDE_USER_SCOPE, keyed by GitHub user id) and used only for
-Claude sessions that person started (chat_model.get_runtime_auth_token): never another person's
-sessions, never the organization's credential. Only the Claude Code CLI in the session's sandbox uses
-it (CLAUDE_CODE_OAUTH_TOKEN, sandbox.provider.runtime_auth_env). There is no live probe on save:
+sealed in the secret store (secret_store.CLAUDE_USER_SCOPE, keyed by GitHub user id) and used only
+while that person is the one acting on a Claude session: every provision and review action hands the
+signed-in caller's own token to the session's sandbox (sessions_api._hand_claude_token, cli.env), so
+the turns that follow run on their plan -- never on the plan of whoever acted before them, and never as
+the organization's credential. Only the Claude Code CLI in the sandbox sees it
+(CLAUDE_CODE_OAUTH_TOKEN, run-as-agent's cli mode). There is no live probe on save:
 calling Anthropic's API with a subscription token outside Claude Code is what Anthropic's terms
 forbid, so a bad token shows up on the session's first turn instead.
 
@@ -12,7 +14,7 @@ The frontend calls these with the shared secret and the signed-in user's GitHub 
 session JWT (src/app/api/settings/personal/route.ts), never an id the browser sent.
 
 The response is the page's view model: whether a token is saved and when, whether a session this
-person starts would get a credential (the settings banner), and what the token does under the
+person opens would get a credential (the settings banner), and what the token does under the
 organization's current coding agent.
 
 Offline self-check: `cd agent && uv run python -m src.personal_settings`.
@@ -28,8 +30,7 @@ from fastapi import APIRouter, HTTPException, Path, Request
 from pydantic import BaseModel
 
 from . import chat_model, org_settings, secret_store
-from .sandbox.provider import SUBSCRIPTION_TOKEN_PREFIX
-from .sessions_api import _check_shared_secret, no_credential_detail, org_session_ready
+from .sessions_api import SUBSCRIPTION_TOKEN_PREFIX, _check_shared_secret, no_credential_detail, org_session_ready
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +52,7 @@ class PersonalSettingsResponse(BaseModel):
     """The My settings view model."""
     claude_token_configured: bool
     claude_token_saved_at: datetime | None
-    # Whether a session this person starts now would get a coding-agent credential, and if not, why
+    # Whether a session this person opens now would get a coding-agent credential, and if not, why
     # and who fixes it (the settings banner shows readiness_detail).
     session_ready: bool
     readiness_detail: str | None
@@ -79,11 +80,11 @@ def _notice(provider: str, saved: bool, org_ready: bool) -> Notice | None:
         ))
     if saved:
         return Notice(tone="info", text=(
-            "Sessions you start run on your own Claude plan: its usage limits apply, and Anthropic's terms "
-            "govern your account."
+            "Every session you open or act on runs on your own Claude plan from then on: its usage limits "
+            "apply, and Anthropic's terms govern your account."
         ))
     if org_ready:
-        return Notice(tone="info", text="Until you save a token, sessions you start use the organization's Anthropic API key.")
+        return Notice(tone="info", text="Until you save a token, sessions you open use the organization's Anthropic API key.")
     return None
 
 

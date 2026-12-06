@@ -10,8 +10,8 @@ response. What lives here:
 - GITHUB_SCOPE: each user's GitHub token pair, keyed by GitHub user id (JSON; sessions_api writes it
   from the provision body, github_tokens.py refreshes it).
 - CLAUDE_USER_SCOPE: each user's own Claude subscription token (`claude setup-token`), keyed by GitHub
-  user id, saved by that user on My settings (personal_settings.py); used only for
-  sessions that user started (chat_model.get_runtime_auth_token).
+  user id, saved by that user on My settings (personal_settings.py); handed to a session's sandbox
+  whenever that user opens or acts on it (sessions_api._hand_claude_token).
 - provenance_key(): the provenance record's MAC key, a PLAIN row in dbo.provenance_keys (D9) --
   generated once with MERGE WITH (HOLDLOCK), independent of the config key.
 

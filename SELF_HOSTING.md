@@ -20,7 +20,7 @@ controller of your deployment.
 - 5 to 7 GB of image downloads on the first start, and more for each session's sandbox image.
 - A GitHub account that can create a GitHub App for your user or organization.
 - An Anthropic API key for the organization, or none: each person can instead save their own Claude
-  subscription token under **My settings** and run the sessions they start on their own plan.
+  subscription token under **My settings**; a session then runs on the plan of whoever is working on it.
 
 The stack has four services in `docker-compose.yml`: `frontend` (the web app, port 3000 on
 loopback), `agent` (the API, not published), `mssql` (SQL Server 2022 Express on an internal
@@ -241,8 +241,8 @@ Running the stack means accepting terms that are between you and each vendor:
   (`/licenses/msodbcsql18/LICENSE.txt` in the image), which you accept with the same `ACCEPT_EULA=Y`.
 - **Anthropic**: your API key is used under Anthropic's Commercial Terms, and the Claude Code CLI is
   downloaded on demand under your own acceptance of its terms. A person who saves their own Claude
-  subscription token uses it under the terms of their own Claude plan; ratifyr never shares it with
-  anyone else's sessions.
+  subscription token uses it under the terms of their own Claude plan; ratifyr uses it only for the
+  work that person drives, never for another person's.
 - **GitHub**: your GitHub App runs under the GitHub Terms of Service.
 - **Open-source components** in the images: `THIRD-PARTY-NOTICES.md`.
 

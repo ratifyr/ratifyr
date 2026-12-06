@@ -9,10 +9,10 @@ All notable changes to ratifyr are recorded here. The format follows
 ### Added
 
 - **My settings → Your Claude subscription**: each person can save their own Claude subscription
-  token (from `claude setup-token`) and run the sessions they start on their own Claude plan instead
-  of the organization's Anthropic API key. The token is stored encrypted, used only for sessions that
-  person started (also when a teammate reopens one), and never becomes an organization credential.
-  Needs the sandbox image built from this release.
+  token (from `claude setup-token`) and run Claude sessions on their own Claude plan instead of the
+  organization's Anthropic API key. A session always runs on the token of the signed-in person who
+  opened it or acted on it last; the token is stored encrypted and never becomes an organization
+  credential. Needs the sandbox image built from this release.
 - **Settings → Advanced → Sign-in and admins**: who may sign in (GitHub organizations, people), more
   admins and an organization whose owners are admins, changed while the app runs and applied within a
   minute. A saved value wins over the frontend's `.env`; admins listed in `.env` always stay admins.

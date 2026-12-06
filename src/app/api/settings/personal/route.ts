@@ -7,7 +7,7 @@ import { E2E_GITHUB_ID, E2E_MODE } from "@/lib/e2e";
  * The signed-in person's own settings (agent's /personal-settings, agent/src/personal_settings.py):
  * their own Claude subscription token. Any signed-in user, for themselves only: the GitHub id comes
  * from the session JWT, never from the request. The token is write-only; GET returns the page's view
- * model (whether one is saved, when, and whether sessions they start can run).
+ * model (whether one is saved, when, and whether sessions they open can run).
  */
 
 async function identity(): Promise<{ id?: string; by?: string }> {

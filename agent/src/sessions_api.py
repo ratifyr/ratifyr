@@ -55,6 +55,7 @@ from . import (
     repo_test_config,
     repo_design_settings,
     org_settings,
+    redaction,
     repo_auth_settings,
     repo_governance,
     repo_scan_policy,
@@ -75,7 +76,6 @@ from .gates.checks import CODE_GEN_MODES, resolve_code_gen_mode
 from .pipeline_layout import PIPELINE
 from .run_events import RunEvent, RunEventType
 from .sandbox import get_sandbox_provider, registry
-from .sandbox.provider import SUBSCRIPTION_TOKEN_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -283,7 +283,6 @@ async def _record_provision_failure(
                     title="(untitled session)",
                     provider=chat_provider,
                     code_gen_mode=resolved_code_gen_mode,
-                    github_id=body.github_id,
                 )
             except Exception:  # noqa: BLE001 -- best-effort; must not mask the original 502
                 logger.warning(
@@ -294,6 +293,28 @@ async def _record_provision_failure(
             body.thread_id,
             {"stage": "provisioning", "type": "provisioning_failed", "feedback": f"{type(exc).__name__}: {exc}"},
         )
+
+
+async def _personal_claude_token(provider_name: str | None, github_id: str) -> str | None:
+    """The caller's own Claude subscription token (My settings), or None: none saved, not a Claude session, or
+    no caller (a headless run)."""
+    if provider_name != "claude" or not github_id:
+        return None
+    return await secret_store.get(secret_store.CLAUDE_USER_SCOPE, github_id)
+
+
+async def _hand_claude_token(thread_id: str, token: str | None) -> None:
+    """Points the session's next Claude turns at `token`, the acting person's own, or (None) back at the
+    container's org key: rewrites cli.env, which run-as-agent reads on every turn. Every provision and every
+    review action calls this with the signed-in caller's token, so a session always runs on the plan of the
+    person who acted on it last (owner decision 2026-12-05). A failed write raises: cli.env may still hold the
+    previous person's token."""
+    if token:
+        redaction.register_secrets(thread_id, token)
+    await sandbox_env.write_env_file(
+        get_sandbox_provider(), thread_id, {}, {"CLAUDE_CODE_OAUTH_TOKEN": token} if token else None,
+        path=sandbox_env.CLI_ENV_PATH,
+    )
 
 
 @router.post("/provision", response_model=ProvisionResponse)
@@ -346,11 +367,12 @@ async def provision_session(body: ProvisionRequest, request: Request) -> Provisi
     # chat_model.get_provider() would say live -- the exact fix this finding calls for; without it,
     # a reprovision could still 200 with a real token, just the wrong provider's.
     #
-    # github_id: the session STARTER's (dbo.sessions.github_id, or this caller for a new session), so
-    # a Claude session keeps running on its starter's own subscription token, whoever reopens it.
-    starter_id = existing.get("github_id") if existing is not None else body.github_id
-    runtime_auth_token = await chat_model.get_runtime_auth_token(provider=chat_provider, github_id=starter_id or None)
-    if not runtime_auth_token:
+    # personal_token: THIS caller's own Claude subscription token (My settings), handed to the sandbox
+    # after it is up (_hand_claude_token): the turns that follow run on the signed-in person's plan,
+    # else on the org key above. Either one is enough to provision.
+    runtime_auth_token = await chat_model.get_runtime_auth_token(provider=chat_provider)
+    personal_token = await _personal_claude_token(chat_provider, body.github_id)
+    if not (runtime_auth_token or personal_token):
         # I-2(c), the real backstop (whole-branch review): a session with no usable credential
         # used to sail straight into provider.provision() -- minutes of container boot/clone/
         # bootstrap, then a confusing auth failure buried inside the first CLI turn. Mirrors
@@ -434,6 +456,15 @@ async def provision_session(body: ProvisionRequest, request: Request) -> Provisi
     except Exception:  # noqa: BLE001 -- see comment
         logger.warning("could not write the app env files for thread_id=%s", body.thread_id, exc_info=True)
 
+    # The signed-in caller's own Claude token for the turns that follow, or back to the org key. Not
+    # best-effort: on a failed write the session is not registered, since cli.env may still hold the
+    # previous person's token.
+    try:
+        await _hand_claude_token(body.thread_id, personal_token)
+    except Exception as exc:  # noqa: BLE001 -- the type only: the token must never reach a log line
+        logger.warning("could not hand the Claude token to thread_id=%s (%s)", body.thread_id, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="could not hand your Claude token to the session's sandbox") from None
+
     registry.set(body.thread_id, session)
     # user_login/target_branch used to live here too -- they're durable session data now
     # (session_store.py, written once below), not process-local bookkeeping. Only the one-shot
@@ -468,7 +499,6 @@ async def provision_session(body: ProvisionRequest, request: Request) -> Provisi
             title="(untitled session)",
             provider=chat_provider,
             code_gen_mode=resolved_code_gen_mode,
-            github_id=body.github_id,
         )
 
     # The caller's seat this month (design D6): every provision -- a page load, a resume's reconnect
@@ -1209,6 +1239,25 @@ async def _ensure_sandbox(session_id: str, row: dict[str, Any], body: ReviewActi
     logger.info("review: reconnected sandbox for session_id=%s", session_id)
 
 
+async def _use_actors_claude_token(session_id: str, row: dict[str, Any], github_id: str) -> None:
+    """Hands the reviewer's own Claude token to the session before their act resumes it, so the turns that
+    follow run on the plan of whoever acted last (or on the org key when they saved none). 409 when a Claude
+    session would be left with no credential at all; 503 when the hand-off fails. Writes nothing the act
+    records (R98)."""
+    provider_name = row.get("provider")
+    token = await _personal_claude_token(provider_name, github_id)
+    if provider_name == "claude" and not token and not await chat_model.get_runtime_auth_token(provider="claude"):
+        raise HTTPException(status_code=409, detail=no_credential_detail("claude"))
+    try:
+        await _hand_claude_token(session_id, token)
+    except Exception as exc:  # noqa: BLE001 -- the type only: the token must never reach a log line
+        logger.warning("review: could not hand the Claude token to session_id=%s (%s)", session_id, type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail=review_view.REVIEW_TEXT["reconnect_failed"].format(detail="could not hand your Claude token to the sandbox"),
+        ) from None
+
+
 async def _check_review_governance(row: dict[str, Any], body: ReviewActionRequest) -> str | None:
     """Who may take a governance review action (design spec 2026-10-04 §4, contract C8): verified
     against GitHub with the caller's OWN token (repo_governance -- never a login from the body).
@@ -1314,6 +1363,7 @@ async def post_review(session_id: str, body: ReviewActionRequest, request: Reque
         # after it, so a 503 from _ensure_sandbox has applied nothing.
         login = await _check_review_governance(row, body)
         await _ensure_sandbox(session_id, row, body, request)
+        await _use_actors_claude_token(session_id, row, body.github_id)
         value = await _apply_review_action(session_id, row, review, body, value, login)
         started = False
         try:
@@ -2741,10 +2791,10 @@ _ANTHROPIC_API_VERSION = "2023-06-01"
 _GITHUB_USER_URL = "https://api.github.com/user"
 
 
-# A Claude subscription token (`claude setup-token`) is one person's: each user saves their own under
-# My settings (personal_settings.py), used only for sessions they start. It is never the org
-# credential, which for Claude is an API key, probed live.
-_SUBSCRIPTION_TOKEN_PREFIX = SUBSCRIPTION_TOKEN_PREFIX
+# What `claude setup-token` prints starts with this: one person's Claude subscription token. Each
+# person saves their own on My settings (personal_settings.py) and it drives the sessions they act on
+# (_hand_claude_token). It is never the org credential, which for Claude is an API key, probed live.
+SUBSCRIPTION_TOKEN_PREFIX = "sk-ant-oat"
 
 
 def no_credential_detail(provider: str) -> str:
@@ -2784,7 +2834,7 @@ async def _probe_provider_credential(
 
     A Claude value with the subscription-token prefix is refused with a 422 before any network call.
     """
-    if provider == "claude" and value.startswith(_SUBSCRIPTION_TOKEN_PREFIX):
+    if provider == "claude" and value.startswith(SUBSCRIPTION_TOKEN_PREFIX):
         raise HTTPException(
             status_code=422,
             detail=(
@@ -3923,7 +3973,7 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
         """Stand-in live provider read: claude."""
         return "claude"
 
-    async def _stub_empty_runtime_auth_token(provider: str | None = None, github_id: str | None = None) -> str:
+    async def _stub_empty_runtime_auth_token(provider: str | None = None) -> str:
         """Stand-in token read returning no credential, asserting the provider was resolved first."""
         assert provider == "claude", (
             f"provision_session must resolve chat_provider (stored-or-live) BEFORE fetching the "
@@ -3972,7 +4022,7 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
         """Stand-in session read: an in-progress session with a stored provider."""
         return {
             "source_branch": "main", "status": "in_progress", "provider": "claude",
-            "user_login": "i3-selfcheck-user", "github_id": "7",
+            "user_login": "i3-selfcheck-user",
         }
 
     async def _i3_get_provider_live_disagrees() -> str:
@@ -3980,11 +4030,19 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
         i3_calls.append(("get_provider", None))
         return "copilot"
 
-    async def _i3_get_runtime_auth_token(provider: str | None = None, github_id: str | None = None) -> str:
-        """Stand-in token read recording which provider it was asked for, and whose token."""
+    async def _i3_get_runtime_auth_token(provider: str | None = None) -> str:
+        """Stand-in token read recording which provider it was asked for."""
         i3_calls.append(("get_runtime_auth_token", provider))
-        i3_calls.append(("github_id", github_id))
         return "fake-token-i3"
+
+    async def _i3_personal(provider_name: str | None, github_id: str) -> str | None:
+        """Stand-in personal-token read: the CALLER (99) saved one."""
+        i3_calls.append(("personal", f"{provider_name}:{github_id}"))
+        return "sk-ant-oat01-caller-99" if github_id == "99" else None
+
+    async def _i3_hand(thread_id: str, token: str | None) -> None:
+        """Stand-in for the cli.env write: records whose token the next turns get."""
+        i3_calls.append(("hand", token))
 
     async def _i3_list_sessions_none_open(owner: str, repo: str) -> list[str]:
         """Stand-in open-ticket query: none."""
@@ -4035,14 +4093,17 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
         """Stand-in for preparing the app environment: records the call."""
         i3_calls.append(("prepare_app_env", f"{thread_id}:{owner}/{repo}:{platform}"))
 
+    import sys
     from unittest.mock import patch as _i3_patch
 
     try:
-        with _i3_patch.object(app_config, "prepare_app_env", _i3_prepare):
+        with _i3_patch.object(app_config, "prepare_app_env", _i3_prepare), \
+                _i3_patch.object(sys.modules[__name__], "_personal_claude_token", _i3_personal), \
+                _i3_patch.object(sys.modules[__name__], "_hand_claude_token", _i3_hand):
             response = asyncio.run(provision_session(
                 ProvisionRequest(
                     thread_id="t-i3-selfcheck", owner="octocat", repo="already-connected-repo", branch="main",
-                    github_id="99",  # someone else reopening it: the starter's (7) token applies
+                    github_id="99",  # whoever opens it now: THEIR token drives the turns that follow
                 ),
                 _FakeRequest(),  # type: ignore[arg-type]
             ))
@@ -4061,11 +4122,13 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
         repo_auth_settings.pop_for_thread("t-i3-selfcheck")
         repo_test_users.pop_for_thread("t-i3-selfcheck")
 
-    assert i3_calls[-1] == ("prepare_app_env", "t-i3-selfcheck:octocat/already-connected-repo:None"), i3_calls
-    assert i3_calls[:-1] == [("get_runtime_auth_token", "claude"), ("github_id", "7"), ("provider.provision", "claude")], (
-        f"the session's STORED provider ('claude') must reach both calls, and live get_provider() "
-        f"must never even be invoked (it would have returned the disagreeing 'copilot'); the credential "
-        f"is the session STARTER's (7), never the caller's (99) -- got {i3_calls}"
+    assert i3_calls[-1] == ("hand", "sk-ant-oat01-caller-99"), (
+        f"the signed-in caller's (99) own token must drive the turns that follow, handed over last -- got {i3_calls}"
+    )
+    assert i3_calls[-2] == ("prepare_app_env", "t-i3-selfcheck:octocat/already-connected-repo:None"), i3_calls
+    assert i3_calls[:-2] == [("get_runtime_auth_token", "claude"), ("personal", "claude:99"), ("provider.provision", "claude")], (
+        f"the session's STORED provider ('claude') must reach every call, and live get_provider() "
+        f"must never even be invoked (it would have returned the disagreeing 'copilot') -- got {i3_calls}"
     )
 
     # Minor 3 (Phase E audit I-3 review): a legacy pre-0008 row (existing, but provider=None) must
@@ -4085,7 +4148,7 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
         """Stand-in live provider read: claude."""
         return "claude"
 
-    async def _m3_get_runtime_auth_token(provider: str | None = None, github_id: str | None = None) -> str:
+    async def _m3_get_runtime_auth_token(provider: str | None = None) -> str:
         """Stand-in token read."""
         return "fake-token-m3"
 
@@ -4133,7 +4196,8 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
     # A failed env-file write is only logged: every boot writes the files again.
     _m3_prepare = _m3_AsyncMock(side_effect=RuntimeError("failed to write /home/vscode/aidw-env/app.env"))
     try:
-        with _m3_patch.object(app_config, "prepare_app_env", _m3_prepare):
+        with _m3_patch.object(app_config, "prepare_app_env", _m3_prepare), \
+                _m3_patch.object(sys.modules[__name__], "_hand_claude_token", _m3_AsyncMock()):
             response_m3 = asyncio.run(provision_session(
                 ProvisionRequest(
                     thread_id="t-m3-selfcheck", owner="octocat", repo="already-connected-repo", branch="main",
@@ -5951,17 +6015,26 @@ def _demo_review_endpoints() -> None:
     from unittest.mock import patch
 
     pending, sandboxes, driven, tasks, provisioned, provision_fail, provision_hold, real_secret, app, client, real_driver, fake_aget_state, fake_get_session, fake_provision = _demo_review_endpoints_session_store_lowercases_ids()
+    handed: list[tuple[str, str | None]] = []
+
+    async def fake_hand(thread_id: str, token: str | None) -> None:
+        """Stand-in for the cli.env write every review action makes."""
+        handed.append((thread_id, token))
+
     try:
         with (
             patch.object(session_store, "get_session", fake_get_session),
             patch.object(graph, "aget_state", fake_aget_state),
             patch.object(registry, "get", lambda sid: object() if sid in sandboxes else None),
             patch.object(sys.modules[__name__], "provision_session", fake_provision),
+            patch.object(sys.modules[__name__], "_hand_claude_token", fake_hand),
         ):
             must_not_ask, perms, calm_plan, plan_body, pushed = _demo_review_endpoints_double_click_second_tab(client, driven, provisioned, pending, sandboxes, tasks, provision_fail)
             decided, acks, history, held, choose, as_shown, detected_clerk, fake_history, fake_set_ack, fake_set_decision, no_users, nothing, required_settings = _demo_review_endpoints_r56_resume_never_started(pushed, driven, pending, calm_plan, must_not_ask, perms, client, plan_body, app)
             n, second, during = _demo_review_endpoints_r27_admin_decides_detection(history, required_settings, detected_clerk, nothing, fake_set_decision, fake_set_ack, fake_history, no_users, as_shown, driven, decided, acks, held, pending, client, perms, choose, provisioned, provision_fail, sandboxes, provision_hold, app)
             _demo_review_endpoints_credentials_reach_provision(during, second, driven, provisioned, n)
+        # Every act that resumed a run first pointed the session at the actor's token (None: no Claude row).
+        assert len(handed) >= len(driven) and all(token is None for _, token in handed), (handed, driven)
     finally:
         run_activity._resume_driver = real_driver
         if real_secret is None:
@@ -5969,8 +6042,50 @@ def _demo_review_endpoints() -> None:
         else:
             os.environ["AIDW_AGENT_SHARED_SECRET"] = real_secret
 
+    _demo_actors_claude_token()
     _demo_review_endpoints_open_gate_db_flag()
     _demo_github_tokens_forwarding()
+
+
+def _demo_actors_claude_token() -> None:
+    """The review hand-off: the actor's own token drives the next turns; without one the org key does; with
+    neither a Claude session refuses (409); a failed cli.env write is a 503 that names no token."""
+    import sys
+    from unittest.mock import AsyncMock, patch
+
+    handed: list[str | None] = []
+
+    async def hand(thread_id: str, token: str | None) -> None:
+        """Records the token handed to the sandbox."""
+        handed.append(token)
+
+    async def personal(provider_name: str | None, github_id: str) -> str | None:
+        """Person 5 saved a token; nobody else did."""
+        return "sk-ant-oat01-five" if provider_name == "claude" and github_id == "5" else None
+
+    this = sys.modules[__name__]
+    claude_row = {"provider": "claude"}
+    with patch.object(this, "_hand_claude_token", hand), patch.object(this, "_personal_claude_token", personal), \
+            patch.object(chat_model, "get_runtime_auth_token", AsyncMock(return_value="sk-ant-api03-org")) as org:
+        asyncio.run(_use_actors_claude_token("t", claude_row, "5"))
+        asyncio.run(_use_actors_claude_token("t", claude_row, "6"))
+        asyncio.run(_use_actors_claude_token("t", {"provider": "copilot"}, "5"))
+        assert handed == ["sk-ant-oat01-five", None, None], handed
+        org.return_value = ""
+        try:
+            asyncio.run(_use_actors_claude_token("t", claude_row, "6"))
+            raise AssertionError("a Claude session with no credential at all must refuse")
+        except HTTPException as exc:
+            assert exc.status_code == 409 and "My settings" in str(exc.detail), exc.detail
+        assert handed == ["sk-ant-oat01-five", None, None], "the refusal must hand nothing"
+    with patch.object(this, "_personal_claude_token", personal), \
+            patch.object(this, "_hand_claude_token", AsyncMock(side_effect=RuntimeError("failed to write"))):
+        try:
+            asyncio.run(_use_actors_claude_token("t", claude_row, "5"))
+            raise AssertionError("a failed hand-off must refuse the act")
+        except HTTPException as exc:
+            assert exc.status_code == 503 and "sk-ant" not in str(exc.detail), exc.detail
+    print("sessions_api actor Claude token self-check: ok")
 
 
 def _demo_github_tokens_forwarding() -> None:

@@ -21,13 +21,17 @@
 #      verify, cli:          neither. A person-set ordinary name (ANTHROPIC_BASE_URL, say) must
 #                            never steer the agent's own CLI.
 #      Both files are vscode's, on a RAM-only tmpfs (0700), written by app_config.prepare_app_env.
+#      (cli mode reads one more file there at step 5, cli.env, which may hold one name only.)
 #      A secret thus never enters an agent turn's or a run/verify process's own environment, nor any
 #      on-disk file. A RUNNING app's environment is still readable by every process of the agent uid
 #      (/proc/<pid>/environ), as the app's own code holds it: app values must be test credentials.
 #   3. the operator names sudo's env_keep let through: AIDW_* MIN_* MAX_* AGENT_PROVIDER
 #   4. HOME=/home/agent HUSKY=0 LEFTHOOK=0
 #   5. verify mode: a root-owned-only PATH, a fresh empty HOME, PYTHONNOUSERSITE=1
-#      cli mode:    the CLI credentials (sudo keeps them for every mode; only cli forwards them)
+#      cli mode:    the CLI credentials (sudo keeps them for every mode; only cli forwards them), and
+#                   from cli.env the Claude subscription token of whoever acted on the session last
+#                   (sessions_api writes it at every provision and review action), which then
+#                   replaces ANTHROPIC_API_KEY
 # Nothing else the caller had survives: sudo's env_reset already dropped it, and step 3 re-filters
 # by name anyway. NODE_OPTIONS, LD_PRELOAD and BASH_ENV come from none of these sources.
 #
@@ -89,7 +93,21 @@ case $mode in
     child_env+=(PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "HOME=$home" PYTHONNOUSERSITE=1)
     ;;
   cli)
-    for name in COPILOT_GITHUB_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN; do
+    # cli.env: the person's own token, read fresh on every turn, so a session runs on the plan of
+    # whoever acted on it last with no container restart. CLAUDE_CODE_OAUTH_TOKEN is the only name
+    # it may hold (nothing person-set steers the CLI); with it, the container's API key stays out,
+    # since the CLI prefers an API key when it sees both. Empty or absent: the API key applies.
+    personal=
+    if [[ -e /home/vscode/aidw-env/cli.env ]]; then
+      before=${#child_env[@]}
+      read_env_file /home/vscode/aidw-env/cli.env vscode
+      for rec in "${child_env[@]:before}"; do
+        [[ $rec == CLAUDE_CODE_OAUTH_TOKEN=?* ]] || die "cli.env may hold only a non-empty CLAUDE_CODE_OAUTH_TOKEN"
+        personal=1
+      done
+    fi
+    for name in COPILOT_GITHUB_TOKEN ANTHROPIC_API_KEY; do
+      if [[ $name == ANTHROPIC_API_KEY && -n $personal ]]; then continue; fi
       if [[ -v $name ]]; then child_env+=("$name=${!name}"); fi
     done
     ;;

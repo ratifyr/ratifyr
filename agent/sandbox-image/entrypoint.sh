@@ -37,8 +37,8 @@
 #
 # Ordering note (plan Section C.4): once devcontainer.json onCreateCommand/postCreateCommand
 # support lands, it must run strictly after step 1's credential material is already gone and
-# strictly before the active provider's own credential (COPILOT_GITHUB_TOKEN, ANTHROPIC_API_KEY or
-# CLAUDE_CODE_OAUTH_TOKEN, whichever AGENT_PROVIDER selects) is relied upon by anything -- and, like bootstrap.sh, through
+# strictly before the active provider's own credential (COPILOT_GITHUB_TOKEN or ANTHROPIC_API_KEY,
+# whichever AGENT_PROVIDER selects) is relied upon by anything -- and, like bootstrap.sh, through
 # run-as-agent: an untrusted repo's own postCreateCommand is repo content.
 set -euo pipefail
 # Only root-owned directories. The image's PATH starts with /opt/aidw/tools/mise/shims, which the
@@ -384,11 +384,11 @@ fi
 # use it, which is the right layer to fail loudly at, not this script.
 AGENT_PROVIDER="${AGENT_PROVIDER:-claude}"
 if [[ "$AGENT_PROVIDER" == "claude" ]]; then
-  # Claude authenticates with ANTHROPIC_API_KEY (the org's key) or CLAUDE_CODE_OAUTH_TOKEN (the
-  # session starter's own subscription token); the agent sets exactly one (runtime_auth_env).
-  if [[ -z "${ANTHROPIC_API_KEY:-}" && -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
-    echo "entrypoint: WARNING -- neither ANTHROPIC_API_KEY nor CLAUDE_CODE_OAUTH_TOKEN is set;" \
-         "the claude runtime will start but any session creation will fail auth" >&2
+  # Claude authenticates with ANTHROPIC_API_KEY (the org's key, in this env) or with the Claude
+  # subscription token of the person acting on the session, which run-as-agent reads from cli.env.
+  if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
+    echo "entrypoint: note -- ANTHROPIC_API_KEY is not set; Claude turns run only on a person's own" \
+         "subscription token (cli.env)" >&2
   fi
 else
   # COPILOT_GITHUB_TOKEN, not COPILOT_SDK_AUTH_TOKEN (task-12-report.md BUG B) and not plain

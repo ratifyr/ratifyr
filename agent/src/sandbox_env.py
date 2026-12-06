@@ -45,6 +45,9 @@ def sandbox_env(user: dict[str, str], platform: dict[str, str] | None = None) ->
 # docstring). Image and provider facts, never interpolated from user input.
 APP_ENV_PATH = "/home/vscode/aidw-env/app.env"
 CONFIG_ENV_PATH = "/home/vscode/aidw-env/config.env"
+# cli.env, read in `cli` mode on every turn: CLAUDE_CODE_OAUTH_TOKEN only, the Claude subscription token
+# of whoever acted on the session last (sessions_api._hand_claude_token), or empty for the org key.
+CLI_ENV_PATH = "/home/vscode/aidw-env/cli.env"
 
 # --- env-file rendering + sandbox injection ---------------------------------------------------
 
@@ -150,6 +153,7 @@ def _demo() -> None:
     ((command, runs_as, stdin),) = sent
     # Both env files live on the sandbox's RAM-only tmpfs (local_docker's --tmpfs), never on disk.
     assert APP_ENV_PATH == "/home/vscode/aidw-env/app.env" and CONFIG_ENV_PATH == "/home/vscode/aidw-env/config.env"
+    assert CLI_ENV_PATH == "/home/vscode/aidw-env/cli.env"  # run-as-agent's cli mode reads exactly this path
     assert runs_as == "platform" and command == (
         "umask 077 && t=$(mktemp /home/vscode/aidw-env/app.env.XXXXXXXXXX) && "
         '{ cat > "$t" && mv -f "$t" /home/vscode/aidw-env/app.env || { rm -f "$t"; exit 1; }; }'

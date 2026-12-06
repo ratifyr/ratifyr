@@ -39,9 +39,9 @@ anyone to register, who would then match. The frontend warns about every bare lo
 - **Settings → Organization**: the coding agent (Claude or GitHub Copilot) and its key, and the
   license.
 - **My settings** (every signed-in person, for themselves): their own Claude subscription token,
-  from `claude setup-token`. Claude sessions that person starts run on their own plan instead of the
-  organization's Anthropic API key, including after a teammate reopens one. With no organization key
-  at all, each person who saves a token can still run Claude sessions.
+  from `claude setup-token`. A Claude session runs on the token of the signed-in person who opened it
+  or acted on it last (a review action, a retry), else on the organization's Anthropic API key. With
+  no organization key at all, each person who saves a token can still run Claude sessions.
 - **Settings → Advanced**: every runtime setting, each with what it controls, what changing it does
   and its valid range. **Sign-in and admins** comes first: who may sign in (GitHub organizations,
   people), more admins, and an organization whose owners are admins. Sign-in is open to anyone with

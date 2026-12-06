@@ -227,17 +227,13 @@ async def get_provider() -> str:
     return value
 
 
-async def get_runtime_auth_token(provider: str | None = None, *, github_id: str | None = None) -> str:
-    """The credential a sandboxed turn needs to authenticate as the given provider's CLI (or, if
-    `provider` is omitted, the CURRENTLY active one): for Claude, the Claude subscription token the
-    person `github_id` saved on My settings, when there is one; else the org's saved
-    credential if an admin has configured one, else the same provider-keyed env var get_provider()'s
-    own fallback already implies (ANTHROPIC_API_KEY for claude, GITHUB_TOKEN for copilot).
-    sandbox.provider.runtime_auth_env tells the two Claude shapes apart by prefix.
-
-    `github_id`: the GitHub user id of the person who STARTED the session (dbo.sessions.github_id),
-    never whoever happens to provision it now -- a session runs on its starter's plan throughout. A
-    subscription token is never shared: it is used only for sessions its owner started.
+async def get_runtime_auth_token(provider: str | None = None) -> str:
+    """The ORG credential a sandboxed turn needs to authenticate as the given provider's CLI (or, if
+    `provider` is omitted, the CURRENTLY active one): the org's saved credential if an admin has
+    configured one, else the same provider-keyed env var get_provider()'s own fallback already
+    implies (ANTHROPIC_API_KEY for claude, GITHUB_TOKEN for copilot). A person's own Claude
+    subscription token is not this: sessions_api hands the acting person's to the sandbox (cli.env)
+    at every provision and review action, and it wins over this key for the turns that follow.
 
     `provider` (Phase E audit I-3): optional override so a caller that already knows which
     provider it must fetch a credential FOR -- sessions_api.provision_session, reprovisioning a
@@ -263,10 +259,6 @@ async def get_runtime_auth_token(provider: str | None = None, *, github_id: str 
     env-var fallback is the correct (not merely convenient) answer, not a degraded one.
     """
     provider = provider or await get_provider()
-    if provider == "claude" and github_id:
-        personal = await secret_store.get(secret_store.CLAUDE_USER_SCOPE, github_id)
-        if personal:
-            return personal
     try:
         settings = await org_settings.get_org_settings()
     except Exception:
@@ -859,22 +851,6 @@ def _demo() -> None:
         assert asyncio.run(get_provider()) == "claude"
         value = asyncio.run(get_runtime_auth_token())
         assert value == "vault-secret-value", f"expected the vault-fetched credential, got {value!r}"
-
-        # The session starter's own subscription token wins for Claude; nobody else's is read, and a
-        # Copilot session never looks at it.
-        personal_reads: list[tuple[str, str]] = []
-
-        async def _stub_personal_get(scope: str, name: str) -> str | None:
-            """Stand-in for secret_store.get: person 42 saved a token, nobody else did."""
-            personal_reads.append((scope, name))
-            return "sk-ant-oat01-mine" if (scope, name) == (secret_store.CLAUDE_USER_SCOPE, "42") else None
-
-        with patch.object(secret_store, "get", _stub_personal_get):
-            assert asyncio.run(get_runtime_auth_token("claude", github_id="42")) == "sk-ant-oat01-mine"
-            assert asyncio.run(get_runtime_auth_token("claude", github_id="43")) == "vault-secret-value"
-            assert asyncio.run(get_runtime_auth_token("claude")) == "vault-secret-value"
-            assert asyncio.run(get_runtime_auth_token("copilot", github_id="42")) == "vault-secret-value"
-        assert personal_reads == [(secret_store.CLAUDE_USER_SCOPE, "42"), (secret_store.CLAUDE_USER_SCOPE, "43")], personal_reads
 
         # Claude + no configured secret: must fall back to ANTHROPIC_API_KEY, not the vault and
         # not the other provider's env var. A CLAUDE_CODE_OAUTH_TOKEN in the environment is never

@@ -1336,9 +1336,9 @@ def secret_env_names() -> set[str]:
     provisions the sandbox is the thing that must ensure this name is set there, and this function
     is how it discovers what name to set for this provider.
 
-    Exactly one of the two: ANTHROPIC_API_KEY (the org's API key, or the operator's env fallback) or
-    CLAUDE_CODE_OAUTH_TOKEN (the session starter's own subscription token, saved under Settings ->
-    Personal) -- sandbox.provider.runtime_auth_env picks the name.
+    One of the two reaches the CLI: ANTHROPIC_API_KEY (the org's API key in the container env, or the
+    operator's env fallback), or CLAUDE_CODE_OAUTH_TOKEN (the Claude subscription token of whoever acted
+    on the session last, which run-as-agent reads from cli.env and which then replaces the API key).
 
     Re-exported as the same `secret_env_names()` symbol via chat_model.py for both providers, but
     NOT the same contract: copilot_chat_model.py's function of this name means something else
