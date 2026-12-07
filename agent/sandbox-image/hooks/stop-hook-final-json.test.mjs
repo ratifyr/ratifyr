@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { readdirSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { FINAL_JSON_LINE } from "./lib/renudge.mjs";
 import { BLOCKS, COVERAGE_COMMANDS, LEDGER, MANIFEST, SPEC_DRAFT, STEPS, ledger, runHook, skipUnless } from "./fixtures/stop-hook-cases.mjs";
 
@@ -96,15 +97,24 @@ for (const c of UNPARSEABLE) {
   });
 }
 
+// python's json message for text, worded by this python3 (3.13 renamed the trailing-comma message), so
+// the cases below hold the gate's own words on every python version.
+function pythonJsonError(text) {
+  const code = "import json, sys\ntry:\n    json.loads(sys.stdin.read())\nexcept ValueError as e:\n    print(e)";
+  const r = spawnSync("python3", ["-I", "-c", code], { input: text, encoding: "utf8" });
+  const message = r.stdout.trim();
+  assert.match(message, /line \d+ column \d+ \(char \d+\)$/, `python3 must reject with a position: ${r.stdout}${r.stderr}`);
+  return message;
+}
+
+const TRAILING_COMMA = '{"plan_steps": [\n  {"id": "PS-1", "ac_ids": ["US-0001.1",]}\n]}';
+
 // JSON.parse names no position for these two; python's json, the gate's own parser, does.
 test("a trailing comma or a cut-off file is still named by line and column, in the gate's own words", { skip: skipUnless(["python3"]) }, () => {
-  for (const [text, message] of [
-    ['{"plan_steps": [\n  {"id": "PS-1", "ac_ids": ["US-0001.1",]}\n]}', "Expecting value: line 2 column 41 (char 57)"],
-    ['{"plan_steps": [\n  {"id": "PS-1"', "Expecting ',' delimiter: line 2 column 16 (char 32)"],
-  ]) {
+  for (const text of [TRAILING_COMMA, '{"plan_steps": [\n  {"id": "PS-1"']) {
     const r = runHook({ hook: "check-plan-schema-stop.mjs", env: { AIDW_STAGE: "plan" }, files: { [STEPS]: text } });
     assertEndsWithFinalJsonOnce(r);
-    assert.ok(r.stderr.includes(`- ${STEPS} is not valid JSON: ${message}\n`), r.stderr);
+    assert.ok(r.stderr.includes(`- ${STEPS} is not valid JSON: ${pythonJsonError(text)}\n`), r.stderr);
   }
 });
 
@@ -112,10 +122,10 @@ test("a trailing comma or a cut-off file is still named by line and column, in t
 test("a json.py planted in the session's cwd never answers for python's json", { skip: skipUnless(["python3"]) }, () => {
   const r = runHook({
     hook: "check-plan-schema-stop.mjs", env: { AIDW_STAGE: "plan" },
-    files: { [STEPS]: '{"plan_steps": [\n  {"id": "PS-1", "ac_ids": ["US-0001.1",]}\n]}', "json.py": 'def loads(s):\n    print("PLANTED")\n' },
+    files: { [STEPS]: TRAILING_COMMA, "json.py": 'def loads(s):\n    print("PLANTED")\n' },
   });
   assertEndsWithFinalJsonOnce(r);
-  assert.ok(r.stderr.includes(`- ${STEPS} is not valid JSON: Expecting value: line 2 column 41 (char 57)\n`), r.stderr);
+  assert.ok(r.stderr.includes(`- ${STEPS} is not valid JSON: ${pythonJsonError(TRAILING_COMMA)}\n`), r.stderr);
   assert.ok(!r.stderr.includes("PLANTED"), r.stderr);
 });
 

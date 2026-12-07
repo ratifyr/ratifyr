@@ -290,9 +290,11 @@ jobs:
       - name: jscpd (the Code Health scan's command and threshold)
         run: |
           source scripts/security-checks/versions.sh
-          cmd=$(cd agent && uv run python -c "from src import repo_scan as r; print(r._build_jscpd_command(dir_ignores=r._JSCPD_DIR_IGNORES))")
+          # The image's jscpd path becomes the pinned npx package; everything else is the scan's own command.
+          cmd=$(cd agent && JSCPD="npx --yes jscpd@${JSCPD_VERSION}" uv run python -c "import os; from src import repo_scan as r; print(r._build_jscpd_command(dir_ignores=r._JSCPD_DIR_IGNORES).replace(r._BIN['jscpd'], os.environ['JSCPD']))")
+          case "$cmd" in *"npx --yes jscpd@"*) ;; *) echo "jscpd path not substituted: $cmd"; exit 1;; esac
           mkdir -p agent-work
-          eval "${cmd//\/usr\/bin\/jscpd/npx --yes jscpd@${JSCPD_VERSION}}"
+          eval "$cmd"
           node -e 'const s=require("./agent-work/jscpd/jscpd-report.json").statistics.total; console.log("duplication " + s.percentage.toFixed(2) + "% (" + s.duplicatedLines + " of " + s.lines + " lines)")'
       - name: lizard (cyclomatic complexity 15, where the Code Health complexity leg reaches 100)
         run: |
@@ -571,7 +573,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           BEFORE: ${{ github.event.before }}
         run: |
-          inputs='^agent/sandbox-image/|^agent/src/gates/|^agent/src/(config_names|full_read_checks|failure_classification|text_truncate|probe_schema|fake_idp)\.py$|^\.github/workflows/ci\.yml$'
+          inputs='^agent/sandbox-image/|^agent/src/gates/|^agent/src/(config_names|full_read_checks|failure_classification|text_truncate|probe_schema|fake_idp)\.py$|^\.github/workflows/ci\.yml$|^\.github/base-images\.lock$'
           case "$EVENT" in
             pull_request) range="$BASE...HEAD" ;;
             push) range="$BEFORE..HEAD" ;;
@@ -592,9 +594,14 @@ jobs:
             /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/powershell \
             /usr/local/share/chromium /usr/lib/jvm
           df -h /
+      # From the bases release.yml builds from (.github/base-images.lock); the Dockerfile's own defaults
+      # are all-zero placeholders that fail at FROM.
       - name: build the sandbox
         if: steps.changed.outputs.run == 'true'
-        run: scripts/security-checks/build-image.sh ratifyr-sandbox:latest agent/sandbox-image --build-context src=agent/src --build-context repo=.
+        run: |
+          args=()
+          for key in BASE_IMAGE SCANBASE_IMAGE CODESCAN_IMAGE; do args+=(--build-arg "$(grep -E "^$key=" .github/base-images.lock)"); done
+          scripts/security-checks/build-image.sh ratifyr-sandbox:latest agent/sandbox-image "${args[@]}" --build-context src=agent/src --build-context repo=.
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         if: steps.changed.outputs.run == 'true'
       # The same script release.yml runs on every candidate: ZAP (no network), fake IdP, Playwright
