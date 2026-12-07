@@ -30,6 +30,33 @@ async function send(method: "PUT" | "DELETE", token?: string): Promise<{ data?: 
   return { detail: typeof body.detail === "string" ? body.detail : `save failed (${res.status})` };
 }
 
+/** The agent's reason sessions cannot start yet, with the organization-settings link for admins. */
+function ReadinessNotice({ settings, isAdmin }: { settings: PersonalSettings | null; isAdmin: boolean }) {
+  if (!settings || settings.session_ready || !settings.readiness_detail) return null;
+  return (
+    <div role="status" className="ui-notice-warning p-3 text-sm">
+      <p>{settings.readiness_detail}</p>
+      {isAdmin && (
+        <Link href="/settings/organization" className="mt-1 inline-block underline">
+          Open organization settings →
+        </Link>
+      )}
+    </div>
+  );
+}
+
+/** The outcome of the last save or remove. */
+function SaveStatus({ save }: { save: SaveState }) {
+  if (save.kind === "saved") return <p role="status" className="text-sm text-success">{save.text}</p>;
+  if (save.kind !== "error") return null;
+  return (
+    <div role="alert" className="ui-notice-danger p-3 text-sm">
+      <p className="font-medium">Could not save your token</p>
+      <p className="mt-1 break-words">{save.detail}</p>
+    </div>
+  );
+}
+
 /**
  * My settings: the signed-in person's own Claude subscription token. Saved encrypted by the
  * agent and used only for Claude sessions this person starts; write-only once saved.
@@ -76,16 +103,7 @@ export default function PersonalSettingsPage() {
         <p className={`${typo.tabDesc} text-muted-foreground`}>These apply only to you.</p>
       </div>
 
-      {settings && !settings.session_ready && settings.readiness_detail && (
-        <div role="status" className="ui-notice-warning p-3 text-sm">
-          <p>{settings.readiness_detail}</p>
-          {session?.isAdmin && (
-            <Link href="/settings/organization" className="mt-1 inline-block underline">
-              Open organization settings →
-            </Link>
-          )}
-        </div>
-      )}
+      <ReadinessNotice settings={settings} isAdmin={Boolean(session?.isAdmin)} />
 
       <section className="flex max-w-3xl flex-col gap-4 ui-panel p-4">
         <div>
@@ -170,13 +188,7 @@ export default function PersonalSettingsPage() {
             )}
           </div>
         )}
-        {save.kind === "saved" && <p role="status" className="text-sm text-success">{save.text}</p>}
-        {save.kind === "error" && (
-          <div role="alert" className="ui-notice-danger p-3 text-sm">
-            <p className="font-medium">Could not save your token</p>
-            <p className="mt-1 break-words">{save.detail}</p>
-          </div>
-        )}
+        <SaveStatus save={save} />
 
         <ul className={`list-disc space-y-1 pl-5 ${typo.meta} text-muted-foreground`}>
           <li>

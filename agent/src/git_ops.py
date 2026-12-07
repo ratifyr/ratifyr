@@ -1894,7 +1894,8 @@ async def _demo_sync_agent_git_tampering(
     git_config("gpg.program", f"{root}/gpg")
     git_config("credential.helper", f'!f() {{ cat >> "{stolen}"; }}; f')
     git_config("remote.origin.url", f"{root}/decoy.git")
-    assert subprocess.run([sh, "-c", "git commit -q --allow-empty -m signed"], cwd=fresh, capture_output=True).returncode
+    # With an identity, or git stops at "Please tell me who you are" before signing (CI has none).
+    assert subprocess.run([sh, "-c", f"git {me} commit -q --allow-empty -m signed"], cwd=fresh, capture_output=True).returncode
     assert os.path.exists(signed), "control: a plain `git commit` runs the planted signing program"
     os.remove(hooked)
     os.remove(signed)
@@ -1974,7 +1975,7 @@ async def _demo_sync_agent_git_tampering(
 
         # A merge the agent left in progress: commit_paths refuses to conclude it, and says why.
         run(fresh, f"git checkout -q -b side && echo m > m && git add m && git {mine} commit -qm side && "
-                   "git checkout -q decoy && git merge -q --no-ff --no-commit side")
+                   f"git checkout -q decoy && git {mine} merge -q --no-ff --no-commit side")
         try:
             await commit_paths(rec, "t-hooks", [WORKFLOW_DIR], "ai-dev-workflow: bookkeeping")
         except RuntimeError as exc:

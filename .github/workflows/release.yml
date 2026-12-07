@@ -245,7 +245,8 @@ jobs:
     uses: ./.github/workflows/release-l2.yml
     with:
       sandbox_image: ${{ needs.digests.outputs.sandbox }}
-    secrets: inherit
+    secrets:
+      E2E_GITHUB_TOKEN: ${{ secrets.E2E_GITHUB_TOKEN }}
 
   # No vendor beacon on the wire (design §R): the representative command set in the candidate sandbox
   # and a boot of the agent and frontend, captured in one network namespace; any telemetry host fails

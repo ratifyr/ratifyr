@@ -42,6 +42,7 @@
       "description": "Tools whose sha256 sits next to the version (osv-scanner, syft) cannot be rehashed by Renovate: a person fills in the new checksum, and the checksum check fails the PR until then.",
       "matchManagers": ["custom.regex"],
       "matchPackageNames": ["google/osv-scanner", "anchore/syft"],
+      "minimumReleaseAge": "7 days",
       "automerge": false,
       "labels": ["dependencies", "needs-human"]
     },
@@ -77,6 +78,7 @@
       "matchManagers": ["custom.regex"],
       "matchFileNames": ["agent/sandbox-image/Dockerfile"],
       "matchPackageNames": ["zaproxy/zaproxy", "java-jre"],
+      "minimumReleaseAge": "7 days",
       "automerge": false,
       "labels": ["dependencies", "needs-human"]
     },
@@ -84,6 +86,7 @@
       "description": "ZAP's JRE stays on the Temurin LTS major the sandbox Dockerfile's ZAP_JRE_MAJOR names.",
       "matchManagers": ["custom.regex"],
       "matchPackageNames": ["java-jre"],
+      "minimumReleaseAge": "7 days",
       "allowedVersions": "/^21\\./"
     },
     {

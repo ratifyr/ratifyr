@@ -11,8 +11,9 @@
     // shadcn's `utils` alias target (components.json): components the shadcn CLI adds import it.
     "src/lib/utils.ts"
   ],
-  // Run by hand (it regenerates src/app/opengraph-image.png), so nothing imports it.
-  "entry": ["scripts/generate-og-image.mjs"],
+  // Run by hand (it regenerates src/app/opengraph-image.png), and by ratifyr/ops CI (the scan-policy
+  // comparison against the private approval record), so nothing here imports them.
+  "entry": ["scripts/generate-og-image.mjs", "scripts/check-scan-policy.mjs"],
   // Unused exports and exported types are advisory for one release (design section F): 27 exports and
   // 22 types today, mostly shadcn component parts and view-model types. Turn these to "error" once
   // the list is cleaned.

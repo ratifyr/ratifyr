@@ -18,6 +18,10 @@ on:
         description: the candidate sandbox image, by digest
         required: true
         type: string
+    secrets:
+      E2E_GITHUB_TOKEN:
+        description: contents and pull requests write on the two L2 repositories
+        required: true
 
 permissions: {}
 

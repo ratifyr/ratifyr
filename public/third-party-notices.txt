@@ -155,7 +155,6 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | @ag-ui/encoder | 1.0.2 | MIT |
 | @ag-ui/encoder | 1.0.2 | MIT |
 | @ag-ui/encoder | 1.0.5 | MIT |
-| @ag-ui/langgraph | 0.0.42 | MIT |
 | @ag-ui/langgraph | 0.0.46 | MIT |
 | @ag-ui/mcp-apps-middleware | 0.1.1 | MIT |
 | @ag-ui/mcp-middleware | 0.0.2 | MIT |
@@ -601,7 +600,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | cose-base | 1.0.3 | MIT |
 | cose-base | 2.2.0 | MIT |
 | cross-inspect | 1.0.1 | MIT |
-| cross-spawn | 7.0.6 | MIT |
+| cross-spawn | 7.1.2 | MIT |
 | cross-spawn | UNKNOWN | MIT |
 | crypto-browserify | UNKNOWN | MIT |
 | cryptography | 50.0.2 | (Apache-2.0 OR BSD-3-Clause) |
@@ -667,7 +666,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | diff | 5.2.2 | BSD-3-Clause |
 | distro | 1.9.0 | Apache-2.0 |
 | domain-browser | UNKNOWN | MIT |
-| dompurify | 3.4.18 | (MPL-2.0 OR Apache-2.0) |
+| dompurify | 3.5.1 | (MPL-2.0 OR Apache-2.0) |
 | dset | 3.1.4 | MIT |
 | dunder-proto | 1.0.1 | MIT |
 | ecdsa-sig-formatter | 1.0.11 | Apache-2.0 |
@@ -1283,7 +1282,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | wrappy | 1.0.2 | ISC |
 | wrapt | 2.5.2 | BSD-2-Clause |
 | write-file-atomic | UNKNOWN | ISC |
-| ws | 8.21.3 | MIT |
+| ws | 8.23.1 | MIT |
 | ws | UNKNOWN | MIT |
 | xxhash | 4.1.0 | BSD-2-Clause |
 | yarl | 1.25.1 | Apache-2.0 |

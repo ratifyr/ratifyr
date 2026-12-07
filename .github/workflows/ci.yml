@@ -97,6 +97,9 @@ jobs:
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
       - run: uv sync --frozen
         working-directory: agent
+      # The stage-literal check imports the agent, which reads the ratifyr/stacks templates.
+      - run: sh fetch-templates.sh
+        working-directory: agent
       - run: node scripts/check-no-stage-literals.mjs
       - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/badge
@@ -263,8 +266,9 @@ jobs:
       # One telemetry opt-out list (telemetry-optouts.env); every consumer (the three Dockerfiles, this
       # workflow's env) must carry every key with the same value.
       - run: node scripts/check-telemetry-env.mjs
-      # The score's scan policy (.github/scan-policy.json) is the one the owner approved.
-      - run: node scripts/check-scan-policy.mjs
+      # The score's scan policy (.github/scan-policy.json) must equal the one the owner approved. The
+      # approval record is private (ratifyr/ops), so ops CI runs scripts/check-scan-policy.mjs against
+      # this repository's main and dev.
       - name: every tracked file with a shebang is executable (a Windows checkout drops the bit)
         run: |
           bad=$(git ls-files -s | awk -F'\t' '{split($1,a," "); if (a[1]=="100644") print $2}' \

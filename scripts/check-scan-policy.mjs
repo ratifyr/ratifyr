@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // .github/scan-policy.json (what CI's dogfood job scores with) must equal the policy the owner approved:
 // the first ```json block of the applied record. A scope added to one and not the other turns this red.
+// The record lives in the private ratifyr/ops repository, whose quality workflow runs this script
+// against ratifyr's main and dev.
 // Usage: node scripts/check-scan-policy.mjs [policy.json] [record.md]
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
