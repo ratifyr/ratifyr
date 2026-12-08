@@ -10,6 +10,11 @@
   "labels": ["dependencies"],
   "automergeType": "pr",
   "platformAutomerge": false,
+  "vulnerabilityAlerts": {
+    "description": "Fixes for Dependabot alerts: opened at once (Renovate skips the schedule and the cool-off for these) and merged once the required checks are green.",
+    "labels": ["dependencies", "security"],
+    "automerge": true
+  },
   "packageRules": [
     {
       "description": "npm (package.json / package-lock.json) and the agent's Python dependencies (agent/pyproject.toml / agent/uv.lock): patch and minor merge on green checks.",
@@ -61,9 +66,11 @@
       "labels": ["dependencies", "needs-human"]
     },
     {
-      "description": "codescan digest from ratifyr/images (.github/codescan.digest): the image is rebuilt daily with fresh vulnerability data, so the digest moves often; merges on green checks.",
+      "description": "ratifyr/images digests (.github/base-images.lock and .github/codescan.digest, following :latest): rebuilt daily with Ubuntu security fixes and fresh vulnerability data. One PR moves them all (codescan's two entries must stay equal, and each change rebuilds the sandbox); merges on green checks. No cool-off here: ratifyr/images' own lock bump already holds every upstream tool for 7 days, and a daily digest would never age past it.",
       "matchManagers": ["custom.regex"],
-      "matchFileNames": [".github/codescan.digest"],
+      "matchFileNames": [".github/base-images.lock", ".github/codescan.digest"],
+      "groupName": "ratifyr/images digests",
+      "minimumReleaseAge": null,
       "automerge": true
     },
     {
@@ -118,6 +125,14 @@
       "matchStrings": ["^(?<currentDigest>sha256:[a-f0-9]{64})"],
       "datasourceTemplate": "docker",
       "depNameTemplate": "ghcr.io/ratifyr/codescan",
+      "currentValueTemplate": "latest"
+    },
+    {
+      "customType": "regex",
+      "description": "The base images every release builds from (.github/base-images.lock: KEY=ghcr.io/ratifyr/<image>@sha256:..., following :latest).",
+      "managerFilePatterns": ["/^\\.github/base-images\\.lock$/"],
+      "matchStrings": ["[A-Z_]+=(?<depName>ghcr\\.io/ratifyr/[a-z0-9-]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
+      "datasourceTemplate": "docker",
       "currentValueTemplate": "latest"
     },
     {

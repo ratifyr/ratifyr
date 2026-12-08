@@ -222,9 +222,10 @@ jobs:
           status: ${{ job.status }}
 
   # Advanced CodeQL, public repository only (code scanning on a private repository needs GitHub
-  # Advanced Security). Schedule payloads carry no repository, so the nightly run skips it.
+  # Advanced Security). It runs nightly too, so new CodeQL queries reach code no push has touched;
+  # a schedule payload carries no repository, and `!= true` lets that case through.
   codeql:
-    if: github.event_name != 'schedule' && github.event.repository.private == false
+    if: github.event.repository.private != true
     runs-on: ubuntu-latest
     permissions:
       contents: read
