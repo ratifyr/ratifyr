@@ -1,0 +1,72 @@
+# Keeps THIRD-PARTY-NOTICES.md current on Renovate's dependency PRs. A lock-file update changes the
+# generated notices, the hosted Renovate app cannot run scripts/third-party-notices.sh, and CI's
+# license job fails the PR until both files are regenerated. When CI fails on a Renovate PR, this
+# takes the notices that run's license job generated (artifact renovate-notices), commits them to the
+# PR branch and starts CI on the new head: a GITHUB_TOKEN push starts no pull_request run, and the
+# dispatched run's checks count for the PR (same names, same app). renovate.json lists this bot in
+# gitIgnoredAuthors, so Renovate keeps managing and automerging the branch.
+#
+# It runs from main with a write token, so it checks out nothing and executes nothing from the PR:
+# the commit is built through the Git data API from the artifact's text. The ref update is never
+# forced: if Renovate moved the branch meanwhile it fails, and Renovate's own push has started CI
+# (and so this workflow) again.
+name: Renovate notices
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  commit:
+    if: >-
+      github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.conclusion == 'failure'
+      && github.event.workflow_run.actor.login == 'renovate[bot]'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && startsWith(github.event.workflow_run.head_branch, 'renovate/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # commit to the Renovate branch
+      actions: write # read the CI run's artifact; dispatch CI on the new head
+    steps:
+      # Absent when CI failed before the license job uploaded it: then there is nothing to commit.
+      - id: notices
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: renovate-notices
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/notices
+      - name: commit the notices and restart CI
+        if: steps.notices.outcome == 'success'
+        working-directory: ${{ runner.temp }}
+        env:
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          # scripts/third-party-notices.sh writes the same text to both files.
+          cmp notices/THIRD-PARTY-NOTICES.md notices/public/third-party-notices.txt
+          jq -n --rawfile c notices/THIRD-PARTY-NOTICES.md '{content: $c, encoding: "utf-8"}' > blob.json
+          blob=$(gh api "$repo/git/blobs" --input blob.json --jq .sha)
+          base=$(gh api "$repo/git/commits/$SHA" --jq .tree.sha)
+          jq -n --arg base "$base" --arg blob "$blob" '{base_tree: $base, tree: [
+            {path: "THIRD-PARTY-NOTICES.md", mode: "100644", type: "blob", sha: $blob},
+            {path: "public/third-party-notices.txt", mode: "100644", type: "blob", sha: $blob}]}' > tree.json
+          tree=$(gh api "$repo/git/trees" --input tree.json --jq .sha)
+          if [ "$tree" = "$base" ]; then
+            echo "The notices are already current: CI failed for another reason."
+            exit 0
+          fi
+          # The author renovate.json's gitIgnoredAuthors names.
+          jq -n --arg tree "$tree" --arg sha "$SHA" '{message: "Regenerate third-party notices", tree: $tree, parents: [$sha],
+            author: {name: "github-actions[bot]", email: "41898282+github-actions[bot]@users.noreply.github.com"}}' > commit.json
+          commit=$(gh api "$repo/git/commits" --input commit.json --jq .sha)
+          gh api -X PATCH "$repo/git/refs/heads/$BRANCH" -f sha="$commit" -F force=false --silent
+          echo "Committed $commit to $BRANCH; starting CI on it."
+          gh workflow run ci.yml --ref "$BRANCH"

@@ -372,6 +372,17 @@ jobs:
         env:
           SBOM_OUT: ${{ github.workspace }}/sbom.spdx.json
         run: bash scripts/third-party-notices.sh
+      # Renovate updates lock files but cannot regenerate the notices (the hosted app runs no
+      # post-upgrade commands): hand them to renovate-notices.yml, which commits them to the PR branch.
+      - name: regenerated notices for renovate-notices.yml
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'renovate[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: renovate-notices
+          path: |
+            THIRD-PARTY-NOTICES.md
+            public/third-party-notices.txt
+          retention-days: 1
       - name: notices are current (run scripts/third-party-notices.sh on Linux and commit both files)
         run: git diff --exit-code THIRD-PARTY-NOTICES.md public/third-party-notices.txt
       - name: SBOM artifact
