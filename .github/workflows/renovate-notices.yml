@@ -2,9 +2,11 @@
 # generated notices, the hosted Renovate app cannot run scripts/third-party-notices.sh, and CI's
 # license job fails the PR until both files are regenerated. When CI fails on a Renovate PR, this
 # takes the notices that run's license job generated (artifact renovate-notices), commits them to the
-# PR branch and starts CI on the new head: a GITHUB_TOKEN push starts no pull_request run, and the
-# dispatched run's checks count for the PR (same names, same app). renovate.json lists this bot in
-# gitIgnoredAuthors, so Renovate keeps managing and automerging the branch.
+# PR branch and approves the CI run that commit starts: the repository's approval policy holds a
+# pull_request run triggered by github-actions[bot] as an outside contributor's, and only a
+# pull_request run's checks count toward the PR's required checks (a dispatched run's do not, tried
+# 2026-12-09). renovate.json lists this bot in gitIgnoredAuthors, so Renovate keeps managing and
+# automerging the branch.
 #
 # It runs from main with a write token, so it checks out nothing and executes nothing from the PR:
 # the commit is built through the Git data API from the artifact's text. The ref update is never
@@ -30,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # commit to the Renovate branch
-      actions: write # read the CI run's artifact; dispatch CI on the new head
+      actions: write # read the CI run's artifact; approve the CI run on the new head
     steps:
       # Absent when CI failed before the license job uploaded it: then there is nothing to commit.
       - id: notices
@@ -68,5 +70,19 @@ jobs:
             author: {name: "github-actions[bot]", email: "41898282+github-actions[bot]@users.noreply.github.com"}}' > commit.json
           commit=$(gh api "$repo/git/commits" --input commit.json --jq .sha)
           gh api -X PATCH "$repo/git/refs/heads/$BRANCH" -f sha="$commit" -F force=false --silent
-          echo "Committed $commit to $BRANCH; starting CI on it."
-          gh workflow run ci.yml -R "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          echo "Committed $commit to $BRANCH."
+          # GitHub creates the commit's CI run a few seconds later, waiting for approval.
+          for _ in $(seq 1 24); do
+            run=$(gh api "$repo/actions/runs?head_sha=$commit&event=pull_request" \
+              --jq '.workflow_runs[] | select(.name == "CI") | "\(.id) \(.status) \(.conclusion)"' | head -n 1)
+            case "$run" in
+              "") sleep 5 ;;
+              *" completed action_required")
+                gh api -X POST "$repo/actions/runs/${run%% *}/approve" --silent
+                echo "Approved CI run ${run%% *}."
+                exit 0 ;;
+              *) echo "CI run $run needs no approval."; exit 0 ;;
+            esac
+          done
+          echo "::error::No CI run started for $commit; push to $BRANCH or have Renovate rebase it."
+          exit 1
