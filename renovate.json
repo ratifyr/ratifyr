@@ -53,11 +53,20 @@
       "labels": ["dependencies", "needs-human"]
     },
     {
-      "description": "Agent CLIs and on-demand sandbox tools (agent/src/sandbox/tools.lock.json): Renovate moves the version; CI's tools-lock job re-derives every hash from the vendor's artifacts and published values and renovate-notices.yml commits them. Copilot CLI and Core Tools publish no signature or attestation, so their PRs wait for a person (decision 11); a changed Copilot LICENSE.md fails the check until a person re-reads its grant.",
+      "description": "Agent CLIs and on-demand sandbox tools (agent/src/sandbox/tools.lock.json): Renovate moves the version; CI's tools-lock job re-derives every hash from the vendor's artifacts and published values and renovate-notices.yml commits them. Core Tools publish no signature or attestation, so their PRs wait for a person (decision 11); a changed Copilot LICENSE.md fails the check until a person re-reads its grant.",
       "matchManagers": ["custom.regex"],
       "matchFileNames": ["agent/src/sandbox/tools.lock.json"],
       "automerge": false,
       "labels": ["dependencies", "needs-human"]
+    },
+    {
+      "description": "Copilot CLI: no upstream signature, but the owner chose on 2026-12-10 to let patch and minor updates merge on green checks (the tools-lock job still re-derives the hashes from npm and fails on a changed LICENSE.md).",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": ["agent/src/sandbox/tools.lock.json"],
+      "matchPackageNames": ["@github/copilot"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "automerge": true,
+      "labels": ["dependencies"]
     },
     {
       "description": "Claude Code CLI: only the version npm tags `stable`.",

@@ -123,7 +123,8 @@ version after a 7-day cool-off, CI's `tools-lock` job runs `scripts/tools-lock-r
 which re-downloads every artifact and checks each hash against the vendor's published value (npm
 `dist.integrity`, Anthropic's per-version manifest, Copilot's `SHA256SUMS.txt`, Core Tools' `.sha2`),
 and `renovate-notices.yml` commits the hashes to the PR. Claude Code patch and minor updates (npm
-registry signatures) merge on green checks; Copilot CLI and Core Tools publish no signature, so their
+registry signatures) and Copilot CLI patch and minor updates (no signature; the owner accepted the
+checksum checks alone on 2026-12-10) merge on green checks; Core Tools publish no signature, so their
 PRs, a new major and a changed Copilot `LICENSE.md` wait for a person.
 
 - **When.** A Claude session waits for the CLI before its container starts. Core Tools is installed
