@@ -28,8 +28,8 @@
     "version": "1.0.119",
     "license": "GitHub Copilot CLI License; section 2 grants redistribution, so baked with LICENSE.md",
     "sha256": {
-      "x64": "dfe7e59acf04f0b7f59b024ea9db101a9246503e9bf7152eb668fbb2a469b151",
-      "arm64": "491d18303505935675dc20987ef0c5f3ae899f81e66c53d567ad97a8b03e504e"
+      "x64": "196e9265e0cc37308c99b9286244833bdc82db572284595b2ff08969fa745fce",
+      "arm64": "e4559593be2846f894187ad960c31198816273307c3a8a7cd7800452efced5df"
     },
     "license_sha256": "c694e2d9b3f3bb40704ca9bdc823dc90269999ab4c013dfd8a52c407046074b4",
     "signed_by": null
