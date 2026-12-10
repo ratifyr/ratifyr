@@ -13,11 +13,15 @@ is on PATH) for Copilot and Core Tools -- neither publishes attestations today, 
 manifest.json.sig is a PGP signature this repository pins no key for (reported, not verified).
 A changed Copilot LICENSE.md is written but flagged needs-human: re-read its section 2 grant.
 
-    python3 scripts/tools-lock-refresh.py [--check] [--allow-major] [--report bump.md]
+--rehash keeps every pinned version and recomputes the hashes for it, with the same checks: Renovate
+moves the versions on its PRs, and CI's tools-lock job rehashes the lock it leaves behind. There a
+changed Copilot LICENSE.md is an error until a person re-reads the grant and sets license_sha256.
+
+    python3 scripts/tools-lock-refresh.py [--check] [--allow-major] [--rehash] [--report out.md]
     python3 scripts/tools-lock-refresh.py --selftest
 
 Exit 0: done (or --check with nothing to change); 1: --check and something would change;
-2: a fetch or verification failed. In GitHub Actions it appends changed=/label= to GITHUB_OUTPUT.
+2: a fetch or verification failed.
 """
 from __future__ import annotations
 
@@ -189,15 +193,15 @@ def _fetch_verified(net, url: str, algo: str, expected: str, tmp: Path, repo: st
     return result
 
 
-def refresh_claude(net, entry: dict, now: datetime, allow_major: bool, tmp: Path) -> dict:
+def refresh_claude(net, entry: dict, now: datetime, allow_major: bool, tmp: Path, rehash: bool = False) -> dict:
     """The Claude Code entry's refresh result: the chosen npm version capped at the `stable` tag, with the
     tarball sha512 and each architecture's native sha256 from Anthropic's manifest, every download
     verified, and the npm signature check enforced. Raises VerifyError on any mismatch."""
     reg = json.loads(net.text(NPM_CLAUDE))
     candidates = [(v, reg["time"][v], False) for v in reg["versions"] if v in reg["time"]]
-    version, note = pick(candidates, entry["version"], now, reg.get("dist-tags", {}).get("stable"), allow_major)
+    version, note = (entry["version"], None) if rehash else pick(candidates, entry["version"], now, reg.get("dist-tags", {}).get("stable"), allow_major)
     result = {"tool": "claude", "old": entry["version"], "new": version, "notes": [note] if note else [], "entry": entry}
-    if version == entry["version"]:
+    if version == entry["version"] and not rehash:
         return result
     integrity = reg["versions"][version]["dist"]["integrity"]
     sha512 = base64.b64decode(integrity.split("-", 1)[1]).hex()
@@ -219,13 +223,13 @@ def _gh_candidates(releases: list[dict]) -> list[tuple[str, str, bool]]:
     return [(r["tag_name"], r["published_at"], bool(r.get("prerelease") or r.get("draft"))) for r in releases if r.get("published_at")]
 
 
-def refresh_copilot(net, entry: dict, now: datetime, allow_major: bool, tmp: Path) -> dict:
+def refresh_copilot(net, entry: dict, now: datetime, allow_major: bool, tmp: Path, rehash: bool = False) -> dict:
     """The Copilot CLI entry's refresh result: the chosen release with each architecture's tarball hash
     from SHA256SUMS.txt, every download verified, its attestation check enforced and its LICENSE.md
     hash (a changed license needs a human). Raises VerifyError on any mismatch."""
-    version, note = pick(_gh_candidates(json.loads(net.text(COPILOT_RELEASES))), entry["version"], now, None, allow_major)
+    version, note = (entry["version"], None) if rehash else pick(_gh_candidates(json.loads(net.text(COPILOT_RELEASES))), entry["version"], now, None, allow_major)
     result = {"tool": "copilot", "old": entry["version"], "new": version, "notes": [note] if note else [], "entry": entry}
-    if version == entry["version"]:
+    if version == entry["version"] and not rehash:
         return result
     sums = dict(line.split()[::-1] for line in net.text(COPILOT_ASSET.format(version=version, name="SHA256SUMS.txt")).decode().splitlines() if line.strip())
     shas, sigs = {}, []
@@ -236,6 +240,8 @@ def refresh_copilot(net, entry: dict, now: datetime, allow_major: bool, tmp: Pat
         shas[arch] = sums[name]
         sigs.append(_fetch_verified(net, COPILOT_ASSET.format(version=version, name=name), "sha256", sums[name], tmp, "github/copilot-cli"))
     license_sha = hashlib.sha256(net.text(COPILOT_LICENSE.format(version=version))).hexdigest()
+    if license_sha != entry["license_sha256"] and rehash:
+        raise VerifyError(f"copilot {version}: LICENSE.md changed; re-read its section 2 redistribution grant, then set license_sha256 to {license_sha}")
     if license_sha != entry["license_sha256"]:
         result["notes"].append("LICENSE.md changed: re-read its section 2 redistribution grant before merging")
         result["needs_human"] = True
@@ -244,13 +250,13 @@ def refresh_copilot(net, entry: dict, now: datetime, allow_major: bool, tmp: Pat
     return result
 
 
-def refresh_func(net, entry: dict, now: datetime, allow_major: bool, tmp: Path) -> dict:
+def refresh_func(net, entry: dict, now: datetime, allow_major: bool, tmp: Path, rehash: bool = False) -> dict:
     """The Core Tools entry's refresh result: the chosen release with each architecture's zip hash from
     its .sha2 file, every download verified and its attestation check enforced. Raises VerifyError on
     any mismatch."""
-    version, note = pick(_gh_candidates(json.loads(net.text(FUNC_RELEASES))), entry["version"], now, None, allow_major)
+    version, note = (entry["version"], None) if rehash else pick(_gh_candidates(json.loads(net.text(FUNC_RELEASES))), entry["version"], now, None, allow_major)
     result = {"tool": "func", "old": entry["version"], "new": version, "notes": [note] if note else [], "entry": entry}
-    if version == entry["version"]:
+    if version == entry["version"] and not rehash:
         return result
     shas, sigs = {}, []
     for arch in ARCHES:
@@ -265,13 +271,14 @@ def refresh_func(net, entry: dict, now: datetime, allow_major: bool, tmp: Path) 
 REFRESHERS = {"claude": refresh_claude, "copilot": refresh_copilot, "func": refresh_func}
 
 
-def refresh(net, lock: dict, now: datetime, allow_major: bool) -> tuple[dict, list[dict]]:
-    """The new lock and one result per tool; a tool that failed keeps its pin and carries `error`."""
+def refresh(net, lock: dict, now: datetime, allow_major: bool, rehash: bool = False) -> tuple[dict, list[dict]]:
+    """The new lock and one result per tool; a tool that failed keeps its pin and carries `error`.
+    rehash: keep every version, recompute its hashes."""
     new, results = dict(lock), []
     with tempfile.TemporaryDirectory() as d:
         for tool, fn in REFRESHERS.items():
             try:
-                r = fn(net, lock[tool], now, allow_major, Path(d))
+                r = fn(net, lock[tool], now, allow_major, Path(d), rehash)
             except (VerifyError, KeyError, ValueError, OSError) as exc:
                 r = {"tool": tool, "old": lock[tool]["version"], "new": lock[tool]["version"], "notes": [], "error": f"{type(exc).__name__}: {exc}"}
             new[tool] = r.get("entry", lock[tool])
@@ -288,48 +295,36 @@ def _hash_lines(entry: dict) -> list[str]:
 def report(results: list[dict]) -> str:
     """The pull-request body: one table row per tool (old and new version, signature result, notes and
     errors) and the new hashes of each tool that moved."""
-    lines = ["Weekly refresh of `agent/src/sandbox/tools.lock.json` (scripts/tools-lock-refresh.py): newest stable,",
-             "7-day cool-off, every hash recomputed from the downloaded artifact and checked against the vendor's",
-             "published value.", "", "| Tool | Old | New | Signature check | Notes |", "|---|---|---|---|---|"]
+    lines = ["`agent/src/sandbox/tools.lock.json` (scripts/tools-lock-refresh.py): every hash recomputed from the",
+             "downloaded artifact and checked against the vendor's published value.", "", "| Tool | Old | New | Signature check | Notes |", "|---|---|---|---|---|"]
     for r in results:
         notes = "; ".join(r["notes"] + ([r["error"]] if r.get("error") else []))
         lines.append(f"| {r['tool']} | {r['old']} | {r['new']} | {r.get('signature', '-')} | {notes or '-'} |")
     for r in results:
-        if r["old"] != r["new"] and not r.get("error"):
+        if r.get("signature") and not r.get("error"):  # set only once the hashes were recomputed
             lines += ["", f"**{r['tool']} {r['new']}**", ""] + [f"- {h}" for h in _hash_lines(r["entry"])]
     return "\n".join(lines) + "\n"
 
 
-def label(results: list[dict]) -> str:
-    """The PR label: needs-human when any moved tool needs review or changed major version, else
-    automerge-candidate."""
-    moved = [r for r in results if r["old"] != r["new"]]
-    human = any(r.get("needs_human") or _ver(r["new"])[0] != _ver(r["old"])[0] for r in moved)
-    return "needs-human" if human else "automerge-candidate"
-
-
 def main(argv: list[str] | None = None) -> int:
-    """The CLI: refreshes the lock (or only checks with --check), prints and optionally writes the report,
-    and sets the workflow outputs. Exit 2 when any tool failed verification, 1 when --check found a
-    change, else 0."""
+    """The CLI: refreshes the lock (or only checks with --check), prints and optionally writes the report.
+    Exit 2 when any tool failed verification, 1 when --check found a change, else 0."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--allow-major", action="store_true")
+    ap.add_argument("--rehash", action="store_true", help="keep every pinned version; recompute its hashes")
     ap.add_argument("--report", type=Path)
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         return selftest()
     lock = json.loads(LOCK.read_text(encoding="utf-8"))
-    new, results = refresh(Live(), lock, datetime.now(timezone.utc), args.allow_major)
+    new, results = refresh(Live(), lock, datetime.now(timezone.utc), args.allow_major, args.rehash)
     text = report(results)
     sys.stdout.write(text)
     if args.report:
         args.report.write_text(text, encoding="utf-8")
     changed = new != lock
-    if os.environ.get("GITHUB_OUTPUT"):
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-            f.write(f"changed={'true' if changed and not args.check else 'false'}\nlabel={label(results)}\n")
     if changed and not args.check:
         LOCK.write_text(json.dumps(new, indent=2) + "\n", encoding="utf-8", newline="\n")
     if any(r.get("error") for r in results):
@@ -433,6 +428,22 @@ def _selftest_signatures(base: dict, now: datetime) -> None:
     assert new["claude"]["signed_by"] == "npm-registry" and new["func"]["signed_by"] is None
 
 
+def _selftest_rehash(base: dict, now: datetime) -> None:
+    """--rehash: every version stays where Renovate put it, every hash is recomputed and verified, and a
+    changed Copilot LICENSE.md is an error (the entry keeps its old values) instead of a note."""
+    pinned = {**base, "claude": {**base["claude"], "version": "2.1.325"}, "func": {**base["func"], "version": "4.16.1"},
+              "copilot": {**base["copilot"], "version": "1.0.112"}}
+    new, results = refresh(_fake(base), pinned, now, False, rehash=True)
+    assert [r["new"] for r in results] == ["2.1.325", "1.0.112", "4.16.1"] and not any(r.get("error") for r in results), results
+    assert new["claude"]["tarball_sha512"] == hashlib.sha512(b"claude-tarball-2.1.325").hexdigest()
+    assert new["copilot"]["sha256"]["arm64"] == hashlib.sha256(b"copilot-1.0.112-arm64").hexdigest()
+    assert new["func"]["archive_sha256"]["x64"] == hashlib.sha256(b"func-4.16.1-x64").hexdigest()
+    assert refresh(_fake(base), new, now, False, rehash=True)[0] == new, "a current lock rehashes to itself"
+    licensed = {**new, "copilot": {**new["copilot"], "version": "1.0.120"}}
+    again, results = refresh(_fake(base), licensed, now, False, rehash=True)
+    assert again["copilot"] == licensed["copilot"] and "LICENSE.md changed" in results[1]["error"], results[1]
+
+
 def selftest() -> int:
     """Self-test on recorded fixtures: version picking, hash recomputation, a tampered artifact keeping
     its pin, a changed license needing a human, the major gate and the signature rules. Returns 0."""
@@ -464,7 +475,6 @@ def selftest() -> int:
     assert by["copilot"]["new"] == "1.0.112" and not by["copilot"].get("needs_human"), by["copilot"]
     # Core Tools: 4.17.0 too new, v5 preview skipped, 4.16.1 chosen; .sha2 published uppercase.
     assert new["func"]["archive_sha256"]["arm64"] == hashlib.sha256(b"func-4.16.1-arm64").hexdigest()
-    assert label(results) == "automerge-candidate"
     text = report(results)
     assert "| func | 4.13.0 | 4.16.1 |" in text and "native_sha256" in text, text
     # A tampered artifact: that tool keeps its pin and carries the error; the others still move.
@@ -478,10 +488,11 @@ def selftest() -> int:
     new, results = refresh(_fake(base), base, later, True)
     by = {r["tool"]: r for r in results}
     assert by["copilot"]["new"] == "1.0.120" and by["copilot"].get("needs_human"), by["copilot"]
-    assert by["func"]["new"] == "5.0.0" and label(results) == "needs-human", by["func"]
+    assert by["func"]["new"] == "5.0.0", by["func"]
     new, results = refresh(_fake(base), base, later, False)
     assert {r["tool"]: r["new"] for r in results}["func"] == "4.17.0"
     _selftest_signatures(base, now)
+    _selftest_rehash(base, now)
     print("tools-lock-refresh self-test: ok")
     return 0
 

@@ -408,6 +408,48 @@ jobs:
           name: license
           status: ${{ job.status }}
 
+  # agent/src/sandbox/tools.lock.json on a PR that changes it: every hash re-derived for the pinned
+  # versions from the vendor's artifacts and published values, signatures checked again
+  # (scripts/tools-lock-refresh.py --rehash). Renovate moves only the versions; on its PRs the
+  # rehashed lock goes to renovate-notices.yml, which commits it to the PR branch.
+  tools-lock:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: lock changed?
+        id: changed
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if git diff --quiet "$BASE...HEAD" -- agent/src/sandbox/tools.lock.json; then echo "run=false"; else echo "run=true"; fi >> "$GITHUB_OUTPUT"
+      - name: rehash the pinned versions
+        id: rehash
+        if: steps.changed.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }} # GitHub API (releases) and gh attestation verify
+        run: |
+          rc=0
+          python3 scripts/tools-lock-refresh.py --rehash --report rehash.md || rc=$?
+          cat rehash.md >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" = 0 ] && ! git diff --quiet -- agent/src/sandbox/tools.lock.json; then echo "fixed=true" >> "$GITHUB_OUTPUT"; fi
+          exit "$rc"
+      - name: rehashed lock for renovate-notices.yml
+        if: steps.rehash.outputs.fixed == 'true' && github.event.pull_request.user.login == 'renovate[bot]'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: renovate-tools-lock
+          path: agent/src/sandbox/tools.lock.json
+          retention-days: 1
+      - name: hashes match the pinned versions (run scripts/tools-lock-refresh.py --rehash and commit)
+        if: steps.changed.outputs.run == 'true'
+        run: git diff --exit-code -- agent/src/sandbox/tools.lock.json
+
   # Full-history secret scan (scripts/security-checks/gitleaks.sh: the same image and flags as the
   # local pre-commit hook) and the public-tree denylist (nothing tenant-, person- or machine-specific).
   secrets:
@@ -585,7 +627,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           BEFORE: ${{ github.event.before }}
         run: |
-          inputs='^agent/sandbox-image/|^agent/src/gates/|^agent/src/(config_names|full_read_checks|failure_classification|text_truncate|probe_schema|fake_idp)\.py$|^\.github/workflows/ci\.yml$|^\.github/base-images\.lock$'
+          inputs='^agent/sandbox-image/|^agent/src/gates/|^agent/src/(config_names|full_read_checks|failure_classification|text_truncate|probe_schema|fake_idp)\.py$|^\.github/workflows/ci\.yml$|^\.github/base-images\.lock$|^agent/src/sandbox/tools\.lock\.json$'
           case "$EVENT" in
             pull_request) range="$BASE...HEAD" ;;
             push) range="$BEFORE..HEAD" ;;

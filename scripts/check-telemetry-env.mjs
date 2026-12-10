@@ -18,7 +18,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const DOCKERFILES = ["Dockerfile", "agent/Dockerfile", "agent/sandbox-image/Dockerfile"];
-const WORKFLOWS = [".github/workflows/ci.yml", ".github/workflows/release.yml", ".github/workflows/release-l2.yml", ".github/workflows/tools-lock-bump.yml"];
+const WORKFLOWS = [".github/workflows/ci.yml", ".github/workflows/release.yml", ".github/workflows/release-l2.yml"];
 // The self-host stack (Phase 10). Its services read telemetry-optouts.env directly, so it is checked
 // by reference rather than by restated values -- and .env.selfhost.example is not a consumer at all.
 const COMPOSE = "docker-compose.yml";

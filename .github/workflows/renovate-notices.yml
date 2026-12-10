@@ -1,8 +1,10 @@
-# Keeps THIRD-PARTY-NOTICES.md current on Renovate's dependency PRs. A lock-file update changes the
-# generated notices, the hosted Renovate app cannot run scripts/third-party-notices.sh, and CI's
-# license job fails the PR until both files are regenerated. When CI fails on a Renovate PR, this
-# takes the notices that run's license job generated (artifact renovate-notices), commits them to the
-# PR branch and approves the CI run that commit starts: the repository's approval policy holds a
+# Commits what CI regenerated to a Renovate PR's branch; the hosted Renovate app runs no scripts.
+# - A lock-file update changes the generated third-party notices: CI's license job fails until both
+#   notice files are regenerated, and uploads them (artifact renovate-notices).
+# - A version bump in agent/src/sandbox/tools.lock.json leaves the old hashes: CI's tools-lock job
+#   re-derives them from the vendor's artifacts and uploads the lock (artifact renovate-tools-lock).
+# When CI fails on a Renovate PR, this commits whichever of those it finds to the PR branch and
+# approves the CI run that commit starts: the repository's approval policy holds a
 # pull_request run triggered by github-actions[bot] as an outside contributor's, and only a
 # pull_request run's checks count toward the PR's required checks (a dispatched run's do not, tried
 # 2026-12-09). renovate.json lists this bot in gitIgnoredAuthors, so Renovate keeps managing and
@@ -12,7 +14,7 @@
 # the commit is built through the Git data API from the artifact's text. The ref update is never
 # forced: if Renovate moved the branch meanwhile it fails, and Renovate's own push has started CI
 # (and so this workflow) again.
-name: Renovate notices
+name: Renovate follow-up commit
 
 on:
   workflow_run:
@@ -34,7 +36,7 @@ jobs:
       contents: write # commit to the Renovate branch
       actions: write # read the CI run's artifact; approve the CI run on the new head
     steps:
-      # Absent when CI failed before the license job uploaded it: then there is nothing to commit.
+      # Each is absent when CI had nothing to regenerate there (or failed before uploading it).
       - id: notices
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -43,8 +45,16 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/notices
-      - name: commit the notices and restart CI
-        if: steps.notices.outcome == 'success'
+      - id: lock
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: renovate-tools-lock
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/lock
+      - name: commit the regenerated files and restart CI
+        if: steps.notices.outcome == 'success' || steps.lock.outcome == 'success'
         working-directory: ${{ runner.temp }}
         env:
           BRANCH: ${{ github.event.workflow_run.head_branch }}
@@ -52,21 +62,29 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           repo="repos/$GITHUB_REPOSITORY"
-          # scripts/third-party-notices.sh writes the same text to both files.
-          cmp notices/THIRD-PARTY-NOTICES.md notices/public/third-party-notices.txt
-          jq -n --rawfile c notices/THIRD-PARTY-NOTICES.md '{content: $c, encoding: "utf-8"}' > blob.json
-          blob=$(gh api "$repo/git/blobs" --input blob.json --jq .sha)
+          entries='[]'
+          add() { # add <path in the repository> <file>: one tree entry with the file's text
+            blob=$(jq -n --rawfile c "$2" '{content: $c, encoding: "utf-8"}' | gh api "$repo/git/blobs" --input - --jq .sha)
+            entries=$(jq -c --arg p "$1" --arg b "$blob" '. + [{path: $p, mode: "100644", type: "blob", sha: $b}]' <<< "$entries")
+          }
+          if [ -f notices/THIRD-PARTY-NOTICES.md ]; then
+            # scripts/third-party-notices.sh writes the same text to both files.
+            cmp notices/THIRD-PARTY-NOTICES.md notices/public/third-party-notices.txt
+            add THIRD-PARTY-NOTICES.md notices/THIRD-PARTY-NOTICES.md
+            add public/third-party-notices.txt notices/THIRD-PARTY-NOTICES.md
+          fi
+          if [ -f lock/tools.lock.json ]; then
+            jq -e .claude.version lock/tools.lock.json > /dev/null # well-formed, and the lock it should be
+            add agent/src/sandbox/tools.lock.json lock/tools.lock.json
+          fi
           base=$(gh api "$repo/git/commits/$SHA" --jq .tree.sha)
-          jq -n --arg base "$base" --arg blob "$blob" '{base_tree: $base, tree: [
-            {path: "THIRD-PARTY-NOTICES.md", mode: "100644", type: "blob", sha: $blob},
-            {path: "public/third-party-notices.txt", mode: "100644", type: "blob", sha: $blob}]}' > tree.json
-          tree=$(gh api "$repo/git/trees" --input tree.json --jq .sha)
+          tree=$(jq -n --arg base "$base" --argjson e "$entries" '{base_tree: $base, tree: $e}' | gh api "$repo/git/trees" --input - --jq .sha)
           if [ "$tree" = "$base" ]; then
-            echo "The notices are already current: CI failed for another reason."
+            echo "The regenerated files are already on the branch: CI failed for another reason."
             exit 0
           fi
           # The author renovate.json's gitIgnoredAuthors names.
-          jq -n --arg tree "$tree" --arg sha "$SHA" '{message: "Regenerate third-party notices", tree: $tree, parents: [$sha],
+          jq -n --arg tree "$tree" --arg sha "$SHA" '{message: "Commit the files CI regenerated for this update", tree: $tree, parents: [$sha],
             author: {name: "github-actions[bot]", email: "41898282+github-actions[bot]@users.noreply.github.com"}}' > commit.json
           commit=$(gh api "$repo/git/commits" --input commit.json --jq .sha)
           gh api -X PATCH "$repo/git/refs/heads/$BRANCH" -f sha="$commit" -F force=false --silent

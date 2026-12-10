@@ -25,6 +25,3 @@
 - name: needs-human
   color: "fbca04"
   description: Renovate update a person must review (majors, SDKs, checksums)
-- name: automerge-candidate
-  color: "c2e0c6"
-  description: tools.lock.json refresh with every hash verified, no major and no license change

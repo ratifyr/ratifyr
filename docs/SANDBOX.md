@@ -118,11 +118,13 @@ LTS is the common case.
 Two tools are not in the image: the Claude Code CLI, whose terms do not allow redistribution, and
 Azure Functions Core Tools, about 0.8 GB that few repositories need. Both are pinned in
 [agent/src/sandbox/tools.lock.json](../agent/src/sandbox/tools.lock.json): a version and a sha256
-for each architecture, plus the sha512 of the CLI's npm package. Bumps are automated: the weekly
-`tools-lock-bump` workflow runs `scripts/tools-lock-refresh.py`, which takes the newest stable release
-outside a 7-day cool-off, re-downloads every artifact, checks each hash against the vendor's published
-value (npm `dist.integrity`, Anthropic's per-version manifest, Copilot's `SHA256SUMS.txt`, Core Tools'
-`.sha2`) and opens a PR; a new major or a changed Copilot `LICENSE.md` waits for a person.
+for each architecture, plus the sha512 of the CLI's npm package. Bumps are automated: Renovate moves a
+version after a 7-day cool-off, CI's `tools-lock` job runs `scripts/tools-lock-refresh.py --rehash`,
+which re-downloads every artifact and checks each hash against the vendor's published value (npm
+`dist.integrity`, Anthropic's per-version manifest, Copilot's `SHA256SUMS.txt`, Core Tools' `.sha2`),
+and `renovate-notices.yml` commits the hashes to the PR. Claude Code patch and minor updates (npm
+registry signatures) merge on green checks; Copilot CLI and Core Tools publish no signature, so their
+PRs, a new major and a changed Copilot `LICENSE.md` wait for a person.
 
 - **When.** A Claude session waits for the CLI before its container starts. Core Tools is installed
   when a freshly provisioned session's clone holds a `host.json`, the Azure Functions project
