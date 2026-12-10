@@ -65,6 +65,7 @@
       "matchFileNames": ["agent/src/sandbox/tools.lock.json"],
       "matchPackageNames": ["@github/copilot"],
       "matchUpdateTypes": ["minor", "patch"],
+      "minimumReleaseAge": "7 days",
       "automerge": true,
       "labels": ["dependencies"]
     },
