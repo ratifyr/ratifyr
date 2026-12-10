@@ -41,7 +41,7 @@
     "@hono/node-server": "^2.1.11",
     "katex": "^0.18.2",
     "@ts-morph/common": {
-      "minimatch": "^11.0.9"
+      "minimatch": "^11.0.10"
     }
   },
   "devDependencies": {
