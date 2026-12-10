@@ -63,6 +63,7 @@
       "description": "Claude Code CLI: only the version npm tags `stable`.",
       "matchManagers": ["custom.regex"],
       "matchPackageNames": ["@anthropic-ai/claude-code"],
+      "minimumReleaseAge": "7 days",
       "followTag": "stable"
     },
     {
@@ -71,6 +72,7 @@
       "matchFileNames": ["agent/src/sandbox/tools.lock.json"],
       "matchPackageNames": ["@anthropic-ai/claude-code"],
       "matchUpdateTypes": ["minor", "patch"],
+      "minimumReleaseAge": "7 days",
       "automerge": true,
       "labels": ["dependencies"]
     },
