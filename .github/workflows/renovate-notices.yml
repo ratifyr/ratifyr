@@ -35,6 +35,7 @@ jobs:
     permissions:
       contents: write # commit to the Renovate branch
       actions: write # read the CI run's artifact; approve the CI run on the new head
+      pull-requests: write # tick Renovate's rebase box when the new head gets no CI run
     steps:
       # Each is absent when CI had nothing to regenerate there (or failed before uploading it).
       - id: notices
@@ -102,5 +103,12 @@ jobs:
               *) echo "CI run $run needs no approval."; exit 0 ;;
             esac
           done
-          echo "::error::No CI run started for $commit; push to $BRANCH or have Renovate rebase it."
-          exit 1
+          # A commit made with GITHUB_TOKEN is not guaranteed a run (images PR #5, 2026-12-10). Renovate's
+          # own push always starts CI, which fails the same way and brings this workflow back: tick the
+          # PR's rebase box so the next attempt gets its chance.
+          echo "::warning::No CI run started for $commit; asking Renovate to rebase $BRANCH."
+          pr=$(gh api "$repo/pulls?head=$GITHUB_REPOSITORY_OWNER:$BRANCH&state=open" --jq '.[0].number')
+          body=$(gh api "$repo/pulls/$pr" --jq .body)
+          ticked=${body//'- [ ] <!-- rebase-check -->'/'- [x] <!-- rebase-check -->'}
+          [ "$ticked" != "$body" ] || { echo "::error::PR #$pr has no unticked rebase box; push to $BRANCH."; exit 1; }
+          jq -n --arg b "$ticked" '{body: $b}' | gh api -X PATCH "$repo/pulls/$pr" --input - --silent
