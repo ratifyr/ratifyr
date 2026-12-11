@@ -1452,9 +1452,11 @@ RUN chown root:root /opt/aidw && chmod 0755 /opt/aidw \
 # so any other setuid-root binary left here (su, mount, umount, passwd, chsh, chfn, newgrp,
 # gpasswd, chage, expiry, the pam password helpers) would be a privilege path nothing uses: there
 # is no password login and no mount in a session. The assertion fails the build if the set is ever
-# anything but sudo -- e.g. a later apt package that ships its own setuid helper.
-RUN find / -xdev -perm /6000 -type f ! -path /usr/bin/sudo -exec chmod u-s,g-s {} + \
-    && test "$(find / -xdev -perm /6000 -type f)" = /usr/bin/sudo
+# anything but sudo -- e.g. a later apt package that ships its own setuid helper. /usr/bin/sudo is
+# an alternatives symlink on Ubuntu 26.04 (to /usr/bin/sudo.ws), so the kept file is its target.
+RUN sudo_bin="$(readlink -f /usr/bin/sudo)" \
+    && find / -xdev -perm /6000 -type f ! -path "$sudo_bin" -exec chmod u-s,g-s {} + \
+    && test "$(find / -xdev -perm /6000 -type f)" = "$sudo_bin"
 
 # On-demand tools (agent/src/sandbox/tools_installer.py): the image holds no Claude CLI and no Core
 # Tools, only the links into their read-only mounts, dangling here, under root-owned mountpoints. And

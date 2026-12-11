@@ -185,8 +185,8 @@ The sandbox carries no grype; grype's database is the images repo's scanbase con
 
 ## Hardening
 
-The image strips the setuid and setgid bits from every binary except `/usr/bin/sudo`, and its build
-asserts that. A session container runs with every Linux capability dropped except the four it was
+The image strips the setuid and setgid bits from every binary except sudo (`/usr/bin/sudo`, an
+alternatives link to `/usr/bin/sudo.ws` on Ubuntu 26.04), and its build asserts that. A session container runs with every Linux capability dropped except the four it was
 measured to need (`CHOWN`, `SETUID`, `SETGID`, `SETPCAP`) and `AUDIT_WRITE`, which lets `sudo` write
 its audit record instead of printing an error into every agent command's output; only the network
 helper also gets `NET_ADMIN`. The agent process itself holds no capability. It runs under a seccomp profile, [agent/src/sandbox/seccomp.json](../agent/src/sandbox/seccomp.json):
