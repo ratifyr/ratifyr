@@ -262,59 +262,36 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | @next/font | UNKNOWN | MIT |
 | @next/swc-linux-x64-gnu | 16.4.6 | MIT |
 | @next/swc-linux-x64-musl | 16.4.6 | MIT |
-| @octokit/app | 16.1.4 | MIT |
-| @octokit/auth-app | 8.3.0 | MIT |
-| @octokit/auth-oauth-app | 9.0.4 | MIT |
-| @octokit/auth-oauth-device | 8.0.4 | MIT |
-| @octokit/auth-oauth-user | 6.0.3 | MIT |
+| @octokit/app | 16.1.5 | MIT |
+| @octokit/auth-app | 8.3.1 | MIT |
+| @octokit/auth-oauth-app | 9.0.5 | MIT |
+| @octokit/auth-oauth-device | 8.0.5 | MIT |
+| @octokit/auth-oauth-user | 6.0.4 | MIT |
 | @octokit/auth-token | 6.0.0 | MIT |
-| @octokit/auth-unauthenticated | 7.0.4 | MIT |
-| @octokit/core | 7.0.7 | MIT |
-| @octokit/endpoint | 11.0.4 | MIT |
-| @octokit/graphql | 9.0.4 | MIT |
+| @octokit/auth-unauthenticated | 7.0.5 | MIT |
+| @octokit/core | 7.0.8 | MIT |
+| @octokit/endpoint | 11.0.6 | MIT |
+| @octokit/graphql | 9.0.6 | MIT |
 | @octokit/oauth-app | 8.0.4 | MIT |
 | @octokit/oauth-authorization-url | 8.0.0 | MIT |
-| @octokit/oauth-methods | 6.0.4 | MIT |
-| @octokit/openapi-types | 27.0.0 | MIT |
+| @octokit/oauth-methods | 6.0.5 | MIT |
 | @octokit/openapi-types | 28.0.0 | MIT |
 | @octokit/openapi-types | 28.0.0 | MIT |
 | @octokit/openapi-types | 28.0.0 | MIT |
-| @octokit/openapi-types | 28.0.0 | MIT |
-| @octokit/openapi-types | 28.0.0 | MIT |
-| @octokit/openapi-types | 28.0.0 | MIT |
-| @octokit/openapi-types | 28.0.0 | MIT |
-| @octokit/openapi-types | 28.0.0 | MIT |
-| @octokit/openapi-types | 28.0.0 | MIT |
-| @octokit/openapi-types | 28.0.0 | MIT |
-| @octokit/openapi-types | 28.0.0 | MIT |
-| @octokit/openapi-types | 28.0.0 | MIT |
-| @octokit/openapi-types | 28.0.0 | MIT |
-| @octokit/openapi-types | 28.0.0 | MIT |
-| @octokit/openapi-webhooks-types | 12.1.0 | MIT |
+| @octokit/openapi-types | 29.0.1 | MIT |
+| @octokit/openapi-webhooks-types | 12.2.0 | MIT |
 | @octokit/plugin-paginate-graphql | 6.0.0 | MIT |
-| @octokit/plugin-paginate-rest | 14.0.0 | MIT |
-| @octokit/plugin-paginate-rest | 15.0.0 | MIT |
-| @octokit/plugin-rest-endpoint-methods | 17.0.0 | MIT |
+| @octokit/plugin-paginate-rest | 16.0.0 | MIT |
+| @octokit/plugin-rest-endpoint-methods | 18.0.0 | MIT |
 | @octokit/plugin-retry | 8.1.1 | MIT |
 | @octokit/plugin-throttling | 11.0.5 | MIT |
-| @octokit/request | 10.0.13 | MIT |
-| @octokit/request-error | 7.1.1 | MIT |
-| @octokit/types | 16.0.0 | MIT |
+| @octokit/request | 10.0.19 | MIT |
+| @octokit/request-error | 7.1.2 | MIT |
 | @octokit/types | 17.0.0 | MIT |
 | @octokit/types | 17.0.0 | MIT |
 | @octokit/types | 17.0.0 | MIT |
-| @octokit/types | 17.0.0 | MIT |
-| @octokit/types | 17.0.0 | MIT |
-| @octokit/types | 17.0.0 | MIT |
-| @octokit/types | 17.0.0 | MIT |
-| @octokit/types | 17.0.0 | MIT |
-| @octokit/types | 17.0.0 | MIT |
-| @octokit/types | 17.0.0 | MIT |
-| @octokit/types | 17.0.0 | MIT |
-| @octokit/types | 17.0.0 | MIT |
-| @octokit/types | 17.0.0 | MIT |
-| @octokit/types | 17.0.0 | MIT |
-| @octokit/webhooks | 14.2.0 | MIT |
+| @octokit/types | 18.0.0 | MIT |
+| @octokit/webhooks | 14.3.0 | MIT |
 | @octokit/webhooks-methods | 6.0.0 | MIT |
 | @opentelemetry/api | 1.9.1 | Apache-2.0 |
 | @opentelemetry/api | UNKNOWN | Apache-2.0 |
@@ -586,11 +563,11 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | content-disposition | 2.0.1 | MIT |
 | content-disposition | UNKNOWN | MIT |
 | content-type | 1.0.5 | MIT |
-| content-type | 2.0.0 | MIT |
 | content-type | 2.1.0 | MIT |
 | content-type | 2.1.0 | MIT |
 | content-type | 2.1.0 | MIT |
 | content-type | 2.1.0 | MIT |
+| content-type | 3.1.1 | MIT |
 | content-type | UNKNOWN | MIT |
 | cookie | 0.7.2 | MIT |
 | cookie | UNKNOWN | MIT |
@@ -647,7 +624,6 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | dagre-d3-es | 7.0.14 | MIT |
 | data-uri-to-buffer | 4.0.1 | MIT |
 | data-uri-to-buffer | UNKNOWN | MIT |
-| date-fns | 4.4.0 | MIT |
 | dateformat | 4.6.3 | MIT |
 | dayjs | 1.11.21 | MIT |
 | debug | 4.4.3 | MIT |
@@ -813,7 +789,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | json-schema-traverse | 1.0.0 | MIT |
 | json-schema-traverse | 1.0.0 | MIT |
 | json-schema-typed | 8.0.2 | BSD-2-Clause |
-| json-with-bigint | 3.5.10 | MIT |
+| json-with-bigint | 3.5.13 | MIT |
 | json5 | UNKNOWN | MIT |
 | jsonpatch | 1.48 | BSD-3-Clause |
 | jsonpointer | 3.12 | BSD-3-Clause |
@@ -970,7 +946,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | oauth4webapi | 3.8.6 | MIT |
 | object-assign | 4.1.1 | MIT |
 | object-inspect | 1.13.4 | MIT |
-| octokit | 5.0.5 | MIT |
+| octokit | 5.0.7 | MIT |
 | on-exit-leak-free | 2.1.2 | MIT |
 | on-finished | 2.4.1 | MIT |
 | once | 1.4.0 | ISC |
@@ -2704,10 +2680,6 @@ available under the Apache 2.0 license (https://github.com/puppeteer/puppeteer/b
 - Original dagre copyright: Copyright (c) 2012-2014 Chris Pettitt
 - Original dagre-d3 copyright: Copyright (c) 2013 Chris Pettitt
 - Original graphlib copyright: Copyright (c) 2012-2014 Chris Pettitt
-
-### date-fns
-
-- Copyright (c) 2021 Sasha Koss and Lesha Koss https://kossnocorp.mit-license.org
 
 ### dateformat
 
@@ -11919,32 +11891,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
-```
-
-### date-fns (sha256 8d3951c38967)
-
-```
-MIT License
-
-Copyright (c) 2021 Sasha Koss and Lesha Koss https://kossnocorp.mit-license.org
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 ```
 
 ### dateformat (sha256 e38ad5868b1e)
