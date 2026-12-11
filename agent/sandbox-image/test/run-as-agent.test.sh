@@ -48,8 +48,12 @@ check() {
 }
 
 # log_check <description> <container> <regex its log must match> [<regex it must not match>]
+# logs_have <container> <ERE>: grep reads the whole log (no -q): under pipefail, `grep -q` quitting at
+# the first match SIGPIPEs `docker logs`, and the pipeline fails although the line is there.
+logs_have() { docker logs "$1" 2>&1 | grep -E "$2" >/dev/null; }
+
 log_check() {
-  if docker logs "$2" 2>&1 | grep -qE "$3" && { [[ -z ${4-} ]] || ! docker logs "$2" 2>&1 | grep -qE "$4"; }; then
+  if logs_have "$2" "$3" && { [[ -z ${4-} ]] || ! logs_have "$2" "$4"; }; then
     echo "ok   - $1"
   else
     echo "FAIL - $1"
@@ -84,7 +88,7 @@ plant() { docker run --rm -v "$1:/workspace" --entrypoint bash "$IMAGE" -c "set 
 up() {
   local i
   for ((i = 0; i < 180; i++)); do
-    docker logs "$1" 2>&1 | grep -q "waiting for the network rule" && break
+    logs_have "$1" "waiting for the network rule" && break
     [[ $(docker inspect -f '{{.State.Running}}' "$1") == true ]] || break
     sleep 1
   done
@@ -509,7 +513,7 @@ docker exec "$C" sudo -n /opt/aidw/bin/run-as-agent run -- 'cd /opt/aidw/tools/m
   done && /usr/bin/chmod 0755 shims/*'
 docker restart -t 1 "$C" >/dev/null
 code=$(timeout 180 docker wait "$C")
-[[ $code == 124 ]] && docker logs "$C" 2>&1 | grep -q "network rule not applied within 15s" &&
+[[ $code == 124 ]] && logs_have "$C" "network rule not applied within 15s" &&
   echo "ok   - restart: the stale marker is deleted, and with no new one the entrypoint exits 124 at the deadline" ||
   { echo "FAIL - restart: expected exit 124 at the network-rule deadline, got '${code}'"; FAILS=$((FAILS + 1)); }
 for u in vscode agent; do

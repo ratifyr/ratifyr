@@ -137,8 +137,10 @@ _SEMANTIC_COLORS = (("success", ("success",)), ("warning", ("warning",)),
 
 _BRAND_HEADING_RE = re.compile(r"^##[ \t]+Brand Assets[ \t]*$", re.IGNORECASE | re.MULTILINE)
 _NEXT_H2_RE = re.compile(r"^## ", re.MULTILINE)
-# Linear on any input (CodeQL py/polynomial-redos): a label holds no `[`, and an empty URL leaves one `\s*`.
-_ASSET_REF_RE = re.compile(r"(!?)\[([^\[\]]*)\]\((?:\s*([^)\s]+))?\s*\)")
+# Linear on any input (CodeQL py/polynomial-redos): a label holds no `[`, an empty URL leaves one `\s*`,
+# and a URL is at most 2048 characters (each `[...](` start scans no further); a longer one falls to the
+# not-fetched warning, as one holding `)` does.
+_ASSET_REF_RE = re.compile(r"(!?)\[([^\[\]]*)\]\((?:\s*([^)\s]{1,2048}))?\s*\)")
 _ASSET_REF_OPEN_RE = re.compile(r"!?\[([^\[\]\n]*)\]\(")  # what starts a link, whether or not the rest parses
 _DARK_MODE_RE = re.compile(r"\bdark[ -]?(?:colou?r[ -]?)?(?:mode|theme|scheme|variant)s?\b|prefers-color-scheme", re.IGNORECASE)
 _FONT_LABEL_RE = re.compile(
@@ -1184,7 +1186,7 @@ def _demo_design_model() -> None:
 def _demo_linear_asset_refs() -> None:
     """The brand-asset link patterns stay linear on the inputs CodeQL named (many `[` or `[\\`, `[](`
     then spaces, many `!`), and still read a link with and without a URL."""
-    for evil in ("[" * 50_000, "[\\" * 50_000, "[](" + " " * 50_000, "!" * 50_000):
+    for evil in ("[" * 50_000, "[\\" * 50_000, "[](" + " " * 50_000, "!" * 50_000, "[](" + "[](!" * 50_000):
         list(_ASSET_REF_RE.finditer(evil))
         list(_ASSET_REF_OPEN_RE.finditer(evil))
         assert not _url_runs_on(evil, 0)

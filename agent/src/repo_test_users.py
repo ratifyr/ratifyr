@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 _THREAD_USERS: dict[str, list[dict[str, Any]]] = {}
 
 # The domain is dot-separated labels with no empty one; written so no split is ambiguous (CodeQL py/polynomial-redos).
-_EMAIL_RE = re.compile(r"[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+\Z")
+_EMAIL_RE = re.compile(r"\A[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+\Z")
 # Ruling R58: a test user's name lands in the policy prompt's persona table and on the fake IdP's
 # sign-in page. A validation bound like repo_auth_settings.ROLE_DISPLAY_NAME_MAX_CHARS, not an
 # operator knob.
@@ -475,7 +475,7 @@ def _demo_table_and_tags(catalog: Any, n: Any, table: Any) -> None:
 def _demo_linear_patterns() -> None:
     """The email and slug checks: same verdicts as before, and linear on the inputs that made the old
     patterns quadratic (each would take minutes here)."""
-    assert _EMAIL_RE.match("a.b@x.example.com") and _EMAIL_RE.match("a@b.co")
+    assert _EMAIL_RE.match("a.b@x.example.com") and _EMAIL_RE.match("a@b.example")
     assert not any(_EMAIL_RE.match(e) for e in ("a@b", "a@.b", "a@b..c", "a@b.c.", "a b@c.d", "a@b@c.d"))
     assert not _EMAIL_RE.match("!@!." + "!." * 50_000)
     assert _is_slug("ada") and _is_slug("ada-2") and _is_slug("a-b-c9")
