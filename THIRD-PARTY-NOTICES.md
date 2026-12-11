@@ -422,7 +422,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | @types/mdast | 3.0.15 | MIT |
 | @types/mdast | 4.0.4 | MIT |
 | @types/ms | 2.1.0 | MIT |
-| @types/node | 22.20.5 | MIT |
+| @types/node | 22.20.7 | MIT |
 | @types/prop-types | 15.7.15 | MIT |
 | @types/qs | 6.15.1 | MIT |
 | @types/range-parser | 1.2.7 | MIT |
