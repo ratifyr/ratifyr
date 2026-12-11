@@ -5,3 +5,23 @@
 id = "GHSA-mrhx-c7xc-m3w5"
 ignoreUntil = 2027-02-19T00:00:00Z
 reason = "zod 3.x (CVE-2023-54404): the fix needs zod 4.6.6 or later and CopilotKit still requires zod ^3.25. Vendor-blocked, listed in SECURITY.md; re-checked at every release."
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4403"
+ignoreUntil = 2027-01-10T00:00:00Z
+reason = "orjson 3.13.0 (CVE-2026-111182, CVE-2026-111186, CVE-2026-111189, CVE-2026-120506; disclosed unpatched by Trail of Bits on 2026-12-10, https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/): no fixed orjson release exists, and langsmith and langgraph-sdk require orjson. Vendor-blocked, listed in SECURITY.md; Renovate's vulnerability alerts bump orjson the day a fix ships. Short expiry on purpose."
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4404"
+ignoreUntil = 2027-01-10T00:00:00Z
+reason = "orjson 3.13.0 (CVE-2026-111182, CVE-2026-111186, CVE-2026-111189, CVE-2026-120506; disclosed unpatched by Trail of Bits on 2026-12-10, https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/): no fixed orjson release exists, and langsmith and langgraph-sdk require orjson. Vendor-blocked, listed in SECURITY.md; Renovate's vulnerability alerts bump orjson the day a fix ships. Short expiry on purpose."
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4405"
+ignoreUntil = 2027-01-10T00:00:00Z
+reason = "orjson 3.13.0 (CVE-2026-111182, CVE-2026-111186, CVE-2026-111189, CVE-2026-120506; disclosed unpatched by Trail of Bits on 2026-12-10, https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/): no fixed orjson release exists, and langsmith and langgraph-sdk require orjson. Vendor-blocked, listed in SECURITY.md; Renovate's vulnerability alerts bump orjson the day a fix ships. Short expiry on purpose."
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4406"
+ignoreUntil = 2027-01-10T00:00:00Z
+reason = "orjson 3.13.0 (CVE-2026-111182, CVE-2026-111186, CVE-2026-111189, CVE-2026-120506; disclosed unpatched by Trail of Bits on 2026-12-10, https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/): no fixed orjson release exists, and langsmith and langgraph-sdk require orjson. Vendor-blocked, listed in SECURITY.md; Renovate's vulnerability alerts bump orjson the day a fix ships. Short expiry on purpose."

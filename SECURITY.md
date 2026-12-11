@@ -107,6 +107,9 @@ finding stays visible in every scan, Code Health score and Metrics Report; it is
 The exception names the blocking package and an expiry, and the first release after the vendor
 allows the fix carries it. Example: zod 3.x (GHSA-mrhx-c7xc-m3w5, CVE-2023-54404). The fix needs
 zod 4.6.6 or later, and CopilotKit still requires zod ^3.25.
+Since 2026-12-10 also orjson 3.13.0 (CVE-2026-111182, CVE-2026-111186, CVE-2026-111189,
+CVE-2026-120506, disclosed unpatched): no fixed orjson release exists yet, and langsmith and
+langgraph-sdk require orjson; ratifyr's own code never calls it. Expiry 2027-01-10.
 
 ## Verifying images
 
