@@ -9,7 +9,7 @@
   "internalChecksFilter": "strict",
   "labels": ["dependencies"],
   "automergeType": "pr",
-  "platformAutomerge": false,
+  "platformAutomerge": true,
   "gitIgnoredAuthors": ["41898282+github-actions[bot]@users.noreply.github.com"],
   "vulnerabilityAlerts": {
     "description": "Fixes for Dependabot alerts: opened at once (Renovate skips the schedule and the cool-off for these) and merged once the required checks are green.",
