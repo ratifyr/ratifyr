@@ -134,11 +134,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 |---|---|---|
 | @0no-co/graphql.web | 1.3.4 | MIT |
 | @a2ui/web_core | 0.15.0 | Apache-2.0 |
-| @ag-ui/a2ui-middleware | 0.0.10 | MIT |
 | @ag-ui/a2ui-middleware | 0.0.16 | MIT |
-| @ag-ui/a2ui-middleware | 0.0.16 | MIT |
-| @ag-ui/a2ui-toolkit | 0.0.4 | MIT |
-| @ag-ui/a2ui-toolkit | 0.0.5 | MIT |
 | @ag-ui/a2ui-toolkit | 0.0.5 | MIT |
 | @ag-ui/client | 1.0.2 | MIT |
 | @ag-ui/client | 1.0.2 | MIT |
