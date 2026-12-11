@@ -1,9 +1,9 @@
 # Per-session dev-tool sandbox (architecture plan Section C).
 #
-# BASE_IMAGE is ratifyr/images' `toolchain` (Ubuntu 24.04): the two newest GA majors of .NET, Node.js
+# BASE_IMAGE is ratifyr/images' `toolchain` (Ubuntu 26.04): the two newest GA majors of .NET, Node.js
 # and Python baked root-owned and read-only (.NET in /opt/dotnet with dotnet-ef in /opt/dotnet-tools,
 # Node as mise system installs with /usr/local/bin/node the newest, CPython as uv-managed installs with
-# /usr/local/bin/python3.<minor>; `python3` is Ubuntu's 3.12, which the platform's scripts and the
+# /usr/local/bin/python3.<minor>; `python3` is Ubuntu's 3.14, which the platform's scripts and the
 # Python scanners below use), plus uv, mise, gh, git, build-essential and the libraries a headless
 # Chromium needs. This file adds the scanners, the agent CLIs, the hooks and the agent boundary.
 # Pinned by digest, never a tag. RELEASE ITEM: the all-zero digest below is a placeholder until
@@ -937,7 +937,7 @@ RUN set -eux; \
 # (observed live: one new <defunct> zombie roughly every ~30s, matching the host's own polling
 # loop -- harmless at that scale, but unbounded over a long-running session). Exact version pinned
 # like every other apt package in this file; confirmed against this exact base image
-# (mcr.microsoft.com/dotnet/sdk:10.0, Ubuntu 24.04 "noble") via `apt-cache policy tini`, universe
+# (ratifyr/images' toolchain, Ubuntu 26.04 "resolute") via `apt-cache policy tini`, universe
 # component, already enabled by default -- no new apt source needed.
 # sudo and iptables ride the same layer (Auth Phase 3a, pinned the same way):
 #   - sudo: how vscode reaches the agent launcher -- sudoers.d/aidw is the ONLY grant (installed
@@ -950,8 +950,8 @@ RUN set -eux; \
 #     NET_ADMIN.
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends tini=0.19.0-1 sudo=1.9.15p5-3ubuntu5.24.04.4 \
-        iptables=1.8.10-3ubuntu2; \
+    apt-get install -y --no-install-recommends tini=0.19.0-6 sudo=1.9.17p2-1ubuntu3.2 \
+        iptables=1.8.11-2ubuntu3; \
     rm -rf /var/lib/apt/lists/*; \
     gpasswd -M '' sudo; \
     test -z "$(getent group sudo admin | cut -d: -f4 | tr -d '\n')"; \

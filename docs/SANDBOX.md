@@ -100,7 +100,7 @@ The mechanism, per runtime (`bootstrap.sh` runs it as the agent after the clone)
   session's `/opt/aidw/tools/mise` and dies with it. Global npm packages live in `/usr/lib/node_modules`
   (prefix `/usr`), outside either Node.
 - **Python**: uv-managed CPythons at `/usr/local/bin/python3.<minor>` (`python` is the newest);
-  `python3` stays Ubuntu's 3.12, which the platform's scripts and the Python scanners use. A
+  `python3` stays Ubuntu's 3.14, which the platform's scripts and the Python scanners use. A
   `.python-version` or `requires-python` that no baked interpreter satisfies is installed by
   `uv python install` into the session's `/opt/aidw/tools/python`, with `python3.<minor>` on `PATH`.
   There is no system `pip`: use a virtual environment (`python -m venv`) or uv.

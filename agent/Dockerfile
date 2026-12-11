@@ -1,5 +1,5 @@
 # Agent image: the FastAPI/LangGraph service on ratifyr's chiselled base-python (no shell, no package
-# manager, non-root uid 10001). Builder stages run on ubuntu:24.04, the release the base is cut from.
+# manager, non-root uid 10001). Builder stages run on ubuntu:26.04, the release the base is cut from.
 
 # The base, pinned by digest. No registry holds it yet (ratifyr/images publishes it): build with
 # --build-arg BASE_PYTHON=<local name>@sha256:<id>. The all-zero default can never be pulled, so a build
@@ -71,9 +71,9 @@ ENV NEXT_TELEMETRY_DISABLED=1 \
     STRIPE_CLI_TELEMETRY_OPTOUT=1 \
     K6_NO_USAGE_REPORT=true
 
-# Builder stages: ubuntu:24.04 with the libraries base-python's CPython links, so the venv is built
+# Builder stages: ubuntu:26.04 with the libraries base-python's CPython links, so the venv is built
 # against the exact interpreter the runtime carries.
-FROM ubuntu:24.04@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451412543289 AS build
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS build
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # Vendor telemetry and update checks off (telemetry-optouts.env; scripts/check-telemetry-env.mjs)
 ENV NEXT_TELEMETRY_DISABLED=1 \
@@ -141,7 +141,7 @@ FROM build AS driver
 # Ubuntu images tell dpkg to skip /usr/share/doc; the driver's EULA lives there.
 # Builder stage on a digest-pinned base: nothing it installs reaches the runtime image.
 # hadolint ignore=DL3008
-RUN rm -f /etc/dpkg/dpkg.cfg.d/excludes     && curl -fsSL -o /tmp/ms.deb https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb     && dpkg -i /tmp/ms.deb && rm /tmp/ms.deb     && apt-get update && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18     && rm -rf /var/lib/apt/lists/*
+RUN rm -f /etc/dpkg/dpkg.cfg.d/excludes     && curl -fsSL -o /tmp/ms.deb https://packages.microsoft.com/config/ubuntu/26.04/packages-microsoft-prod.deb     && dpkg -i /tmp/ms.deb && rm /tmp/ms.deb     && apt-get update && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18     && rm -rf /var/lib/apt/lists/*
 # The driver, its registration and a dpkg status.d entry so scanners see the package; its EULA doubles
 # as the copyright file. The static docker CLI below ships no license file: Apache-2.0 LICENSE and
 # NOTICE from docker/cli at the copied binary's version, checked by sha256.

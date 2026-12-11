@@ -5,7 +5,7 @@ The ratifyr frontend image, published by Bancroftway Systems. ratifyr's own code
 under its own license.
 
 - **Base.** ratifyr's base-node image (ratifyr/images, MIT; its license is listed below as
-  `ratifyr-images`): files from Ubuntu 24.04 packages, cut into slices with Canonical's chisel and
+  `ratifyr-images`): files from Ubuntu 26.04 packages, cut into slices with Canonical's chisel and
   redistributed unmodified, each package's copyright and license terms kept in full at
   `/usr/share/doc/<package>/copyright`; Node.js, whose license is under `/licenses/node/`.
 - **npm packages.** The Next.js standalone server carries only the production packages its build traced

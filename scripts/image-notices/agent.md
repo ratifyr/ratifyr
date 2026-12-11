@@ -5,7 +5,7 @@ license in `/licenses/LICENSE` (the Business Source License 1.1), which grants n
 each stays under its own license.
 
 - **Base.** ratifyr's base-python image (ratifyr/images, MIT; its license is listed below as
-  `ratifyr-images`): files from Ubuntu 24.04 packages, cut into slices with Canonical's chisel and
+  `ratifyr-images`): files from Ubuntu 26.04 packages, cut into slices with Canonical's chisel and
   redistributed unmodified, each package's copyright and license terms kept in full at
   `/usr/share/doc/<package>/copyright`; CPython, whose license is under `/licenses/python/`.
 - **Microsoft ODBC Driver 18 for SQL Server** (`msodbcsql18`) is redistributed under its EULA, section 2

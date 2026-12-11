@@ -110,7 +110,7 @@ Redistributed unmodified; the data aggregates sources under their own licences â
 
 ## Base image and OS packages
 
-ratifyr/images' `toolchain` (`BASE_IMAGE`, MIT, Ubuntu 24.04): the .NET SDKs (MIT, Microsoft's
+ratifyr/images' `toolchain` (`BASE_IMAGE`, MIT, Ubuntu 26.04): the .NET SDKs (MIT, Microsoft's
 tarballs unmodified), Node.js (MIT), CPython (PSF-2.0), uv, mise, gh (MIT) and dotnet-ef (MIT),
 each pinned by checksum in that repo's `tools.lock.json`. Their licence texts and the image's
 generated `THIRD-PARTY-NOTICES.md` are in `/licenses/`. The Ubuntu packages (git GPL-2.0,
