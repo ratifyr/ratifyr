@@ -48,6 +48,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import threading
 import time
 from unittest.mock import patch
@@ -83,6 +84,10 @@ _beating: dict[str, list[Any]] = {}
 
 _HEARTBEAT_DIR = Path(__file__).resolve().parents[1] / "data" / "run_active"
 _BEAT_INTERVAL = 8  # seconds between touches
+# A session id names a file in _HEARTBEAT_DIR and a glob there, so only these characters ever reach
+# either (CodeQL py/path-injection): no separator, no `..`, no glob syntax, no `.` (the name's own
+# field separator). Session and thread ids are UUIDs.
+_MARKER_KEY_RE = re.compile(r"[a-z0-9_-]{1,128}")
 _STALE_AFTER = 25  # seconds -- ~3 missed beats of margin before a marker reads as dead
 
 # F1: pids a foreign beat names that were last seen alive -> when (monotonic), reused for one beat
@@ -177,6 +182,8 @@ def driven_elsewhere(session_id: str) -> bool:
     (sandbox/), and the resume-time cleanups (reattach's stop of leftover CLI turns, intake's
     set-aside of uncommitted work)."""
     key = session_id.lower()
+    if not _MARKER_KEY_RE.fullmatch(key):
+        return False  # no heartbeat file can carry this name (heartbeat() refuses it)
     own = _beating.get(key)
     mine = own[3] if own else None
     for marker in _HEARTBEAT_DIR.glob(f"{key}.*"):
@@ -375,6 +382,8 @@ async def heartbeat(session_id: str) -> AsyncIterator[None]:
     seniority, until the last one exits. A daemon thread touches the file (_beat).
     """
     key = session_id.lower()
+    if not _MARKER_KEY_RE.fullmatch(key):
+        raise ValueError(f"not a session id: {session_id!r}")
     held = _beating.get(key)
     if held is None:
         _HEARTBEAT_DIR.mkdir(parents=True, exist_ok=True)
@@ -642,7 +651,11 @@ def _demo() -> None:
 
             async def _uses_heartbeat() -> None:
                 """Case: the beat file is named after its rank and pid, stays fresh while held, and survives a
-                nested beat's exit with its seniority."""
+                nested beat's exit with its seniority. A path- or glob-shaped id never names a file."""
+                with contextlib.suppress(ValueError):
+                    async with heartbeat("../escape"):
+                        raise AssertionError("heartbeat() must refuse a path-shaped session id")
+                assert not driven_elsewhere("../*") and not driven_elsewhere("*")
                 async with heartbeat("live-check"):
                     own, rank = _beating["live-check"][2], _beating["live-check"][3]
                     assert own.name == f"live-check.{rank[0]}.{os.getpid()}.beat", own.name

@@ -137,9 +137,9 @@ _SEMANTIC_COLORS = (("success", ("success",)), ("warning", ("warning",)),
 
 _BRAND_HEADING_RE = re.compile(r"^##[ \t]+Brand Assets[ \t]*$", re.IGNORECASE | re.MULTILINE)
 _NEXT_H2_RE = re.compile(r"^## ", re.MULTILINE)
-_ASSET_REF_RE = re.compile(r"(!?)\[([^\]]*)\]\(\s*([^)\s]*)\s*\)")
-_ASSET_REF_OPEN_RE = re.compile(r"!?\[([^\]\n]*)\]\(")  # what starts a link, whether or not the rest parses
-_ASSET_REF_TAIL_RE = re.compile(r"[^\s\[]*\)")  # a `)` still to come: the URL held one, and the match ended early
+# Linear on any input (CodeQL py/polynomial-redos): a label holds no `[`, and an empty URL leaves one `\s*`.
+_ASSET_REF_RE = re.compile(r"(!?)\[([^\[\]]*)\]\((?:\s*([^)\s]+))?\s*\)")
+_ASSET_REF_OPEN_RE = re.compile(r"!?\[([^\[\]\n]*)\]\(")  # what starts a link, whether or not the rest parses
 _DARK_MODE_RE = re.compile(r"\bdark[ -]?(?:colou?r[ -]?)?(?:mode|theme|scheme|variant)s?\b|prefers-color-scheme", re.IGNORECASE)
 _FONT_LABEL_RE = re.compile(
     r'font:\s*"([^"]+)"(?:\s+(\d+)(?:\s+(\d+))?)?(?:\s+(normal|italic))?', re.IGNORECASE)
@@ -297,6 +297,16 @@ def _brand_asset(bang: bool, lab: str, url: str, doc: DesignDoc) -> BrandAsset |
     return None
 
 
+def _url_runs_on(text: str, pos: int) -> bool:
+    """A `)` still to come at `pos` before any whitespace or `[`: the URL held one, and the link match ended early."""
+    for ch in text[pos:]:
+        if ch == ")":
+            return True
+        if ch.isspace() or ch == "[":
+            return False
+    return False
+
+
 def _parse_brand_assets(body: str, doc: DesignDoc) -> None:
     """Reads the Brand Assets section's logo, favicon and font links into the doc, recording malformed labels as
     errors and unreadable links as warnings."""
@@ -316,10 +326,10 @@ def _parse_brand_assets(body: str, doc: DesignDoc) -> None:
     seen: set[str] = set()
     for ref in _ASSET_REF_RE.finditer(section):
         bang, label, url = ref.groups()
-        if _ASSET_REF_TAIL_RE.match(section, ref.end()):
+        if _url_runs_on(section, ref.end()):
             unread(label)
             continue
-        asset = _brand_asset(bool(bang), label.strip(), url, doc)
+        asset = _brand_asset(bool(bang), label.strip(), url or "", doc)
         if asset is None:
             continue
         _lint_asset_url(asset, doc)
@@ -1171,6 +1181,18 @@ def _demo_design_model() -> None:
     _demo_design_control_chars(has)
 
 
+def _demo_linear_asset_refs() -> None:
+    """The brand-asset link patterns stay linear on the inputs CodeQL named (many `[` or `[\\`, `[](`
+    then spaces, many `!`), and still read a link with and without a URL."""
+    for evil in ("[" * 50_000, "[\\" * 50_000, "[](" + " " * 50_000, "!" * 50_000):
+        list(_ASSET_REF_RE.finditer(evil))
+        list(_ASSET_REF_OPEN_RE.finditer(evil))
+        assert not _url_runs_on(evil, 0)
+    assert [m.groups() for m in _ASSET_REF_RE.finditer("![logo]( https://x/a.svg ) [font](  )")] == [
+        ("!", "logo", "https://x/a.svg"), ("", "font", None)]
+    assert _url_runs_on("x)y", 0) and not _url_runs_on("x y)", 0) and not _url_runs_on("x[)", 0)
+
+
 def _demo() -> None:
     """Offline self-check: no live DB in this environment (same limitation as org_settings.py's own
     self-check), so this exercises the pure frontmatter parser only. The MERGE/SELECT SQL and the
@@ -1211,6 +1233,7 @@ description: seed
     assert extract_color_tokens(invalid_yaml) is None, "malformed YAML must not raise"
 
     _demo_design_model()
+    _demo_linear_asset_refs()
     _demo_run_snapshot()
 
     print("repo_design_settings self-check: ok (frontmatter parser + DESIGN.md model, no live DB in this environment)")

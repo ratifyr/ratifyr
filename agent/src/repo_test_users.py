@@ -25,7 +25,8 @@ logger = logging.getLogger(__name__)
 # thread_id -> [user dict]. Same restart caveat as repo_auth_settings.
 _THREAD_USERS: dict[str, list[dict[str, Any]]] = {}
 
-_EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+\Z")
+# The domain is dot-separated labels with no empty one; written so no split is ambiguous (CodeQL py/polynomial-redos).
+_EMAIL_RE = re.compile(r"[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+\Z")
 # Ruling R58: a test user's name lands in the policy prompt's persona table and on the fake IdP's
 # sign-in page. A validation bound like repo_auth_settings.ROLE_DISPLAY_NAME_MAX_CHARS, not an
 # operator knob.
@@ -127,7 +128,12 @@ async def set_users(owner: str, repo: str, users: list[dict[str, Any]], updated_
         )
 
 
-_SLUG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+_SLUG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
+
+
+def _is_slug(s: str) -> bool:
+    """Lowercase ASCII letters and digits in `-`-joined runs, none empty: no leading, trailing or doubled `-`."""
+    return all(run and set(run) <= _SLUG_CHARS for run in s.split("-"))
 
 
 def _slug_base(text: str) -> str:
@@ -157,7 +163,7 @@ def assign_slugs(users: list[dict[str, Any]]) -> list[dict[str, Any]]:
     kept: list[str | None] = []
     for u in users:
         slug = u.get("slug")
-        ok = isinstance(slug, str) and bool(_SLUG_RE.match(slug)) and slug not in seen
+        ok = isinstance(slug, str) and _is_slug(slug) and slug not in seen
         if ok:
             seen.add(slug)
         kept.append(slug if ok else None)
@@ -272,7 +278,7 @@ def render_table(personas: list[dict[str, Any]]) -> str:
     """Markdown table of the effective personas (effective_personas) for the sign-in policy prompt's
     persona table, with each one's exact test tag so the model never derives a slug.
     Every other cell is user-entered text, so each goes through _cell (R58): one row per persona,
-    always. The tag is printed as is: _SLUG_RE allows only [a-z0-9-]."""
+    always. The tag is printed as is: _is_slug allows only [a-z0-9-]."""
     if not personas:
         return "(none declared)"
     lines = ["| Name | Email | Roles | Test tag |", "|---|---|---|---|"]
@@ -466,8 +472,20 @@ def _demo_table_and_tags(catalog: Any, n: Any, table: Any) -> None:
     print("repo_test_users self-check: ok")
 
 
+def _demo_linear_patterns() -> None:
+    """The email and slug checks: same verdicts as before, and linear on the inputs that made the old
+    patterns quadratic (each would take minutes here)."""
+    assert _EMAIL_RE.match("a.b@x.example.com") and _EMAIL_RE.match("a@b.co")
+    assert not any(_EMAIL_RE.match(e) for e in ("a@b", "a@.b", "a@b..c", "a@b.c.", "a b@c.d", "a@b@c.d"))
+    assert not _EMAIL_RE.match("!@!." + "!." * 50_000)
+    assert _is_slug("ada") and _is_slug("ada-2") and _is_slug("a-b-c9")
+    assert not any(_is_slug(s) for s in ("", "-a", "a-", "a--b", "Ada", "a_b", "a.b", "\u0131"))
+    assert not _is_slug("0" * 100_000 + "!")
+
+
 def _demo() -> None:
     """`cd agent && uv run python -m src.repo_test_users`."""
+    _demo_linear_patterns()
     catalog, n = _demo_validation()
     table = _demo_effective_personas(catalog)
     _demo_table_and_tags(catalog, n, table)

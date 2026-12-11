@@ -86,7 +86,7 @@ for (const c of UNPARSEABLE) {
     const r = runHook(c);
     assertEndsWithFinalJsonOnce(r);
     for (const path of c.broken) {
-      assert.match(r.stderr, new RegExp(`${path.replace(/[.]/g, "\\.")} is not valid JSON: .*line \\d+ column \\d+`), r.stderr);
+      assert.match(r.stderr, new RegExp(`${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} is not valid JSON: .*line \\d+ column \\d+`), r.stderr);
       assert.ok(!r.log.includes(path), `a malformed model-written file is a block, not a fail-open: ${r.log}`);
     }
     // Nothing else is reported: no downstream symptom of reading the file as empty.
