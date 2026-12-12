@@ -1152,7 +1152,7 @@ RUN --mount=type=cache,id=aidw-claude-build,target=/var/cache/aidw-claude,sharin
 #     hex characters before `sha256sum -c --strict` sees it: without --strict, a malformed line is
 #     skipped and the check still passes on the other one.
 # renovate: datasource=github-releases depName=zaproxy/zaproxy extractVersion=^v(?<version>.+)$
-ARG ZAP_VERSION=2.17.0
+ARG ZAP_VERSION=2.17.1
 ARG ZAP_SHA256=efe799aaa3627db683b43f00c9c210aea0b75c00cc8f0a0f0434d12bb3ddde5a
 ARG ZAP_JRE_MAJOR=21
 # renovate: datasource=java-version depName=java-jre
