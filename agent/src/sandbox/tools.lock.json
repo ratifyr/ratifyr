@@ -25,7 +25,7 @@
   },
   "copilot": {
     "package": "@github/copilot",
-    "version": "1.0.119",
+    "version": "1.0.121",
     "license": "GitHub Copilot CLI License; section 2 grants redistribution, so baked with LICENSE.md",
     "sha256": {
       "x64": "196e9265e0cc37308c99b9286244833bdc82db572284595b2ff08969fa745fce",
