@@ -4208,41 +4208,13 @@ async def run_repo_scan(
         ]
     async with contextlib.AsyncExitStack() as stack:
         box_error = ""
-        if box is None and any(spec.name in BOX_TOOLS for spec in selected):
-            try:
-                box = await stack.enter_async_context(scan_box.open_box(
-                    provider, thread_id, source=root or "live",
-                    # ponytail: every tool's limit end to end, as if none ran at the same time; the box is
-                    # removed when the scan ends, this only bounds one a crashed agent leaves behind.
-                    lifetime_seconds=int(workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS) * (len(selected) + 2),
-                ))
-            except Exception as exc:  # noqa: BLE001 -- a scan degrades, never raises (see docstring)
-                logger.warning("repo_scan: no scan box for thread %s: %s", thread_id, exc)
-                box_error = f"the scan box did not start: {exc}"
+        if box is None:
+            box, box_error = await _open_scan_box(stack, provider, thread_id, selected, root)
         if any(spec.name not in BOX_TOOLS for spec in selected):
             await _prepare_output_dirs(provider, thread_id, root)
         findings, fragments, tool_runs = await _run_tools(provider, thread_id, selected, root, box, box_error)
-
-        if root is not None:
-            # checkov reports `/infra/main.tf` relative to --directory; repo-relative has no leading `/`.
-            findings = [replace(f, file=f.file.lstrip("/")) if f.file.startswith("/") else f for f in findings]
-        from .code_health import platform_written_paths  # local: code_health imports this module
-
-        findings = drop_platform_written(findings, platform_written_paths())
-        # Drop licence findings for optional native packages the lockfile itself says cannot install on
-        # this target. See uninstallable_lock_packages: without this, a counter app with no image code
-        # reported LGPL obligations from `@img/sharp-win32-arm64` on a linux/x64 container. Read where
-        # the tree is: the box's copy when there is one (code_health removes the extraction once copied).
-        dropped_platform_licences, direct_dependencies = await _drop_uninstallable_licences(
-            box or provider, thread_id, findings, root=scan_box.TREE if box is not None else root
-        )
-        if dropped_platform_licences:
-            findings = dropped_platform_licences
-        # The full SBOM, read before the box goes (syft is a box tool).
-        sbom_raw = (
-            await _read_output(box, thread_id, "agent-work/sbom.json", scan_box.TREE)
-            if box is not None and any(run["name"] == "syft" and run["status"] == "ok" for run in tool_runs) else None
-        )
+        findings, direct_dependencies, sbom_raw = await _settle_findings(
+            provider, thread_id, findings, tool_runs, root, box)
 
     eval_result = await _eval_layer(provider, thread_id, browser_outcomes) if include_eval else {}
 
@@ -4268,6 +4240,53 @@ async def run_repo_scan(
 
     await _persist_scan_artifacts(provider, thread_id, report, sbom_raw, report_path)
     return report
+
+
+async def _open_scan_box(
+    stack: contextlib.AsyncExitStack, provider: Any, thread_id: str, selected: list[ToolSpec], root: str | None,
+) -> tuple[Any, str]:
+    """The scan box for this scan's box tools, entered on `stack`, on the extraction at `root` or the live
+    tree: (box, ""), (None, why it did not start), or (None, "") when no box tool is selected."""
+    from .sandbox import scan_box
+
+    if not any(spec.name in BOX_TOOLS for spec in selected):
+        return None, ""
+    try:
+        return await stack.enter_async_context(scan_box.open_box(
+            provider, thread_id, source=root or "live",
+            # ponytail: every tool's limit end to end, as if none ran at the same time; the box is
+            # removed when the scan ends, this only bounds one a crashed agent leaves behind.
+            lifetime_seconds=int(workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS) * (len(selected) + 2),
+        )), ""
+    except Exception as exc:  # noqa: BLE001 -- a scan degrades, never raises (run_repo_scan's docstring)
+        logger.warning("repo_scan: no scan box for thread %s: %s", thread_id, exc)
+        return None, f"the scan box did not start: {exc}"
+
+
+async def _settle_findings(
+    provider: Any, thread_id: str, findings: list[Finding], tool_runs: list[dict[str, Any]], root: str | None,
+    box: Any,
+) -> tuple[list[Finding], Any, str | None]:
+    """The scan's findings made final, and what must be read before the box goes: (findings, the direct
+    dependencies, the SBOM's raw JSON or None). Read where the tree is: the box's copy when there is one
+    (code_health removes the extraction once copied)."""
+    from .code_health import platform_written_paths  # local: code_health imports this module
+    from .sandbox import scan_box
+
+    if root is not None:
+        # checkov reports `/infra/main.tf` relative to --directory; repo-relative has no leading `/`.
+        findings = [replace(f, file=f.file.lstrip("/")) if f.file.startswith("/") else f for f in findings]
+    findings = drop_platform_written(findings, platform_written_paths())
+    # Drop licence findings for optional native packages the lockfile itself says cannot install on
+    # this target. See uninstallable_lock_packages: without this, a counter app with no image code
+    # reported LGPL obligations from `@img/sharp-win32-arm64` on a linux/x64 container.
+    tree, tree_root = (box, scan_box.TREE) if box is not None else (provider, root)
+    dropped_platform_licences, direct_dependencies = await _drop_uninstallable_licences(
+        tree, thread_id, findings, root=tree_root)
+    # The full SBOM (syft is a box tool), only when syft ran this time.
+    syft_ok = any(run["name"] == "syft" and run["status"] == "ok" for run in tool_runs)
+    sbom_raw = await _read_output(box, thread_id, "agent-work/sbom.json", scan_box.TREE) if box is not None and syft_ok else None
+    return dropped_platform_licences or findings, direct_dependencies, sbom_raw
 
 
 async def _prepare_output_dirs(provider: Any, thread_id: str, root: str | None) -> None:
@@ -6729,7 +6748,9 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
                 assert not [c for c in _fake.commands if "agent-work" in c or "--version" in c], _fake.commands
                 assert {_box.who[c] for c in _tool_runs} == {"agent:verify"}
                 _versions = [c for c in _box.commands if "--version" in c]
-                assert _versions and all(_box.who[c] == "platform" and "cd / && " in c for c in _versions), _versions
+                assert _versions, _box.commands
+                assert {_box.who[c] for c in _versions} == {"platform"}, _versions
+                assert all("cd / && " in c for c in _versions), _versions
                 assert {_box.who[c] for c in _box.commands if c.startswith("cat ")} == {"agent:verify"}, "reads as the agent (R5)"
                 assert {_box.who[c] for c in _box.commands if c.startswith("rm -f -- ")} == {"agent"}
                 assert _fake.who["git rev-parse HEAD 2>/dev/null"] == "platform"
@@ -6744,7 +6765,8 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
                 with _patch.object(scan_box, "open_box", _no_box):
                     _failed = await run_repo_scan(_here, "t", tools=["checkov", "wcag-contrast"])
                 _status = {t["name"]: (t["status"], t["notes"]) for t in _failed.tools}
-                assert _status["checkov"][0] == "failed" and "no such image" in _status["checkov"][1], _status
+                assert _status["checkov"][0] == "failed", _status
+                assert "no such image" in _status["checkov"][1], _status
                 assert "checkov" in _failed.summary()["degraded"], _status
                 assert any("wcag-contrast.json" in c for c in _here.commands), "the sandbox's own tools still run"
 

@@ -232,7 +232,7 @@ async def _start(image: str, pull: str, tag: str, volume: str | None, lifetime_s
     )
     box = ScanBox(container_id=out.strip(), workdir=TREE if volume is not None else "/")
     if volume is not None:
-        check = await box.exec_in_sandbox("", f"cat {MOUNT}/{_MARKER} && mkdir -p agent-work/jscpd")
+        check = await box.exec_in_sandbox("", f"cat {MOUNT}/{_MARKER} && mkdir -p agent-work/jscpd", runs_as="box")
         if not check.ok or check.stdout.strip().splitlines()[:1] != [tag]:
             await _quietly("removing the box", lambda: _docker("rm", "-f", box.container_id, what="removing the box"))
             raise RuntimeError(f"scan box: the volume does not hold this scan's snapshot: {check.stdout or check.stderr}")
@@ -357,46 +357,66 @@ def _demo_harness(marker: str | None = None) -> tuple[Any, list[tuple[str, ...]]
     return _Sandbox(), sent, execs, run
 
 
-def _demo() -> None:
-    """Offline self-check (`cd agent && uv run python -m src.sandbox.scan_box`): the live and commit
-    snapshots, the isolated filler and box, the marker check, the probe box, teardown on every path, the
-    leftover prune and the image setting."""
-    from unittest.mock import patch
+def _isolated(args: tuple[str, ...]) -> bool:
+    """Whether a recorded `docker run` carries every isolation flag and a read-only root filesystem."""
+    return set(_ISOLATION) <= set(args) and "--read-only" in args
 
+
+def _demo_live() -> None:
+    """A live-tree box: the agent's snapshot, the isolated filler and box, teardown and the leftover prune."""
     _, sent, execs, run = _demo_harness()
     box, exec_args = run("live")
     # The live snapshot: the committable files, written by the agent inside the repo's ignored agent-work/.
     (who, snap), (rm_who, rm) = execs
-    assert who == "agent:verify" and "git ls-files -co --exclude-standard -z" in snap and "s,^,tree/,S" in snap, snap
+    assert who == "agent:verify", who
+    assert "git ls-files -co --exclude-standard -z" in snap and "s,^,tree/,S" in snap, snap
     assert rm_who == "agent" and rm.startswith("rm -f -- /workspace/repo/agent-work/scan-"), rm
     # Copy-out: docker cp of that file from this session's sandbox into an isolated root filler.
-    src = next(a for a in sent if a[0] == "pipe-src")
-    dst = next(a for a in sent if a[0] == "pipe-dst")
-    assert src[1:3] == ("cp", f"{local_docker._CONTAINER_NAME_PREFIX}t1:{snap.rsplit(' ', 1)[1]}") and src[3] == "-", src
-    for side in (dst, next(a for a in sent if a[0] == "run" and "-i" in a and a is not dst)):
-        assert all(flag in side for flag in _ISOLATION) and "--read-only" in side, side
-        assert side[side.index("--user") + 1] == "0", side
-    # The box: isolated, read-only, its own uid, the tree read-only at MOUNT, a tmpfs for output, scan data.
+    calls = {a[0]: a for a in sent if a[0] in ("pipe-src", "pipe-dst")}
+    src, dst = calls["pipe-src"], calls["pipe-dst"]
+    assert src[1:] == ("cp", f"{local_docker._CONTAINER_NAME_PREFIX}t1:{snap.rsplit(' ', 1)[1]}", "-"), src
+    rules = [a for a in sent if a[:2] == ("run", "-i")]
+    for side in (dst, *rules):
+        assert _isolated(side) and side[side.index("--user") + 1] == "0", side
+    _demo_live_box(sent, box, exec_args)
+
+
+def _demo_live_box(sent: list[tuple[str, ...]], box: ScanBox, exec_args: tuple[str, ...]) -> None:
+    """The live run's box: isolated, read-only, its own uid, the tree read-only at MOUNT, a tmpfs for output,
+    scan data; then teardown, and only a day-old leftover volume pruned."""
     start = next(a for a in sent if a[:2] == ("run", "-d"))
     volume = next(a for a in sent if a[:2] == ("volume", "create"))[-1]
-    assert all(flag in start for flag in _ISOLATION) and "--read-only" in start and LABEL in start, start
+    assert _isolated(start) and LABEL in start, start
     assert start[start.index("--user") + 1] == _SCAN_UID and f"{volume}:{MOUNT}:ro" in start, start
     assert f"{TREE}/agent-work:uid={_SCAN_UID},gid={_SCAN_UID},mode=0700" in start, start
     assert f"{scan_data.VOLUME_PREFIX}x:{scan_data.MOUNT}:ro" in start, start
     assert start[start.index("--entrypoint") + 1:] == ("/bin/sleep", DEFAULT_SCAN_IMAGE, "60"), start
-    assert box == ScanBox("cid", TREE) and exec_args == ("exec", "-w", TREE, "cid", "/bin/sh", "-c", "true"), exec_args
-    # Teardown: the box, then the volume; only a day-old leftover volume is pruned.
+    assert box == ScanBox("cid", TREE), box
+    assert exec_args == ("exec", "-w", TREE, "cid", "/bin/sh", "-c", "true"), exec_args
     assert sent[-2:] == [("rm", "-f", "cid"), ("volume", "rm", "-f", volume)], sent[-2:]
-    assert ("volume", "rm", f"{VOLUME_PREFIX}1000-aaaa") in sent and not any("bbbb" in a[-1] for a in sent if a[:2] == ("volume", "rm"))
-    # The snapshot reaches only tree/ and tree.full/ (each a real directory); agent-work is always fresh.
+    removed = [a[-1] for a in sent if a[:2] == ("volume", "rm")]
+    assert f"{VOLUME_PREFIX}1000-aaaa" in removed, removed
+    assert not [name for name in removed if "bbbb" in name], removed
+
+
+def _demo_fill_and_rules() -> None:
+    """The snapshot reaches only tree/ and tree.full/ (each a real directory), agent-work is always fresh,
+    and the rule pack rides into the volume as a tar of the agent's own copy."""
     staged = _FILL.split("; ")
-    assert "tar -x -C /v/.in" in _FILL and staged.index("rm -rf /v/.in") < staged.index(f"printf %s \"$2\" > /v/{_MARKER}")
-    assert '[ ! -L "/v/.in/$t" ]' in _FILL and "rm -rf /v/tree/agent-work" in _FILL and "tar -x -C /v " not in _FILL
-    # The rule pack rides into the volume as a tar of the agent's own copy.
+    assert "tar -x -C /v/.in" in _FILL, _FILL
+    assert staged.index("rm -rf /v/.in") < staged.index(f"printf %s \"$2\" > /v/{_MARKER}"), _FILL
+    assert '[ ! -L "/v/.in/$t" ]' in _FILL, _FILL
+    assert "rm -rf /v/tree/agent-work" in _FILL, _FILL
+    assert "tar -x -C /v " not in _FILL, _FILL
     with tarfile.open(fileobj=io.BytesIO(_rules_tar())) as tar:
         names = tar.getnames()
-    assert names and all(n.startswith("aidw-platform/") and n.endswith(".yaml") for n in names), names
+    assert names, names
+    assert [n for n in names if n.startswith("aidw-platform/") and n.endswith(".yaml")] == names, names
 
+
+def _demo_other_sources() -> None:
+    """A commit extraction, a probe box, and a volume that holds another scan's snapshot."""
+    _, sent, execs, run = _demo_harness()
     # A commit extraction: the platform tars it and its unfiltered twin as tree/ and tree.full/.
     run("/workspace/scratch/code-health/abc")
     (who, snap), (rm_who, _) = execs
@@ -415,6 +435,17 @@ def _demo() -> None:
     except RuntimeError as exc:
         assert "does not hold this scan's snapshot" in str(exc), exc
     assert sent[-2][:2] == ("rm", "-f") and sent[-1][:3] == ("volume", "rm", "-f"), sent[-2:]
+
+
+def _demo() -> None:
+    """Offline self-check (`cd agent && uv run python -m src.sandbox.scan_box`): the live and commit
+    snapshots, the isolated filler and box, the marker check, the probe box, teardown on every path, the
+    leftover prune and the image setting."""
+    from unittest.mock import patch
+
+    _demo_live()
+    _demo_fill_and_rules()
+    _demo_other_sources()
 
     # The image: the setting when set, else the pinned default -- the very digest CI's own codescan runs
     # (Renovate moves both in one PR; this holds them together on every PR).

@@ -1047,12 +1047,13 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.co
                 # right before the extraction (the platform's writes); its claim is held until the scan box
                 # holds its copy and the extraction is gone, then released -- and only then the scan runs.
                 assert box.commands.count("<blocking agent sweep, claim held>") == 1, box.commands
-                assert box.commands[0] == "<box on None>" and box.commands.index("<box removed>") < box.commands.index(
-                    "<blocking agent sweep, claim held>"), box.commands
+                assert box.commands[0] == "<box on None>", box.commands
+                assert box.commands.index("<box removed>") < box.commands.index("<blocking agent sweep, claim held>"), box.commands
                 order = [box.commands.index(c) for c in ("<blocking agent sweep, claim held>", f"<box on {EXTRACT_ROOT}/{sha}>",
                                                          "<claim released>", "<scan: every output read>")]
                 assert order[0] == next(i for i, c in enumerate(box.commands) if "python3 -I" in c) - 1, box.commands
-                assert order[0] > max(box.commands.index(p) for p in probes) and order == sorted(order), box.commands
+                assert order[0] > max(box.commands.index(p) for p in probes), box.commands
+                assert order == sorted(order), box.commands
                 assert box.commands[order[2] - 1].startswith(f"rm -rf -- {EXTRACT_ROOT}/{sha} "), "cleanup, then the release"
                 assert box.commands[-1] == "<box removed>", "the scan box goes once the scan is done"
                 print(f"code_health self-check: toolchain digest {first['digests']['toolchain'][:16]} from "
@@ -1113,7 +1114,8 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.co
                         raise AssertionError("a failed copy must raise")
                     except RuntimeError as exc:
                         assert "copying the snapshot out failed" in str(exc)
-                assert box.commands[-2].startswith(f"rm -rf -- {EXTRACT_ROOT}/{sha} ") and box.commands[-1] == "<claim released>", box.commands
+                assert box.commands[-2].startswith(f"rm -rf -- {EXTRACT_ROOT}/{sha} "), box.commands
+                assert box.commands[-1] == "<claim released>", box.commands
 
                 # First writer wins: a concurrent scan that stored this key between our miss and our put is
                 # what we return (put_section never overwrites), so both callers render one section.

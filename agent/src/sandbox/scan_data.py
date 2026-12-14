@@ -207,6 +207,21 @@ def _helpers(sent: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
     return [a for a in sent if a[:2] == ("run", "-d")]
 
 
+def _demo_refresh_helper(sent: list[tuple[str, ...]], volume: str) -> None:
+    """One stale refresh's docker calls: one hardened, read-only helper from the scan image writing the
+    volume, the network rule from the sandbox image before it runs, then the other key's volume pruned."""
+    [helper] = _helpers(sent)
+    assert helper[helper.index("--user") + 1] == "0" and helper[helper.index("--cap-drop") + 1] == "ALL", helper
+    assert "no-new-privileges" in helper and f"seccomp={local_docker.SECCOMP_PROFILE}" in helper, helper
+    assert "--read-only" in helper and f"{volume}:{MOUNT}" in helper and _IMAGE in helper, helper
+    assert helper[-2:] == ("aidw-scandata", str(24 * 3600)), helper
+    rules = [a for a in sent if a[0] == "rule"]
+    assert rules[0][2] == _RULE_IMAGE, "the rule comes from the sandbox image"
+    order = [a[0] for a in sent if a[0] in ("rule", "wait", "rm")]
+    assert order[:3] == ["rule", "wait", "rm"], sent
+    assert [a for a in sent if a[:2] == ("volume", "rm")] == [("volume", "rm", f"{VOLUME_PREFIX}000000000000")], sent
+
+
 def _demo_refresh() -> None:
     """Fresh data or a max age of 0: no helper; stale or absent data: the hardened, read-only refresh
     helper from the scan image, the network rule from the sandbox image, then the other key's volume
@@ -220,14 +235,7 @@ def _demo_refresh() -> None:
         run(None, hours=0)
         assert not _helpers(sent), "max age 0 never refreshes"
         run(stale)
-        [helper] = _helpers(sent)
-        assert helper[helper.index("--user") + 1] == "0" and helper[helper.index("--cap-drop") + 1] == "ALL", helper
-        assert "no-new-privileges" in helper and f"seccomp={local_docker.SECCOMP_PROFILE}" in helper, helper
-        assert "--read-only" in helper and f"{volume}:{MOUNT}" in helper and _IMAGE in helper, helper
-        assert helper[-2:] == ("aidw-scandata", str(24 * 3600)), helper
-        assert [a for a in sent if a[0] == "rule"][0][2] == _RULE_IMAGE, "the rule comes from the sandbox image"
-        assert [a[0] for a in sent if a[0] in ("rule", "wait", "rm")][:3] == ["rule", "wait", "rm"], sent
-        assert [a for a in sent if a[:2] == ("volume", "rm")] == [("volume", "rm", f"{VOLUME_PREFIX}000000000000")], sent
+        _demo_refresh_helper(sent, volume)
     run(str(time.time() - 3 * 86400), helper_exit="1")
     assert not [a for a in sent if a[:2] == ("volume", "rm")], "a failed refresh prunes nothing"
     assert '"$trivy" image --download-db-only' in _REFRESH and "trivy=/opt/ratifyr/tools/trivy/bin/trivy" in _REFRESH
