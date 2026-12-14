@@ -162,6 +162,35 @@ jobs:
           files: coverage/lcov.info
           flags: frontend
           token: ${{ env.CODECOV_TOKEN }}
+      # The coverage badge, Codecov or not: lines covered across the agent (pytest) and the frontend
+      # (vitest), one number; the split goes to the job summary.
+      - name: coverage badge
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          [ -s agent/coverage.xml ] && [ -s coverage/lcov.info ] || { echo "no coverage reports, so no coverage badge"; exit 0; }
+          python3 - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, pathlib, re
+          xml = pathlib.Path("agent/coverage.xml").read_text(encoding="utf-8")  # Cobertura: totals on the root only
+          lcov = pathlib.Path("coverage/lcov.info").read_text(encoding="utf-8")
+          parts = {"agent": tuple(int(re.search(rf'{k}="(\d+)"', xml).group(1)) for k in ("lines-covered", "lines-valid")),
+                   "frontend": tuple(sum(map(int, re.findall(rf"^{k}:(\d+)$", lcov, re.M))) for k in ("LH", "LF"))}
+          covered, valid = (sum(p[i] for p in parts.values()) for i in (0, 1))
+          pct = 100 * covered / valid if valid else 0.0
+          color = next(c for floor, c in ((90, "brightgreen"), (80, "green"), (70, "yellowgreen"), (60, "yellow"),
+                                          (40, "orange"), (0, "red")) if pct >= floor)
+          pathlib.Path("badges").mkdir(exist_ok=True)
+          pathlib.Path("badges/coverage.json").write_text(json.dumps(
+              {"schemaVersion": 1, "label": "coverage", "message": f"{pct:.0f}%", "color": color}) + "\n", encoding="utf-8")
+          print(f"Coverage: {pct:.1f}% of {valid} lines; " + ", ".join(
+              f"{name} {100 * c / v if v else 0:.1f}% ({c}/{v})" for name, (c, v) in parts.items()))
+          EOF
+      - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: badge-coverage
+          path: badges/coverage.json
+          if-no-files-found: ignore
+          retention-days: 7
       - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/badge
         with:

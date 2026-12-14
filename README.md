@@ -10,7 +10,7 @@
 <!--
 Every endpoint badge reads a JSON file that CI writes to the `badges` branch, so none of them carries a
 hand-typed number. The imagescan badges come from the latest release (release.yml) and read "no release
-yet" until the first one. Still to add once something writes them: Coverage, ghcr version, Docker pulls.
+yet" until the first one. Still to add once something writes them: ghcr version, Docker pulls.
 -->
 <p align="center">
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml/badge.svg"></a>
@@ -21,6 +21,7 @@ yet" until the first one. Still to add once something writes them: Coverage, ghc
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="complexity" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fcomplexity.json"></a>
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="duplication" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fduplication.json"></a>
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="tests" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Ftests.json"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="coverage" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fcoverage.json"></a>
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="SAST" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fsast.json"></a>
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="secrets" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fsecrets.json"></a>
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="OSS dependencies" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Foss.json"></a>
