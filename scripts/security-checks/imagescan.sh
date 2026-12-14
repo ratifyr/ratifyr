@@ -8,6 +8,8 @@
 # Usage: imagescan.sh <frontend|agent|sandbox> <image-ref> <out-dir>
 #   IMAGESCAN  the imagescan image; default: IMAGESCAN_IMAGE in .github/base-images.lock
 #   PYTHON     the Python for trivyignore.py; default python3 (on Windows: PYTHON="uv run --no-project python")
+#   BADGE      also write <out-dir>/badge-<name>.json, the result as a shields.io badge (imagescan scan
+#              --badge), when the imagescan image knows --badge; unset = no badge
 # Writes <out-dir>/sbom-<name>.spdx.json and <out-dir>/imagescan-<name>.md (printed too).
 # Exit: imagescan's -- 0 every check passed, 1 a gating check failed, 2 a check could not run.
 set -euo pipefail
@@ -34,12 +36,20 @@ esac
 host_path() { (cd "$1" && pwd -W 2>/dev/null) || echo "$1"; }
 export MSYS_NO_PATHCONV=1
 
+# ponytail: an imagescan older than --badge (ratifyr/images, 2026-12-14) writes none; drop the probe once
+# the lock's IMAGESCAN_IMAGE has it.
+badge=()
+if [ -n "${BADGE:-}" ]; then
+  usage="$(docker run --rm "$imagescan" scan --help 2>/dev/null || true)"
+  if grep -q -- --badge <<< "$usage"; then badge=(--badge "/out/badge-$name.json"); fi
+fi
+
 rc=0
 docker run --rm --user 0 -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$(host_path "$out")/trivyignore-$name.yaml:/policy/trivyignore-$name.yaml:ro" \
   -v "$(host_path "$root"):/src:ro" -v "$(host_path "$out"):/out" \
   "$imagescan" scan "$image" --policy "/opt/ratifyr/imagescan/policies/$name.json" \
   --sbom "/out/sbom-$name.spdx.json" --format md --out "/out/imagescan-$name.md" \
-  ${dockerfile[@]+"${dockerfile[@]}"} || rc=$?
+  ${dockerfile[@]+"${dockerfile[@]}"} ${badge[@]+"${badge[@]}"} || rc=$?
 [ -s "$out/imagescan-$name.md" ] && cat "$out/imagescan-$name.md"
 exit "$rc"

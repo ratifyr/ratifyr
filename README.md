@@ -9,8 +9,8 @@
 
 <!--
 Every endpoint badge reads a JSON file that CI writes to the `badges` branch, so none of them carries a
-hand-typed number. Still to add once something writes them: Coverage, Container scan (imagescan --badge),
-ghcr version, Docker pulls.
+hand-typed number. The imagescan badges come from the latest release (release.yml) and read "no release
+yet" until the first one. Still to add once something writes them: Coverage, ghcr version, Docker pulls.
 -->
 <p align="center">
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml/badge.svg"></a>
@@ -25,6 +25,9 @@ ghcr version, Docker pulls.
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="secrets" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fsecrets.json"></a>
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="OSS dependencies" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Foss.json"></a>
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="license check" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Flicense.json&label=license%20check"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/release.yml"><img alt="imagescan frontend" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fimagescan-frontend.json"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/release.yml"><img alt="imagescan agent" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fimagescan-agent.json"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/release.yml"><img alt="imagescan sandbox" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fimagescan-sandbox.json"></a>
   <a href="LICENSE"><img alt="License: BUSL-1.1" src="https://img.shields.io/badge/license-BUSL--1.1-blue"></a>
 </p>
 

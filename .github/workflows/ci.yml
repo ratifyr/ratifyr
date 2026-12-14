@@ -679,30 +679,29 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: badge-*
           merge-multiple: true
           path: badges
+      # release.yml writes each release image's imagescan badge; until the first release does, the README's
+      # badge reads "no release yet" rather than a broken image. A file a release wrote is never replaced.
+      - name: placeholder imagescan badges until the first release
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p badges
+          for n in frontend agent sandbox; do
+            curl -sfo /dev/null "https://raw.githubusercontent.com/$REPO/badges/imagescan-$n.json" ||
+              printf '{"schemaVersion": 1, "label": "imagescan %s", "message": "no release yet", "color": "lightgrey"}\n' "$n" \
+                > "badges/imagescan-$n.json"
+          done
       - name: commit to the badges branch
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
-        run: |
-          ls badges/*.json > /dev/null
-          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          git init -q site
-          cd site
-          git remote add origin "https://github.com/${REPO}.git"
-          if git -c "http.extraheader=$auth" fetch -q --depth 1 origin badges; then
-            git checkout -q -b badges FETCH_HEAD
-          else
-            git checkout -q --orphan badges
-          fi
-          cp ../badges/*.json .
-          git add -A
-          if git diff --cached --quiet; then echo "badges unchanged"; exit 0; fi
-          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit -q -m "Badges for ${SHA}"
-          git -c "http.extraheader=$auth" push -q origin HEAD:badges
+          MESSAGE: Badges for ${{ github.sha }}
+        run: bash scripts/publish-badges.sh badges

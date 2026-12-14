@@ -182,11 +182,22 @@ jobs:
         # settings (.github/syft-image.yaml): the license step and the attestations take it from here.
         run: |
           rc=0
-          IMAGESCAN="$(grep -E '^IMAGESCAN_IMAGE=' .github/base-images.lock | cut -d= -f2-)" \
+          IMAGESCAN="$(grep -E '^IMAGESCAN_IMAGE=' .github/base-images.lock | cut -d= -f2-)" BADGE=1 \
             bash scripts/security-checks/imagescan.sh "$NAME" "$CANDIDATE" imagescan-out || rc=$?
           cat "imagescan-out/imagescan-$NAME.md" >> "$GITHUB_STEP_SUMMARY" || true
+          # Passed or failed, the badge says so; publish-badges commits it to the badges branch.
+          if [ -s "imagescan-out/badge-$NAME.json" ]; then
+            mkdir -p badges && cp "imagescan-out/badge-$NAME.json" "badges/imagescan-$NAME.json"
+          fi
           [ "$rc" -eq 0 ] || exit "$rc"
           cp "imagescan-out/sbom-$NAME.spdx.json" sbom.spdx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: badge-imagescan-${{ matrix.name }}
+          path: badges/imagescan-${{ matrix.name }}.json
+          if-no-files-found: ignore
+          retention-days: 7
       - name: grype (second opinion, advisory)
         run: |
           source scripts/security-checks/versions.sh
@@ -218,6 +229,29 @@ jobs:
             sbom.spdx.json
             sbom.filled.spdx.json
           retention-days: 30
+
+  # Each image's imagescan badge, passed or failed, to the `badges` branch, where the README shows it.
+  publish-badges:
+    needs: build
+    if: always() && github.repository_owner == 'ratifyr'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: badge-imagescan-*
+          merge-multiple: true
+          path: badges
+      - name: commit to the badges branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MESSAGE: imagescan badges for ${{ github.ref_name }}
+        run: bash scripts/publish-badges.sh badges
 
   # The three candidate digests, for the jobs and the reusable L2 workflow that need them.
   digests:
