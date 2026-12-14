@@ -341,7 +341,7 @@ jobs:
           python3 scripts/release-sources.py --policy license-policy.json --out sources --cache .sources-cache \
             --sbom release-frontend/sbom.filled.spdx.json --sbom release-agent/sbom.filled.spdx.json \
             --sbom release-sandbox/sbom.filled.spdx.json
-      - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
       - name: push ratifyr-sources (commit sha tag; promote tags it with the version)
         env:
           OWNER: ${{ github.repository_owner }}
@@ -481,7 +481,7 @@ jobs:
             for t in "${tags[@]}"; do args+=(-t "ghcr.io/$OWNER/ratifyr-$name:$t" -t "docker.io/ratifyr/ratifyr-$name:$t"); done
             docker buildx imagetools create "${args[@]}" "$src"
           done
-      - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
       - name: version tag on ratifyr-sources
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
