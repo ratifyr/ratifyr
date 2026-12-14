@@ -20,15 +20,22 @@ type SaveState = { kind: "idle" } | { kind: "saving" } | { kind: "saved"; text: 
 
 /** Sends one change and returns the new view model, or the agent's own reason it refused. */
 async function send(method: "PUT" | "DELETE", token?: string): Promise<{ data?: PersonalSettings; detail?: string }> {
-  const res = await fetch("/api/settings/personal", {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: method === "PUT" ? JSON.stringify({ token }) : undefined,
-  });
+  let res: Response;
+  try {
+    res = await fetch("/api/settings/personal", {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: method === "PUT" ? JSON.stringify({ token }) : undefined,
+    });
+  } catch (e) {
+    return { detail: errorText(e) };
+  }
   const body = (await res.json().catch(() => ({}))) as PersonalSettings & { detail?: unknown };
   if (res.ok) return { data: body };
   return { detail: typeof body.detail === "string" ? body.detail : `save failed (${res.status})` };
 }
+
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** The agent's reason sessions cannot start yet, with the organization-settings link for admins. */
 function ReadinessNotice({ settings, isAdmin }: { settings: PersonalSettings | null; isAdmin: boolean }) {
@@ -67,13 +74,22 @@ export default function PersonalSettingsPage() {
   const [editing, setEditing] = useState(false);
   const [tokenInput, setTokenInput] = useState("");
   const [save, setSave] = useState<SaveState>({ kind: "idle" });
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
     fetch("/api/settings/personal")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: PersonalSettings | null) => {
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return (await res.json()) as PersonalSettings;
+      })
+      .then((data) => {
         setSettings(data);
-        setEditing(!data?.claude_token_configured);
+        setEditing(!data.claude_token_configured);
+      })
+      .catch((e: unknown) => {
+        // The field stays disabled (nothing is known about the saved token); say why.
+        setEditing(true);
+        setLoadError(errorText(e));
       });
   }, []);
 
@@ -102,6 +118,12 @@ export default function PersonalSettingsPage() {
         <h1 className={`mt-2 ${typo.tabTitle}`}>My settings</h1>
         <p className={`${typo.tabDesc} text-muted-foreground`}>These apply only to you.</p>
       </div>
+
+      {loadError && (
+        <p role="alert" className="ui-notice-danger p-3 text-sm">
+          Could not load your settings ({loadError}). Reload the page to try again.
+        </p>
+      )}
 
       <ReadinessNotice settings={settings} isAdmin={Boolean(session?.isAdmin)} />
 
@@ -138,8 +160,10 @@ export default function PersonalSettingsPage() {
           </ol>
         </div>
 
-        <label className="flex flex-col gap-1">
-          <span className={typo.label}>Claude subscription token</span>
+        <div className="flex flex-col gap-1">
+          <label htmlFor="claude-token" className={typo.label}>
+            Claude subscription token
+          </label>
           {settings?.claude_token_configured && !editing ? (
             <div className="flex flex-wrap items-center gap-3">
               <span className="ui-inset px-3 py-2 text-sm text-muted-foreground">
@@ -159,6 +183,7 @@ export default function PersonalSettingsPage() {
             </div>
           ) : (
             <input
+              id="claude-token"
               type="password"
               autoComplete="off"
               spellCheck={false}
@@ -169,7 +194,7 @@ export default function PersonalSettingsPage() {
               disabled={!loaded}
             />
           )}
-        </label>
+        </div>
 
         {(editing || !settings?.claude_token_configured) && (
           <div className="flex items-center gap-3">

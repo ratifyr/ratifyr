@@ -60,6 +60,15 @@ describe("response helpers", () => {
     expect([bad.status, await bad.json()]).toEqual([500, {}]);
   });
 
+  it("jsonPassthrough passes a no-content status through with no body, and the headers", async () => {
+    for (const status of [204, 205, 304]) {
+      const res = await jsonPassthrough(new Response(null, { status }), { "Cache-Control": "no-store" });
+      expect([res.status, await res.text(), res.headers.get("cache-control")]).toEqual([status, "", "no-store"]);
+    }
+    const ok = await jsonPassthrough(Response.json({ a: 1 }), { "Cache-Control": "no-store" });
+    expect(ok.headers.get("cache-control")).toBe("no-store");
+  });
+
   it("jsonOrError hides the agent's error body behind the given message", async () => {
     const ok = await jsonOrError(Response.json({ rows: [] }), "failed");
     expect([ok.status, await ok.json()]).toEqual([200, { rows: [] }]);

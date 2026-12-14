@@ -467,12 +467,18 @@ export default function RepoSettingsPage() {
 
   async function saveDesignMd() {
     setDesignMdSave({ kind: "saving" });
-    const res = await fetch("/api/repos/design-md", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ owner, repo, design_md: designMd.trim() || null }),
-    });
-    const body: DesignMdSaveResponse = await res.json();
+    let res: Response;
+    try {
+      res = await fetch("/api/repos/design-md", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ owner, repo, design_md: designMd.trim() || null }),
+      });
+    } catch (e) {
+      setDesignMdSave({ kind: "error", detail: errorText(e) });
+      return;
+    }
+    const body = (await res.json().catch(() => ({}))) as DesignMdSaveResponse;
     if (res.ok) {
       setDesignMd(body.repo_design_md ?? "");
       setDesignMdSource(body.source ?? "none");

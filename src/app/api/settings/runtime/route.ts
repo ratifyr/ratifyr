@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { isAdminRequest } from "@/auth";
 import { agentFetch } from "@/lib/agent-client";
 import { E2E_MODE } from "@/lib/e2e";
+import { jsonPassthrough } from "@/lib/session-route";
 
 /**
  * Org Settings ("Advanced") list proxy (agent's /runtime-settings) — every migrated config.py
@@ -14,5 +15,5 @@ export async function GET() {
     return NextResponse.json({ detail: "Admin role required" }, { status: 403 });
   }
   const response = await agentFetch("runtime-settings");
-  return NextResponse.json(await response.json(), { status: response.status });
+  return jsonPassthrough(response);
 }

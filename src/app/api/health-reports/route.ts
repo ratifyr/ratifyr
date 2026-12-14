@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getServerAuthToken } from "@/auth";
 import { agentFetch } from "@/lib/agent-client";
 import { E2E_GITHUB_ID, E2E_MODE, githubAccessToken } from "@/lib/e2e";
+import { jsonPassthrough } from "@/lib/session-route";
 
 /**
  * Server-to-server proxy into the agent's on-demand health-report endpoint. Same shape as
@@ -43,6 +44,5 @@ export async function POST(request: Request) {
     }),
   });
 
-  const body = await response.json();
-  return NextResponse.json(body, { status: response.status });
+  return jsonPassthrough(response);
 }

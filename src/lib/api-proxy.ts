@@ -4,6 +4,7 @@ import { auditIdentity, getServerAuthToken, isAdminRequest } from "@/auth";
 import { agentFetch } from "@/lib/agent-client";
 import { E2E_GITHUB_ID, E2E_MODE, githubAccessToken } from "@/lib/e2e";
 import { hasRepoAccess, isAuthenticated, requireAuthorizedSession, requireRepoAccess } from "@/lib/session-access";
+import { jsonPassthrough } from "@/lib/session-route";
 
 /**
  * The gates and forwarding the API proxy routes share. Each route keeps its own doc comment (what it
@@ -13,9 +14,14 @@ import { hasRepoAccess, isAuthenticated, requireAuthorizedSession, requireRepoAc
 const JSON_HEADERS = { "Content-Type": "application/json" };
 const RECONNECT = "Reconnect your GitHub account to change repository settings.";
 
-/** Answers with the agent's JSON body and status, unchanged. */
-export async function forward(response: Response): Promise<NextResponse> {
-  return NextResponse.json(await response.json(), { status: response.status });
+/** The signed-in login, or E2E mode's synthetic identity; undefined when neither applies. */
+function callerLogin(token: Awaited<ReturnType<typeof getServerAuthToken>>): string | undefined {
+  return token?.login ?? (E2E_MODE ? E2E_GITHUB_ID : undefined);
+}
+
+/** Answers with the agent's JSON body and status, unchanged (see jsonPassthrough). */
+export function forward(response: Response): Promise<NextResponse> {
+  return jsonPassthrough(response);
 }
 
 /** The agent call for a JSON-bodied write (PUT, DELETE or POST) to `agentPath`. */
@@ -41,7 +47,7 @@ function ownerRepoQuery(request: Request): { owner: string; repo: string; search
  * `x-aidw-github-token` header (never the URL) so the agent can ask GitHub about the caller. */
 export async function proxyRepoGet(request: Request, agentPath: string, withGithubToken = false): Promise<NextResponse> {
   const token = await getServerAuthToken();
-  if (!(token?.login ?? (E2E_MODE ? E2E_GITHUB_ID : undefined))) {
+  if (!callerLogin(token)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   const query = ownerRepoQuery(request);
@@ -72,8 +78,8 @@ function missingOwnerRepo(body: RepoWriteBody): string | null {
   return body.owner && body.repo ? null : "owner and repo are required";
 }
 
-/** A repo-scoped write: signed in with a live GitHub token (the agent checks the caller's rights with
- * it), a body `invalid` accepts (its message is the 400 detail), repo access, then `method` to
+/** A repo-scoped write: signed in (or E2E mode) with a live GitHub token, the E2E PAT in E2E mode (the
+ * agent checks the caller's rights with it), a body `invalid` accepts (its message is the 400 detail), repo access, then `method` to
  * `agentPath` with the JSON `agentBody` builds. */
 export async function proxyRepoWrite<B extends RepoWriteBody>(
   request: Request,
@@ -83,7 +89,7 @@ export async function proxyRepoWrite<B extends RepoWriteBody>(
   invalid: (body: B) => string | null = missingOwnerRepo,
 ): Promise<NextResponse> {
   const token = await getServerAuthToken();
-  if (!token?.login) {
+  if (!callerLogin(token)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   const githubToken = githubAccessToken(token);
@@ -130,8 +136,7 @@ export async function proxySessionAction(
   if (sessionId instanceof NextResponse) return sessionId;
   const lookup = await requireAuthorizedSession(sessionId);
   if (lookup instanceof NextResponse) return lookup;
-  const response = await call(sessionId);
-  return NextResponse.json(await response.json().catch(() => ({})), { status: response.status });
+  return jsonPassthrough(await call(sessionId));
 }
 
 /** For read-only repo listings that show "nothing" rather than an error without access: the 401/400

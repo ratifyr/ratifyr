@@ -102,6 +102,9 @@ export function HealthRing({
  * independently round to 74/11/7/7, summing to 99, not 100. That reads as broken arithmetic to
  * anyone eyeballing the list, even though nothing is actually wrong with the weights themselves. */
 function roundPercentagesTo100(entries: [string, number][]): Map<string, number> {
+  // No weights (health_weights_used is optional): nothing to apportion, and the loop below would
+  // index an empty list.
+  if (entries.length === 0) return new Map();
   const scaled = entries.map(([key, w]): [string, number, number] => {
     const exact = w * 100;
     return [key, Math.floor(exact), exact - Math.floor(exact)];

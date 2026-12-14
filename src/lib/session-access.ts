@@ -36,7 +36,7 @@ export async function sandboxCredentials(): Promise<SandboxCredentials | null> {
     github_refresh_token_expires_at: token?.githubRefreshTokenExpiresAt ?? null,
   };
 }
-import { getOctokit } from "@/lib/github";
+import { getOctokit, githubConnected } from "@/lib/github";
 import type { Session } from "@/lib/session-types";
 
 /**
@@ -46,8 +46,12 @@ import type { Session } from "@/lib/session-types";
  * repo the user acts on elsewhere is one their own token can list) applied to session data too --
  * gated by repo access, not by which user happens to have started a given session, since
  * teammates who can see a repo are meant to see/resume each other's sessions on it.
+ *
+ * With no GitHub token the caller can read no repo: false, never getOctokit's throw. A throw made an
+ * existing session id answer 500 and an unknown one 404, which told the caller which ids exist.
  */
 export async function hasRepoAccess(owner: string, repo: string): Promise<boolean> {
+  if (!(await githubConnected())) return false;
   const octokit = await getOctokit();
   try {
     await octokit.rest.repos.get({ owner, repo });

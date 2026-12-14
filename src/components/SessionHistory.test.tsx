@@ -212,6 +212,11 @@ describe("SessionHistory support issues", () => {
     expect(await screen.findByText("Could not open support issue (500)")).toBeTruthy();
   });
 
+  it("names the status, not a network error, when the server's answer is not JSON", async () => {
+    await clickSupport(() => new Response("<html>Bad gateway</html>", { status: 502 }));
+    expect(await screen.findByText("Could not open support issue (502)")).toBeTruthy();
+  });
+
   it("reports a network failure", async () => {
     await clickSupport(() => {
       throw new TypeError("Failed to fetch");
@@ -250,6 +255,11 @@ describe("SessionHistory delete", () => {
     expect(await screen.findByText("branch is protected")).toBeTruthy();
     expect(screen.getByText("Old ticket")).toBeTruthy();
     expect(screen.getByText("Delete")).toBeTruthy();
+  });
+
+  it("names the status, not a network error, when the server's answer is not JSON", async () => {
+    await clickDelete(true, () => new Response("<html>Bad gateway</html>", { status: 502 }));
+    expect(await screen.findByText("Delete failed (502)")).toBeTruthy();
   });
 
   it("falls back to the status code, then to a network message", async () => {

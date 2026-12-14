@@ -6,7 +6,11 @@ vi.mock("@/auth", () => ({ auth: () => auth(), getServerAuthToken: () => getServ
 const agentFetch = vi.fn();
 vi.mock("@/lib/agent-client", () => ({ agentFetch: (...args: unknown[]) => agentFetch(...args) }));
 const reposGet = vi.fn();
-vi.mock("@/lib/github", () => ({ getOctokit: async () => ({ rest: { repos: { get: reposGet } } }) }));
+const githubConnected = vi.fn();
+vi.mock("@/lib/github", () => ({
+  getOctokit: async () => ({ rest: { repos: { get: reposGet } } }),
+  githubConnected: () => githubConnected(),
+}));
 const e2e = vi.hoisted(() => ({ on: false }));
 vi.mock("@/lib/e2e", () => ({
   E2E_GITHUB_ID: "e2e-user",
@@ -35,6 +39,7 @@ beforeEach(() => {
   getServerAuthToken.mockReset();
   agentFetch.mockReset();
   reposGet.mockReset();
+  githubConnected.mockReset().mockResolvedValue(true);
 });
 
 describe("hasRepoAccess / requireRepoAccess", () => {
@@ -49,6 +54,13 @@ describe("hasRepoAccess / requireRepoAccess", () => {
   it("rethrows anything but a 404 (fails closed, never a silent yes)", async () => {
     reposGet.mockRejectedValue(Object.assign(new Error("rate limited"), { status: 403 }));
     await expect(hasRepoAccess("octo-org", "demo")).rejects.toThrow("rate limited");
+  });
+
+  it("a caller with no GitHub token can read no repo: false, never a throw", async () => {
+    githubConnected.mockResolvedValue(false);
+    expect(await hasRepoAccess("octo-org", "demo")).toBe(false);
+    expect(reposGet).not.toHaveBeenCalled();
+    expect((await requireRepoAccess("octo-org", "demo"))?.status).toBe(403);
   });
 
   it("requireRepoAccess: null on access, a 403 answer without", async () => {
@@ -110,6 +122,17 @@ describe("getAuthorizedSession / requireAuthorizedSession", () => {
     expect(res).toBeInstanceOf(Response);
     expect((res as Response).status).toBe(404);
     expect(await (res as Response).json()).toEqual({ detail: "session not found" });
+  });
+
+  it("answer an existing and an unknown session alike to a caller with no GitHub token", async () => {
+    // A 500 for one and a 404 for the other would tell the caller which session ids exist.
+    githubConnected.mockResolvedValue(false);
+    agentFetch.mockImplementation(async () => Response.json(row));
+    const existing = (await requireAuthorizedSession("s-1")) as Response;
+    agentFetch.mockImplementation(async () => new Response(null, { status: 404 }));
+    const unknown = (await requireAuthorizedSession("s-2")) as Response;
+    expect([existing.status, unknown.status]).toEqual([404, 404]);
+    expect(await existing.json()).toEqual(await unknown.json());
   });
 
   it("return the row when authorized", async () => {

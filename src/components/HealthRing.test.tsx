@@ -100,6 +100,15 @@ describe("HealthBreakdown", () => {
     expect(document.getElementById("subscore-coverage")?.textContent).toBe("Coverage40");
   });
 
+  it("lists the subscores without weights when the scan sent none", () => {
+    // health_weights_used is optional: a scan without it must still render, not crash the Quality tab.
+    render(<HealthBreakdown summary={summary({ health_subscores: { security: 50, coverage: 40 } })} />);
+    expect(document.getElementById("subscore-security")?.textContent).toBe("Security50");
+    expect(document.getElementById("subscore-coverage")?.textContent).toBe("Coverage40");
+    render(<HealthBreakdown summary={summary({ health_subscores: { security: 70 }, health_weights_used: {} })} />);
+    expect(screen.getAllByText("Security")).toHaveLength(2);
+  });
+
   it("states the baseline and the coverage haircut, with the caller's label", () => {
     render(
       <HealthBreakdown

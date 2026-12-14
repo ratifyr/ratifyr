@@ -195,7 +195,7 @@ export function SessionHistory({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sessionId: session.session_id }),
       });
-      const body = (await res.json()) as { url?: string; detail?: string };
+      const body = (await res.json().catch(() => ({}))) as { url?: string; detail?: string };
       if (res.ok && body.url) {
         window.open(body.url, "_blank", "noreferrer");
       } else if (res.status === 409) {
@@ -294,7 +294,7 @@ export function SessionHistory({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sessionId: session.session_id }),
       });
-      const body = (await res.json()) as { detail?: string };
+      const body = (await res.json().catch(() => ({}))) as { detail?: string };
       if (res.ok) {
         setSessions((prev) => prev?.filter((s) => s.session_id !== session.session_id) ?? prev);
       } else {

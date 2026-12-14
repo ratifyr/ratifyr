@@ -249,10 +249,10 @@ export default function OrganizationSettingsPage() {
           ))}
         </div>
 
-        <label className="flex flex-col gap-1">
-          <span className="text-sm font-medium text-foreground">
+        <div className="flex flex-col gap-1">
+          <label htmlFor="org-credential" className="text-sm font-medium text-foreground">
             {credentialKindLabel(provider)} credential
-          </span>
+          </label>
           {credentialConfigured && !editingCredential ? (
             <div className="flex items-center gap-3">
               <span className="ui-inset px-3 py-2 text-sm text-muted-foreground">
@@ -268,6 +268,7 @@ export default function OrganizationSettingsPage() {
             </div>
           ) : (
             <input
+              id="org-credential"
               type="password"
               autoComplete="off"
               className="ui-input px-3 py-2 text-sm"
@@ -277,7 +278,7 @@ export default function OrganizationSettingsPage() {
               disabled={!loaded}
             />
           )}
-        </label>
+        </div>
 
         <SaveButton save={save} loaded={loaded} onSave={saveSettings} />
 

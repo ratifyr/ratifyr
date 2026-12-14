@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { agentFetch } from "@/lib/agent-client";
 import { sandboxCredentials } from "@/lib/session-access";
+import { jsonPassthrough } from "@/lib/session-route";
 
 /**
  * Server-to-server proxy into the agent's sandbox provisioning endpoint (architecture plan
@@ -67,6 +68,5 @@ export async function POST(request: Request) {
     }),
   });
 
-  const body = await response.json();
-  return NextResponse.json(body, { status: response.status });
+  return jsonPassthrough(response);
 }
