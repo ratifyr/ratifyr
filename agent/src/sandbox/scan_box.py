@@ -13,8 +13,9 @@ One box per scan (open_box):
    files the next commit would hold (`git ls-files -co --exclude-standard`) by the agent, so a link the
    agent plants can never make the platform read its own secrets.
 2. Copy-out: `docker cp <sandbox>:<tar> -` (which never follows a link) piped into a filler container
-   that unpacks it into a fresh volume, aidw-scansrc-<tag>, next to the platform rule pack the agent
-   ships itself (agent/sandbox-image/semgrep/aidw-platform). The bytes stream; the agent never holds
+   that unpacks it into a fresh volume, aidw-scansrc-<tag>, keeping only its tree/ and tree.full/ (the
+   live tar is agent-writable until copied: whatever else it holds is dropped, _FILL), next to the
+   platform rule pack the agent ships itself (agent/sandbox-image/semgrep/aidw-platform). The bytes stream; the agent never holds
    the tree in memory. A marker file names the snapshot, and the box checks it before it scans.
 3. The box: no network, read-only root filesystem, no capabilities, no-new-privileges, the sandbox's
    seccomp profile, codescan's own uid 10001, no credentials and no Docker socket. The volume is
@@ -71,12 +72,18 @@ _ISOLATION = (
     "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
     "--security-opt", f"seccomp={local_docker.SECCOMP_PROFILE}",
 )
-# Unpacks the snapshot ($1, the one member of docker cp's archive) into the volume, then makes the tree
-# readable by the box's user and writable by nobody but root (the box never runs as root).
+# Unpacks the snapshot ($1, the one member of docker cp's archive) into a staging dir and keeps only its
+# tree/ and tree.full/, each a real directory: a live snapshot sits in the agent-writable agent-work/
+# until it is copied, so nothing in it may reach the volume's other paths (the rule pack, the marker,
+# the scan-data mountpoint), and tree/agent-work -- the box's tmpfs mountpoint -- is always a fresh real
+# directory, never a link the repo committed (a mount follows one: it could cover the rule pack). GNU
+# tar keeps every member inside the staging dir (no `..`, no absolute names, unsafe links made last).
+# Then the volume is readable by the box's user and writable by nobody but root.
 _FILL = (
-    'set -eu; tar -xOf - "$1" | tar -x -C /v --no-same-owner --no-same-permissions; '
-    'mkdir -p /v/tree/agent-work /v/scandata /v/semgrep-rules; printf %s "$2" > /v/' + _MARKER + "; "
-    "chmod -R a+rX,go-w /v"
+    'set -eu; mkdir /v/.in; tar -xOf - "$1" | tar -x -C /v/.in --no-same-owner --no-same-permissions; '
+    'for t in tree tree.full; do if [ -d "/v/.in/$t" ] && [ ! -L "/v/.in/$t" ]; then mv "/v/.in/$t" "/v/$t"; fi; done; '
+    "rm -rf /v/.in; mkdir -p /v/tree; rm -rf /v/tree/agent-work; mkdir /v/tree/agent-work /v/scandata /v/semgrep-rules; "
+    'printf %s "$2" > /v/' + _MARKER + "; chmod -R a+rX,go-w /v"
 )
 
 
@@ -381,6 +388,10 @@ def _demo() -> None:
     # Teardown: the box, then the volume; only a day-old leftover volume is pruned.
     assert sent[-2:] == [("rm", "-f", "cid"), ("volume", "rm", "-f", volume)], sent[-2:]
     assert ("volume", "rm", f"{VOLUME_PREFIX}1000-aaaa") in sent and not any("bbbb" in a[-1] for a in sent if a[:2] == ("volume", "rm"))
+    # The snapshot reaches only tree/ and tree.full/ (each a real directory); agent-work is always fresh.
+    staged = _FILL.split("; ")
+    assert "tar -x -C /v/.in" in _FILL and staged.index("rm -rf /v/.in") < staged.index(f"printf %s \"$2\" > /v/{_MARKER}")
+    assert '[ ! -L "/v/.in/$t" ]' in _FILL and "rm -rf /v/tree/agent-work" in _FILL and "tar -x -C /v " not in _FILL
     # The rule pack rides into the volume as a tar of the agent's own copy.
     with tarfile.open(fileobj=io.BytesIO(_rules_tar())) as tar:
         names = tar.getnames()
