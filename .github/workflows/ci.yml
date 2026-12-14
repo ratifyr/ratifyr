@@ -683,7 +683,7 @@ jobs:
         if: steps.changed.outputs.run == 'true'
         run: |
           args=()
-          for key in BASE_IMAGE SCANBASE_IMAGE CODESCAN_IMAGE; do args+=(--build-arg "$(grep -E "^$key=" .github/base-images.lock)"); done
+          for key in BASE_IMAGE; do args+=(--build-arg "$(grep -E "^$key=" .github/base-images.lock)"); done
           scripts/security-checks/build-image.sh ratifyr-sandbox:latest agent/sandbox-image "${args[@]}" --build-context src=agent/src --build-context repo=.
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         if: steps.changed.outputs.run == 'true'

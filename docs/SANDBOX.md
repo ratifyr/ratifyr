@@ -37,15 +37,13 @@ The full inventory — every tool, SPDX id, version pin, licence-file location a
 vulnerability-database attribution list — lives in
 the image's generated `/licenses/THIRD-PARTY-NOTICES.md`, whose hand-written preamble is
 [scripts/image-notices/sandbox.md](../scripts/image-notices/sandbox.md); the
-licence texts are at `/licenses/<tool>/`. The scanners, their baked vulnerability databases and the
-semgrep rule packs are copied from ratifyr/images' scanbase and codescan images, whose
-`tools.lock.json` is the one version pin (the sandbox build fails if a copied binary reports another
-version); their generated notices ship at `/licenses/scanbase/` and `/licenses/codescan/`. The
-judgment calls:
+licence texts are at `/licenses/<tool>/`. The image ships no scanner, vulnerability database or
+semgrep rule pack: they are ratifyr/images' codescan image, which the host pulls and runs as the
+scan box (below) and which carries its own notices and licences. The judgment calls:
 
 - **Official semgrep rules are gone.** The Semgrep Rules License v1.0 permits use "only for your own
   internal business purposes" and forbids distributing the rules or making them "available to others
-  as a service" — both of which this product does. The image vendors MIT-licensed community packs
+  as a service" — both of which this product does. The scan image vendors MIT-licensed community packs
   instead (SHA-pinned and licence-asserted by codescan's build, ratifyr/images `tools.lock.json`
   `rule_packs`); the
   LGPL-2.1 semgrep *engine* stays, recorded as `permissive: false` in every scan report. Language
@@ -157,7 +155,15 @@ image, pinned by digest (`AIDW_SCAN_IMAGE` overrides it; Renovate moves it with
 The quick checks that run while code is written (the Stop hooks' bandit and eslint-security, ruff,
 prettier, the design checks) and the tools that need the workspace's toolchain, its `.git` or a build
 (git churn, the contrast and design checks, the .NET doc build, the outdated-dependency probe, the
-Eval layer, coverage) stay in the sandbox.
+Eval layer, coverage) stay in the sandbox. The sign-in bypass check's semgrep runs in a box too.
+
+- **The quick checks' tools.** The sandbox has no route to Docker, so its bandit and eslint-security
+  come from the scan image another way: the host copies codescan's bandit environment and lint tree,
+  once per scan image, into a root-owned volume (`aidw-quicktools-<image id>`) that every sandbox
+  mounts read-only at `/opt/ratifyr/codescan`. The sandbox image itself ships no scanner, and moving
+  the scan image's digest moves the quick checks too. bandit runs on the sandbox's own Python, so the
+  scan image and the sandbox stay on one Ubuntu release (ratifyr/images builds both on it). A session
+  does not start when the scan image is not on the host and cannot be pulled.
 
 - **What it gets.** A read-only copy of the files: for Code Health, the commit's extraction (and its
   unfiltered twin for the platform pack), copied while the agent sweep's claim is held; for a

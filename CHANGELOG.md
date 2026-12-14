@@ -13,8 +13,10 @@ All notable changes to ratifyr are recorded here. The format follows
   of the code, no network and no credentials. Moving the scan image's digest (`AIDW_SCAN_IMAGE`)
   updates the scanners without rebuilding the sandbox, and Code Health no longer holds agent work
   while it scans. Live-tree scans now see only the files the next commit would hold, so a secret in
-  a gitignored `.env` is no longer reported. Hosts pull the scan image (about 9.4 GB) on the first
-  scan ([docs/SANDBOX.md](docs/SANDBOX.md)).
+  a gitignored `.env` is no longer reported. Hosts pull the scan image (about 9.4 GB) when a session
+  starts ([docs/SANDBOX.md](docs/SANDBOX.md)). The sandbox image ships no scanner: the quick checks
+  while code is written run the scan image's own bandit and eslint-security toolchain, which the host
+  mounts read-only into every sandbox.
 - **My settings → Your Claude subscription**: each person can save their own Claude subscription
   token (from `claude setup-token`) and run Claude sessions on their own Claude plan instead of the
   organization's Anthropic API key. A session always runs on the token of the signed-in person who
@@ -105,6 +107,8 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Removed
 
+- The scanners, their baked vulnerability databases and the semgrep rule packs from the sandbox
+  image, and its `SCANBASE_IMAGE` and `CODESCAN_IMAGE` build arguments: they run in the scan box.
 - The Entra ID sign-in provider and App Roles.
 - The Claude subscription-token credential. A pasted subscription token is refused; use an
   Anthropic API key.

@@ -3317,16 +3317,16 @@ class ToolSpec:
     builds_tree: bool = False
 
 
-# Where the image puts each scanner (agent/sandbox-image/Dockerfile copies ratifyr/images' scanbase and
-# codescan to their own root-owned paths): a scan and its version probe run the root-owned binary by
-# ABSOLUTE path (Auth Phase 3a, R2/R13), never a name looked up on a PATH something else could answer
-# on. Image facts, not tunables. bandit's and eslint-security's commands come from the sandbox-copied
-# gates/quick_scan.py: eslint's is already absolute; bandit's name resolves on verify mode's
-# root-owned-only PATH (the image's /usr/local/bin link to codescan's bandit).
+# Where the scan image (ratifyr/images' codescan, the scan box) keeps each scanner, root-owned: a scan and
+# its version probe run the binary by ABSOLUTE path (Auth Phase 3a, R2/R13), never a name looked up on a
+# PATH something else could answer on. Image facts, not tunables. bandit's and eslint-security's commands
+# come from the sandbox-copied gates/quick_scan.py: eslint's is already absolute; bandit's name resolves
+# to codescan's /usr/local/bin link in the box and, in the sandbox, to the image's link into the
+# read-only mount of the scan image's copy (sandbox/scan_box.quick_tools_args).
 _BIN: dict[str, str] = {
     **{t: f"{SCANNER_TOOLS_DIR}/{t}/bin/{t}" for t in ("scc", "gitleaks", "trivy", "osv-scanner", "syft")},
     **{t: f"{CODESCAN_DIR}/venv/bin/{t}" for t in ("lizard", "semgrep", "checkov", "interrogate")},
-    "bandit": f"{CODESCAN_DIR}/bandit/bin/bandit",  # a venv of its own: the sandbox copies it for the Stop hook
+    "bandit": f"{CODESCAN_DIR}/bandit/bin/bandit",  # a venv of its own: the sandbox mounts it for the Stop hook
     "jscpd": f"{NODE} {LINT_DIR}/node_modules/jscpd/run-jscpd.js",
     "grep": "/usr/bin/grep", "git": "/usr/bin/git", "python3": "/usr/bin/python3", "dotnet": "/usr/bin/dotnet",
 }
@@ -3628,8 +3628,8 @@ async def org_gitleaks_allowlist() -> tuple[tuple[str, ...], tuple[str, ...]]:
     return _parse(settings.gitleaks_extra_stopwords), _parse(settings.gitleaks_extra_allow_paths)
 
 # Every command is offline by construction: no `--config auto`, no DB update, no registry fetch.
-# The databases are baked into the sandbox image at build time (ratifyr/images' scanbase and
-# codescan, copied in by agent/sandbox-image/Dockerfile), or refreshed into the scan-data volume.
+# The databases are baked into the scan image at its build (ratifyr/images' codescan), or refreshed into
+# the scan-data volume (sandbox/scan_data.py).
 # ONE deliberate exception: `outdated` (bottom of the tuple) asks the live registries which
 # packages have newer releases -- staleness cannot be measured offline. It is strictly fail-open,
 # excluded from content_hash, and NOT in any profile: only metrics_compute_node opts into it.

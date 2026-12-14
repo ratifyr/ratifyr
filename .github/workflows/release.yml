@@ -107,9 +107,10 @@ jobs:
             echo "::error file=.github/base-images.lock::the lines above still hold the all-zero placeholder: write the digests ratifyr/images published"
             exit 1
           fi
-          codescan=$(grep -E '^CODESCAN_IMAGE=' .github/base-images.lock | sed 's/.*@//')
-          [ "$codescan" = "$(tr -d '[:space:]' < .github/codescan.digest)" ] ||
-            { echo "::error file=.github/codescan.digest::differs from CODESCAN_IMAGE in .github/base-images.lock"; exit 1; }
+          # The scan box runs the codescan image CI's dogfood job runs (Renovate moves both together).
+          box=$(sed -nE 's/^DEFAULT_SCAN_IMAGE = "ghcr\.io\/ratifyr\/codescan@(sha256:[0-9a-f]{64})"$/\1/p' agent/src/sandbox/scan_box.py)
+          [ -n "$box" ] && [ "$box" = "$(tr -d '[:space:]' < .github/codescan.digest)" ] ||
+            { echo "::error file=.github/codescan.digest::differs from DEFAULT_SCAN_IMAGE in agent/src/sandbox/scan_box.py"; exit 1; }
       - name: accepted findings are in date, not drifted, and rendered into SECURITY.md
         run: |
           python3 scripts/trivyignore.py check
@@ -138,7 +139,7 @@ jobs:
             extra: --build-context repo=.
           - name: sandbox
             context: agent/sandbox-image
-            bases: BASE_IMAGE SCANBASE_IMAGE CODESCAN_IMAGE
+            bases: BASE_IMAGE
             # agent/src for the copied leaf modules; the repository root for the generated notices.
             extra: --build-context src=agent/src --build-context repo=.
     env:

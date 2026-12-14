@@ -131,8 +131,8 @@ MAX_TEST_BODY_SIMILARITY=0.92
 MIN_DISTINCT_ASSERTIONS_PER_AC=2  # distinct assertion targets required once an AC has enough tests
 MIN_TESTS_BEFORE_ASSERTION_CHECK=3  # assertion-diversity check only kicks in at this many tests
 MIN_NON_E2E_TESTS_PER_AC=2        # sub-browser (unit/integration) tests per criterion at mctg
-AIDW_SEMGREP_RULES_DIR=/opt/aidw/semgrep-rules  # baked into the sandbox image
-AIDW_OSV_DB_DIR=/opt/aidw/osv-db                # baked into the sandbox image
+AIDW_SEMGREP_RULES_DIR=/opt/ratifyr/codescan/semgrep-rules  # a path in the scan image (the scan box)
+AIDW_OSV_DB_DIR=/opt/ratifyr/data/osv                       # a path in the scan image (the scan box)
 
 # ── E2E / headless test mode ────────────────────────────────────────────────────────────────────
 # 1 = frontend bypasses GitHub sign-in entirely (non-prod only). Never leave this on when verifying

@@ -32,6 +32,14 @@ One box per scan (open_box):
 
 A probe box (open_box with source=None) has no tree: it answers version probes for the Code Health
 cache key (repo_scan.toolchain_lines, code_health._platform_data_line) before any extraction.
+
+The quick checks (the Stop hooks' bandit and eslint-security, gates/quick_scan.py) run in the workspace,
+which has no route to Docker, so their tools come from the same scan image another way: quick_tools_args
+copies codescan's bandit venv and lint tree, once per image, into a root-owned volume
+(aidw-quicktools-<12 hex of the image id>) that every sandbox mounts read-only at QUICK_TOOLS_DIR, the
+path the venv's scripts name. The workspace image ships no scanner; moving the scan image's digest moves
+the quick checks too. The venv runs on the workspace's own Python, so both images must stay on one
+Ubuntu release (ratifyr/images builds them on one).
 """
 
 from __future__ import annotations
@@ -52,7 +60,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import config as workflow_config
-from . import local_docker, scan_data
+from . import local_docker, scan_data, tools_installer
 from .provider import ExecResult
 
 logger = logging.getLogger(__name__)
@@ -85,11 +93,38 @@ _FILL = (
     "rm -rf /v/.in; mkdir -p /v/tree; rm -rf /v/tree/agent-work; mkdir /v/tree/agent-work /v/scandata /v/semgrep-rules; "
     'printf %s "$2" > /v/' + _MARKER + "; chmod -R a+rX,go-w /v"
 )
+# The quick checks' tools, at the path codescan keeps them (the venv's scripts name it).
+QUICK_TOOLS_DIR = "/opt/ratifyr/codescan"
+QUICK_TOOLS_PREFIX = "aidw-quicktools-"
+# Copies them into the volume once: under a lock, behind a marker written last, so concurrent session
+# starts copy once and a half-done copy is redone.
+_QUICK_FILL = (
+    "set -eu; exec 9>/v/.lock; flock 9; [ -e /v/.complete ] && exit 0; rm -rf /v/bandit /v/lint; "
+    f"cp -a {QUICK_TOOLS_DIR}/bandit {QUICK_TOOLS_DIR}/lint /v/; chmod -R a+rX,go-w /v; touch /v/.complete"
+)
 
 
 def scan_image() -> str:
     """The image every scan box runs: AIDW_SCAN_IMAGE if set, else DEFAULT_SCAN_IMAGE. Read at each open."""
     return (workflow_config.SCAN_IMAGE or "").strip() or DEFAULT_SCAN_IMAGE
+
+
+async def quick_tools_args(image: str) -> list[str]:
+    """`docker create` args mounting the quick checks' tools from `image` read-only at QUICK_TOOLS_DIR (see
+    the module docstring): the image's volume, filled by an isolated root container from it when new;
+    other images' volumes are removed once no container mounts them. Raises RuntimeError when the image
+    is not here (and cannot be pulled) or the copy fails."""
+    pull = local_docker.image_pull_policy(image)
+    image_id = await scan_data._image_id(image, pull)
+    if not image_id:
+        raise RuntimeError(f"scan box: no scan image {image} here, so no quick-check tools for the workspace")
+    volume = f"{QUICK_TOOLS_PREFIX}{image_id.removeprefix('sha256:')[:12]}"
+    await _docker(
+        "run", "--rm", "--pull", pull, *_ISOLATION, "--read-only", "--user", "0", "-v", f"{volume}:/v",
+        "--entrypoint", "/bin/sh", image, "-c", _QUICK_FILL, what="copying the quick-check tools out", long=True,
+    )
+    await _quietly("removing older quick-check tool volumes", lambda: tools_installer.prune(QUICK_TOOLS_PREFIX, volume))
+    return ["-v", f"{volume}:{QUICK_TOOLS_DIR}:ro"]
 
 
 @dataclass(frozen=True)
@@ -357,6 +392,45 @@ def _demo_harness(marker: str | None = None) -> tuple[Any, list[tuple[str, ...]]
     return _Sandbox(), sent, execs, run
 
 
+def _demo_quick_tools() -> None:
+    """The quick checks' tools: copied out of the scan image by an isolated root container into that image's
+    own volume, mounted read-only where the venv's scripts point, other images' volumes pruned; no scan
+    image means no mount at all, never an empty one."""
+    from unittest.mock import patch
+
+    sent: list[tuple[str, ...]] = []
+    volume = f"{QUICK_TOOLS_PREFIX}abababababab"
+
+    async def _run_docker(*args: str, **_kw: Any) -> tuple[int, str, str]:
+        """Stub for local_docker._run_docker: the image id, two tool volumes, success otherwise."""
+        sent.append(args)
+        if args[:2] == ("image", "inspect"):
+            return 0, "sha256:" + "ab" * 32 + "\n", ""
+        if args[:2] == ("volume", "ls"):
+            return 0, f"{QUICK_TOOLS_PREFIX}000000000000\n{volume}\n", ""
+        return 0, "", ""
+
+    with patch.object(local_docker, "_run_docker", _run_docker):
+        mount = asyncio.run(quick_tools_args("ratifyr-codescan:dev"))
+    assert mount == ["-v", f"{volume}:{QUICK_TOOLS_DIR}:ro"], mount
+    fill = next(a for a in sent if a[0] == "run")
+    assert all(flag in fill for flag in _ISOLATION) and "--read-only" in fill and f"{volume}:/v" in fill, fill
+    assert fill[fill.index("--user") + 1] == "0" and fill[-1] == _QUICK_FILL, fill
+    assert "flock 9" in _QUICK_FILL and _QUICK_FILL.endswith("touch /v/.complete"), _QUICK_FILL
+    assert [a for a in sent if a[:2] == ("volume", "rm")] == [("volume", "rm", f"{QUICK_TOOLS_PREFIX}000000000000")], sent
+
+    async def _no_image(*_args: str, **_kw: Any) -> tuple[int, str, str]:
+        """Stub for local_docker._run_docker on a host without the scan image."""
+        return 1, "", "No such image"
+
+    with patch.object(local_docker, "_run_docker", _no_image):
+        try:
+            asyncio.run(quick_tools_args("ratifyr-codescan:dev"))
+            raise AssertionError("no scan image: refused")
+        except RuntimeError as exc:
+            assert "no scan image" in str(exc), exc
+
+
 def _isolated(args: tuple[str, ...]) -> bool:
     """Whether a recorded `docker run` carries every isolation flag and a read-only root filesystem."""
     return set(_ISOLATION) <= set(args) and "--read-only" in args
@@ -440,12 +514,13 @@ def _demo_other_sources() -> None:
 def _demo() -> None:
     """Offline self-check (`cd agent && uv run python -m src.sandbox.scan_box`): the live and commit
     snapshots, the isolated filler and box, the marker check, the probe box, teardown on every path, the
-    leftover prune and the image setting."""
+    leftover prune, the quick checks' tools and the image setting."""
     from unittest.mock import patch
 
     _demo_live()
     _demo_fill_and_rules()
     _demo_other_sources()
+    _demo_quick_tools()
 
     # The image: the setting when set, else the pinned default -- the very digest CI's own codescan runs
     # (Renovate moves both in one PR; this holds them together on every PR).

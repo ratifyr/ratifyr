@@ -183,19 +183,21 @@ playwright_version=$(playwright --version 2>/dev/null | sed -E 's/^Version //' |
 playwright_browsers_path="${PLAYWRIGHT_BROWSERS_PATH:-}"
 
 # ── 2e. Security/quality tool manifest -- build-time path+version, runtime liveness check ───────
-# The Dockerfile bakes /opt/aidw/tools/manifest.json at image-build time (one `command -v`/
-# `--version` resolution per security/quality analyzer, done once, deterministically, as part of
-# the image). That snapshot alone can't catch a tool that built fine but broke LATER in this
-# specific container's life -- observed live (run f0fef8ba): semgrep/interrogate both read "ok" at
-# this same run's own baseline scan and "missing" minutes later in the SAME container. So this
-# re-checks each baked path is still present+executable RIGHT NOW and folds both the build-time
-# facts and the live check into one per-tool record, read back by preflight_nodes.record_toolchain
-# into manifest.json's `toolchain.security_tools` -- visible minutes into a run instead of only at
-# the final metrics scan ~48 minutes in. Best-effort: a missing/unreadable baked manifest (an older
-# image, or this script running outside the sandbox image) reads as "unknown", never fatal.
+# The Dockerfile bakes /opt/aidw/tools/manifest.json at image-build time: each analyzer this image runs
+# itself (repomix, and the quick checks' bandit and eslint), with its path, its argv and, for repomix,
+# its `--version` line. bandit and eslint live on the scan image's read-only mount
+# (/opt/ratifyr/codescan, scan_box.quick_tools_args), so their versions are read here, at each start.
+# A build-time snapshot alone can't catch a tool that broke LATER in this specific container's life --
+# observed live (run f0fef8ba): semgrep/interrogate both read "ok" at this same run's own baseline scan
+# and "missing" minutes later in the SAME container -- so this re-checks each path is present+executable
+# RIGHT NOW and folds the facts into one per-tool record, read back by preflight_nodes.record_toolchain
+# into manifest.json's `toolchain.security_tools` -- visible minutes into a run. Best-effort: a
+# missing/unreadable baked manifest (an older image, or this script running outside the sandbox image)
+# reads as "unknown", and a tool that does not answer keeps a null version; never fatal.
 security_tools_json=$(python3 - <<'PY' 2>/dev/null || echo '{}'
 import json
 import os
+import subprocess
 
 try:
     with open("/opt/aidw/tools/manifest.json") as f:
@@ -205,12 +207,15 @@ except OSError:
 
 out = {}
 for name, info in baked.items():
-    path = info.get("path")
-    out[name] = {
-        "path": path,
-        "version": info.get("version"),
-        "present_now": bool(path) and os.access(path, os.X_OK),
-    }
+    path, version = info.get("path"), info.get("version")
+    present = bool(path) and os.access(path, os.X_OK)
+    if version is None and present and info.get("argv"):
+        try:
+            probe = subprocess.run([*info["argv"], "--version"], capture_output=True, text=True, timeout=30)
+            version = ((probe.stdout or probe.stderr or "").strip().splitlines() or [""])[0].strip() or None
+        except (OSError, subprocess.SubprocessError):
+            version = None
+    out[name] = {"path": path, "version": version, "present_now": present}
 print(json.dumps(out))
 PY
 )

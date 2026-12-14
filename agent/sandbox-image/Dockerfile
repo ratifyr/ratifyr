@@ -4,8 +4,8 @@
 # and Python baked root-owned and read-only (.NET in /opt/dotnet with dotnet-ef in /opt/dotnet-tools,
 # Node as mise system installs with /usr/local/bin/node the newest, CPython as uv-managed installs with
 # /usr/local/bin/python3.<minor>; `python3` is Ubuntu's 3.14, which the platform's scripts and the
-# Python scanners below use), plus uv, mise, gh, git, build-essential and the libraries a headless
-# Chromium needs. This file adds the scanners, the agent CLIs, the hooks and the agent boundary.
+# quick checks' bandit use), plus uv, mise, gh, git, build-essential and the libraries a headless
+# Chromium needs. This file adds the agent CLIs, the hooks and the agent boundary.
 # Pinned by digest, never a tag. RELEASE ITEM: the all-zero digest below is a placeholder until
 # ratifyr/images publishes toolchain -- a build without --build-arg BASE_IMAGE=<pinned ref or local
 # image id> fails at FROM on purpose rather than pull anything unpinned.
@@ -18,23 +18,15 @@ ARG BASE_IMAGE=ghcr.io/ratifyr/toolchain@sha256:00000000000000000000000000000000
 # (tools_installer.py). claude_chat_model.py / copilot_chat_model.py drive these CLIs by per-turn
 # exec, so their flags and JSONL fields ARE the compatibility contract: the Copilot flag contract
 # runs at build, the Claude one at install.
-# The scanners and their baked databases are not installed here: they come from ratifyr/images'
-# scanbase (trivy + its DB, syft) and codescan (gitleaks, scc, osv-scanner + its DB, semgrep with the
-# MIT rule packs, checkov, bandit, lizard, interrogate, jscpd and the eslint-security toolchain), at
-# those images' own paths (/opt/ratifyr/tools/<tool>/, /opt/ratifyr/data/, /opt/ratifyr/codescan/),
-# so the versions are whatever those images' tools.lock.json pinned -- one source, never a second set
-# of ARGs here. grype (and its 3.4 GB DB), cosign and codescan's own node and CLI are not copied:
-# nothing in the sandbox runs them. RELEASE ITEM: both all-zero digests are placeholders until
-# ratifyr/images publishes; build with --build-arg SCANBASE_IMAGE=<pinned ref or local image id> and
-# CODESCAN_IMAGE=<...> (a build without them fails at FROM rather than pull anything unpinned).
-ARG SCANBASE_IMAGE=ghcr.io/ratifyr/scanbase@sha256:0000000000000000000000000000000000000000000000000000000000000000
-ARG CODESCAN_IMAGE=ghcr.io/ratifyr/codescan@sha256:0000000000000000000000000000000000000000000000000000000000000000
+# No scanner is installed here. The full check runs in a scan box, a short-lived container of
+# ratifyr/images' codescan image (agent/src/sandbox/scan_box.py), and the quick checks' bandit venv and
+# eslint-security lint tree are mounted read-only from that same image at /opt/ratifyr/codescan at run
+# time (scan_box.quick_tools_args; see the block near the end of this file). Moving the scan image's
+# digest updates every scanner without rebuilding this image.
 # mise (multi-language version manager, what lets this immutable image serve a repo needing a
 # toolchain it doesn't bake -- Node 22, a Go version) and the GitHub CLI come with BASE_IMAGE, pinned
 # in ratifyr/images' tools.lock.json. See the /opt/aidw layout below and bootstrap.sh.
 
-FROM ${SCANBASE_IMAGE} AS scanbase
-FROM ${CODESCAN_IMAGE} AS codescan
 # Build-time inputs from the repository root for the image's generated notices (the `notices` stage):
 # scripts/notices.py and its helpers, the preamble, license-policy.json, LICENSE, .github/syft-image.yaml.
 # Every build passes --build-context repo=<repository root>; without it this stage is empty and the build
@@ -318,8 +310,8 @@ RUN --mount=type=cache,id=aidw-npm-build,target=/opt/aidw/cache/npm,sharing=lock
     PUPPETEER_SKIP_DOWNLOAD=1 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=1 \
         npm install -g "@mermaid-js/mermaid-cli@${MERMAID_CLI_VERSION}"
 
-# P8's quality scanners (jscpd, lizard, semgrep, checkov, interrogate, bandit) come from codescan --
-# the scanner block above. repomix is the sandbox's own (the codebase map), so it stays here.
+# P8's quality scanners (jscpd, lizard, semgrep, checkov, interrogate, bandit) run in the scan box
+# (agent/src/sandbox/scan_box.py). repomix is the sandbox's own (the codebase map), so it stays here.
 # Azure Functions Core Tools (`func`, ~0.8 GB) is NOT baked: the host installs the version pinned in
 # agent/src/sandbox/tools.lock.json into a root-owned volume mounted read-only at
 # /opt/aidw/tools-ro/func, for sessions whose repo is an Azure Functions project (tools_installer.py;
@@ -335,7 +327,8 @@ RUN --mount=type=cache,id=aidw-npm-build,target=/opt/aidw/cache/npm,sharing=lock
 # violation fails the build the same way an analyzer warning does under `dotnet build
 # -warnaserror`. JS/TS SECURITY linting no longer rides that path at all: repo_scan.py's
 # `eslint-security` adapter runs codescan's /opt/ratifyr/codescan/lint config (security + sonarjs rules only,
-# --no-config-lookup) on every repo with a package.json, own-config or not.
+# --no-config-lookup) on every repo with a package.json, own-config or not -- in the scan box, and in the
+# quick-scan Stop hook from the read-only mount of that same tree.
 #
 # Deliberately NOT installed globally: React and Vue. Neither has a global CLI worth having (they
 # are scaffolded per-project via `npm create`), and a repo's own React/Vue lint plugins are
@@ -384,27 +377,6 @@ RUN --mount=type=cache,id=aidw-npm-build,target=/opt/aidw/cache/npm,sharing=lock
 # there to mise's own tool registry, because an arbitrary asdf plugin URL in a repo-supplied
 # mise.toml is third-party shell that would otherwise run automatically before anything else in the
 # container starts.
-
-# ── Offline scan data: the vulnerability databases and semgrep rules, baked at BUILD time ──────
-# Nothing in src/repo_scan.py touches the network at scan time -- with ONE deliberate exception:
-# the `outdated` staleness probe (metrics_compute only), which is fail-open and excluded from
-# content_hash for exactly the reproducibility reason below. Two reasons, both load-bearing:
-#
-#   1. Reproducibility. A scan is only comparable against a baseline taken days earlier if the
-#      database did not move underneath it -- otherwise the delta reports advisory-feed churn as
-#      if it were a code change. Both reports record their db_version and the delta flags drift.
-#   2. The container runs untrusted repos. Fewer outbound fetches at scan time is strictly better.
-#
-# The databases (trivy's from scanbase, OSV's npm/NuGet/PyPI from codescan, java-db never) and the
-# MIT semgrep rule packs (codescan's, SHA-pinned and licence-asserted in ratifyr/images'
-# tools.lock.json) arrive with the scanner block above; those images' builds fail on an empty
-# database or a non-permissive rule. A session reads the refreshed copy on the scan-data volume when
-# it has one (sandbox/scan_data.py), the baked OSV one otherwise. trivy's has no baked tree: it ships
-# as an archive scan_data.py unpacks into that volume (see the scanner block), so its cache dir is
-# always the volume's.
-ENV AIDW_OSV_DB_DIR=/opt/ratifyr/data/osv \
-    AIDW_SEMGREP_RULES_DIR=/opt/ratifyr/codescan/semgrep-rules \
-    TRIVY_CACHE_DIR=/opt/aidw/scandata/current/trivy-cache
 
 # ponytail: nuget-license (P11d's .NET license scan) intentionally NOT installed here -- it's a
 # `dotnet tool` pulled from NuGet at scan time in a *target* repo's own container, not something
@@ -1242,9 +1214,7 @@ RUN chmod +x /usr/local/bin/ai-dev-workflow-entrypoint.sh /usr/local/bin/ai-dev-
     # git dir or the tree itself out of the way. The workspace volume copies this on first mount.
     mkdir -p /workspace && chown vscode:vscode /workspace && chmod 0755 /workspace && \
     # Everything else under /opt/aidw is root's (R4), not vscode's: the test toolchain, the fake
-    # IdP, the platform rule pack (R13: the scanners speak for root-owned files; the scanners and
-    # their databases themselves are /opt/ratifyr's, root-owned as copied). Nothing at run time
-    # writes there.
+    # IdP, the hooks' own files. Nothing at run time writes there.
     # /opt/aidw/zap is skipped: the ZAP step made it root-owned already, and a recursive chown
     # here would copy the whole tree up into this layer.
     find /opt/aidw -path /opt/aidw/zap -prune -o -exec chown -h root:root {} + && \
@@ -1264,104 +1234,45 @@ RUN chmod +x /usr/local/bin/ai-dev-workflow-entrypoint.sh /usr/local/bin/ai-dev-
     # /opt/aidw/tools/bin is first on PATH (see the ENV PATH above) but nothing installs into it --
     # at build or at runtime (runtime toolchains land in /opt/aidw/tools/dotnet and mise's own shims
     # dir). Left vscode-writable it is a free shadowing slot: an autopilot session could drop
-    # /opt/aidw/tools/bin/semgrep (or trivy/gitleaks/git) and silence every later gate. Re-assert
+    # /opt/aidw/tools/bin/bandit (or git) and silence every later gate. Re-assert
     # root ownership, no group/other write, so a PATH-first empty dir can't be weaponised. mise's
     # shims stay agent-writable by necessity, but mise only shims repo-declared toolchains, not the
     # root-owned gate binaries in /usr/local/bin.
     chown root:root /opt/aidw/tools/bin && chmod 0755 /opt/aidw/tools/bin
 
-# ── Scanners and their baked databases, from ratifyr/images (see the header) ──────────────────────
-# At those images' own paths and root-owned (--chown: a release tarball keeps its packager's uid --
-# trivy/syft 1001, gitleaks/scc 501 -- and R13's scanners speak for root-owned files no other uid can
-# swap). Late in the file on purpose: scanbase and codescan rebuild daily, and only the layers below
-# this point rebuild with them. each with its licence under /licenses/<tool>/ and the image's
-# generated notices (every transitive package of the venv and node_modules) under
-# /licenses/<image>/. The OSV database is the baked fallback for an offline host; a session normally
-# reads the refreshed copy on the scan-data volume (sandbox/scan_data.py).
-COPY --from=scanbase --chown=0:0 /opt/ratifyr/tools/trivy /opt/ratifyr/tools/trivy
-COPY --from=scanbase --chown=0:0 /opt/ratifyr/tools/syft /opt/ratifyr/tools/syft
-COPY --from=scanbase --chown=0:0 /opt/ratifyr/manifest.json /opt/ratifyr/manifest.json
-# The trivy database ships compressed (owner decision 2026-11-22): 1.7 GB as scanbase stores it, under
-# 200 MB gzipped. It is bind-mounted from scanbase, never copied, so the unpacked tree is never a
-# layer. Scanners never read it: sandbox/scan_data.py checks this sha256 and unpacks the archive into
-# the session's read-only scan-data volume whenever the volume holds no refreshed data (refresh off
-# or failed -- an offline host), and a scan with neither reports trivy degraded (repo_scan).
-RUN --mount=type=bind,from=scanbase,source=/opt/ratifyr/data/trivy,target=/mnt/trivy-db set -eux; \
-    test -s /mnt/trivy-db/db/metadata.json; \
-    mkdir -p /opt/ratifyr/data; \
-    tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C /mnt/trivy-db -cf - . \
-        | gzip -n -6 > /opt/ratifyr/data/trivy-db.tar.gz; \
-    cd /opt/ratifyr/data && sha256sum trivy-db.tar.gz > trivy-db.tar.gz.sha256; \
-    chown root:root trivy-db.tar.gz trivy-db.tar.gz.sha256 && chmod 0644 trivy-db.tar.gz trivy-db.tar.gz.sha256; \
-    test ! -e /opt/ratifyr/data/trivy; ls -l /opt/ratifyr/data
-COPY --from=scanbase --chown=0:0 /licenses/trivy /licenses/trivy
-COPY --from=scanbase --chown=0:0 /licenses/syft /licenses/syft
-COPY --from=scanbase --chown=0:0 /licenses/THIRD-PARTY-NOTICES.md /licenses/scanbase/THIRD-PARTY-NOTICES.md
-COPY --from=codescan --chown=0:0 /opt/ratifyr/tools/gitleaks /opt/ratifyr/tools/gitleaks
-COPY --from=codescan --chown=0:0 /opt/ratifyr/tools/scc /opt/ratifyr/tools/scc
-COPY --from=codescan --chown=0:0 /opt/ratifyr/tools/osv-scanner /opt/ratifyr/tools/osv-scanner
-COPY --from=codescan --chown=0:0 /opt/ratifyr/data/osv /opt/ratifyr/data/osv
-COPY --from=codescan --chown=0:0 /opt/ratifyr/codescan/venv /opt/ratifyr/codescan/venv
-COPY --from=codescan --chown=0:0 /opt/ratifyr/codescan/lint /opt/ratifyr/codescan/lint
-COPY --from=codescan --chown=0:0 /opt/ratifyr/codescan/semgrep-rules /opt/ratifyr/codescan/semgrep-rules
-COPY --from=codescan --chown=0:0 /opt/ratifyr/codescan/manifest.json /opt/ratifyr/codescan/manifest.json
-COPY --from=codescan --chown=0:0 /licenses/ /licenses/codescan-all/
-# A root-owned link per CLI in /usr/local/bin, so a bare name (quick_scan's bandit, verify mode's
-# root-owned-only PATH, an agent's own `semgrep`) resolves the binary repo_scan runs by absolute
-# path. The per-tool licences move from codescan's /licenses/ layout into this image's; grype's and
-# cosign's (not copied) stay out.
-ARG SCANBASE_IMAGE
-ARG CODESCAN_IMAGE
-RUN set -eux; \
-    for t in trivy syft gitleaks scc osv-scanner; do ln -s "/opt/ratifyr/tools/$t/bin/$t" "/usr/local/bin/$t"; done; \
-    for t in semgrep checkov bandit lizard interrogate; do ln -s "/opt/ratifyr/codescan/venv/bin/$t" "/usr/local/bin/$t"; done; \
-    cd /licenses/codescan-all; \
-    for d in gitleaks scc osv-scanner semgrep checkov bandit lizard interrogate jscpd eslint \
-             eslint-plugin-security eslint-plugin-sonarjs typescript \
-             semgrep-rules-malicious-code-ruleset semgrep-rules-semgrep-rules; do \
-        test -d "$d" || { echo "codescan has no /licenses/$d" >&2; exit 1; }; cp -r "$d" "/licenses/$d"; \
-    done; \
-    mkdir -p /licenses/codescan; cp THIRD-PARTY-NOTICES.md /licenses/codescan/THIRD-PARTY-NOTICES.md; \
-    cd /; rm -rf /licenses/codescan-all
-# The scan-data volume's key (sandbox/scan_data.py): its databases must match these two images'
-# scanner binaries, whatever else in this image changes.
-LABEL org.ratifyr.scanbase-image="${SCANBASE_IMAGE}" org.ratifyr.codescan-image="${CODESCAN_IMAGE}"
+# ── The quick checks' tools: mounted from the scan image at run time, never baked ─────────────────
+# The Stop hooks' bandit and eslint-security (gates/quick_scan.py) run the scan image's own bandit venv
+# and lint tree, which the host copies out of it into a root-owned volume mounted read-only at
+# /opt/ratifyr/codescan (agent/src/sandbox/scan_box.quick_tools_args). The venv runs on this image's
+# Ubuntu python3, so the scan image and this one stay on one Ubuntu release (ratifyr/images builds both on
+# it). The link lets a bare `bandit` (quick_scan's command, verify mode's root-owned-only PATH) resolve
+# it; it dangles in a container started without the mount. Their licences and generated notices travel
+# with the scan image (/licenses in ghcr.io/ratifyr/codescan).
+RUN ln -s /opt/ratifyr/codescan/bandit/bin/bandit /usr/local/bin/bandit
 
-# Deterministic build-time tool manifest for the security/quality analyzers repo_scan.py drives:
-# each one's real path and `--version` line, resolved once at build time (bootstrap.sh re-checks
-# each path is still executable at runtime and reports both). Also the single-source check: every
-# version ratifyr/images' scanbase and codescan manifests pinned must appear in its binary's own
-# --version output, so this image can never ship a scanner other than the one those images built.
-# Observed live (run f0fef8ba): semgrep and interrogate read "ok" at this run's own baseline scan
-# and "missing" minutes later in the SAME container -- this manifest can't detect that by itself
-# (build-time is necessarily a snapshot), but bootstrap.sh's runtime existence check against it can.
+# The tool manifest for the analyzers this image runs itself: repomix, probed here, and the quick checks'
+# bandit and eslint, which live on the scan image's mount -- their argv recorded here, their version read
+# by bootstrap.sh at each container start, when the mount is there. bootstrap.sh also re-checks every
+# path is executable at that moment (observed live, run f0fef8ba: a tool can go missing minutes into a
+# run) and reports both into the repo's manifest.json. The full check's scanners are recorded by each
+# scan's own report (repo_scan's tool versions), from the scan box that ran them.
 RUN python3 - <<'PY'
 import json
 import shutil
 import subprocess
 
-T, C, NODE = "/opt/ratifyr/tools", "/opt/ratifyr/codescan", "/usr/local/bin/node"
-# name -> argv prefix that runs it (repo_scan._BIN's paths; jscpd and eslint run under node).
-TOOLS = {
-    **{t: [f"{T}/{t}/bin/{t}"] for t in ("trivy", "syft", "gitleaks", "scc", "osv-scanner")},
-    **{t: [f"{C}/venv/bin/{t}"] for t in ("semgrep", "checkov", "bandit", "lizard", "interrogate")},
-    "jscpd": [NODE, f"{C}/lint/node_modules/jscpd/run-jscpd.js"],
-    "eslint": [NODE, f"{C}/lint/node_modules/eslint/bin/eslint.js"],
-    "repomix": [shutil.which("repomix") or "/usr/bin/repomix"],
+C, NODE = "/opt/ratifyr/codescan", "/usr/local/bin/node"
+repomix = shutil.which("repomix") or "/usr/bin/repomix"
+probe = subprocess.run([repomix, "--version"], capture_output=True, text=True, timeout=60)
+manifest = {
+    "repomix": {"path": repomix, "argv": [repomix],
+                "version": ((probe.stdout or probe.stderr or "").strip().splitlines() or [""])[0].strip() or None},
+    # On the scan image's mount: probed at start (bootstrap.sh).
+    "bandit": {"path": f"{C}/bandit/bin/bandit", "argv": [f"{C}/bandit/bin/bandit"], "version": None},
+    "eslint": {"path": f"{C}/lint/node_modules/eslint/bin/eslint.js",
+               "argv": [NODE, f"{C}/lint/node_modules/eslint/bin/eslint.js"], "version": None},
 }
-pinned = {}
-for path in ("/opt/ratifyr/manifest.json", f"{C}/manifest.json"):
-    with open(path) as f:
-        pinned.update(json.load(f)["tools"])
-manifest, drift = {}, []
-for name, argv in TOOLS.items():
-    probe = subprocess.run([*argv, "--version"], capture_output=True, text=True, timeout=60)
-    first_line = ((probe.stdout or probe.stderr or "").strip().splitlines() or [""])[0].strip()
-    manifest[name] = {"path": argv[-1], "version": first_line or None}
-    if name in pinned and pinned[name] not in first_line:
-        drift.append(f"{name}: images pinned {pinned[name]}, the binary says {first_line!r}")
-missing = sorted(set(pinned) - set(TOOLS) - {"grype", "cosign"})
-assert not drift and not missing, (drift, missing)
+assert manifest["repomix"]["version"], probe
 with open("/opt/aidw/tools/manifest.json", "w") as f:
     json.dump(manifest, f, indent=2, sort_keys=True)
     f.write("\n")
@@ -1383,21 +1294,6 @@ RUN node -e ' \
     && chown root:root /opt/aidw/tools/agent-clis.json && chmod 0644 /opt/aidw/tools/agent-clis.json \
     && cat /opt/aidw/tools/agent-clis.json \
     && rm -rf /root/.cache/copilot  # `copilot --version` re-unpacked it; no session reads root's (see above)
-
-# Platform-owned semgrep rules (design spec 2026-10-04, Phase 0a): the legacy AIDW_TEST_AUTH seam
-# (auth-backdoor.yaml) and, since Phase 2, the no_auth_bypass pack (auth-bypass.yaml), both gating;
-# the platform pass attests every rule id in both files (repo_scan.parse_semgrep_platform). Only the
-# rule YAML ships -- the `semgrep --test` fixtures beside it stay in the repo. Placed after the
-# /opt/aidw chown above, so it stays root-owned and the sandbox user can't edit it. Its path is fixed
-# (repo_scan.PLATFORM_RULES_DIR, R148) and outside codescan's general rule packs
-# (AIDW_SEMGREP_RULES_DIR), so the general pass runs exactly codescan's rules and the platform pass
-# exactly these.
-COPY semgrep/aidw-platform/auth-backdoor.yaml /opt/aidw/semgrep-rules/aidw-platform/auth-backdoor.yaml
-COPY semgrep/aidw-platform/auth-bypass.yaml /opt/aidw/semgrep-rules/aidw-platform/auth-bypass.yaml
-RUN chown -R root:root /opt/aidw/semgrep-rules \
-    && chmod 0755 /opt/aidw/semgrep-rules /opt/aidw/semgrep-rules/aidw-platform \
-    && chmod 0644 /opt/aidw/semgrep-rules/aidw-platform/auth-backdoor.yaml \
-       /opt/aidw/semgrep-rules/aidw-platform/auth-bypass.yaml
 
 # ── /opt/aidw/playwright: platform-owned Playwright wrapper (design spec 2026-10-04 §8) ─────────
 # e2e runs the repo's suite through aidw.config.mts whenever the fake IdP is up: it loads the repo's
@@ -1434,16 +1330,15 @@ RUN set -eux; \
 # /opt/aidw itself is root-owned 0755: since Auth Phase 3a nothing at run time creates an entry
 # directly in it -- the only writable paths are the agent-owned tools/{mise,python,dotnet} and cache/ made
 # above -- so neither user can plant a sibling of, or rename away, a root-owned platform dir
-# (semgrep-rules, fakeidp, playwright, bin). It used to be world-writable with the sticky bit,
+# (fakeidp, playwright, bin). It used to be world-writable with the sticky bit,
 # which still let the sandbox user create brand-new entries (a node_modules for NODE_PATH to find
-# before the real global one, guarded by a pre-made root-owned dir until now). fakeidp and
-# semgrep-rules are re-asserted root, with no group/other write. zap is only checked, never
+# before the real global one, guarded by a pre-made root-owned dir until now). fakeidp is
+# re-asserted root, with no group/other write. zap is only checked, never
 # re-chowned: its RUN made it final, and a recursive chown/chmod here would copy the whole tree
 # up into this layer. The check fails the build on any entry not root:root, any group/other-writable
 # non-symlink, any unreadable file or any untraversable directory.
 RUN chown root:root /opt/aidw && chmod 0755 /opt/aidw \
     && chown -R root:root /opt/aidw/fakeidp && chmod -R go-w /opt/aidw/fakeidp \
-    && chown -R root:root /opt/aidw/semgrep-rules && chmod -R go-w /opt/aidw/semgrep-rules \
     && test -d /opt/aidw/zap \
     && test -z "$(find /opt/aidw/zap \( ! -user root -o ! -group root -o \( ! -type l \( -perm /022 -o ! -perm -444 \) \) -o \( -type d ! -perm -111 \) \) -print -quit)"
 

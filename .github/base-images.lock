@@ -1,12 +1,11 @@
 # The base images every release build starts from, pinned by digest. Keys are the Dockerfile ARG
 # names; release.yml passes each as a build-arg to the image that declares it, and fails while any
 # digest is all zeros. ratifyr/images publishes them: replace each digest with the published one
-# (Renovate moves them afterwards). CODESCAN_IMAGE must equal .github/codescan.digest (ci.yml's
-# dogfood job); release.yml checks that. IMAGESCAN_IMAGE is no build-arg: it is the image
-# scripts/security-checks/imagescan.sh runs every release image's checks with.
+# (Renovate moves them afterwards). IMAGESCAN_IMAGE is no build-arg: it is the image
+# scripts/security-checks/imagescan.sh runs every release image's checks with. The scan image (codescan)
+# is no base either: its digest is .github/codescan.digest (ci.yml's dogfood job) and the scan box's
+# DEFAULT_SCAN_IMAGE (agent/src/sandbox/scan_box.py), which release.yml holds equal.
 BASE_NODE=ghcr.io/ratifyr/base-node@sha256:75cf8adb468e54d12c39b55fff2469e790a938f7ed03ddaf6f9e16def95bc189
 BASE_PYTHON=ghcr.io/ratifyr/base-python@sha256:761f94a4e4339d849109e63e5cca1e0d488c526e927bcf59768852fc804f267f
 BASE_IMAGE=ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b
-SCANBASE_IMAGE=ghcr.io/ratifyr/scanbase@sha256:77ffa09fcd1dd60527c97cef5a3b4578041aed743079280e1351aee6cc7a222a
-CODESCAN_IMAGE=ghcr.io/ratifyr/codescan@sha256:348e38bd6f18e84d74fe2377bd7f90d49b139c2dfc753b8b58d0ad835450caac
 IMAGESCAN_IMAGE=ghcr.io/ratifyr/imagescan@sha256:5228ca7cbf91cb013bee1c6d89d2cf93232f21b0c2ad03363bbb62527208a484

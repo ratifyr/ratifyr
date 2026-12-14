@@ -307,11 +307,11 @@ async def _container_repo_branch(container_name: str) -> str | None:
 
 def _create_args(
     container_name: str, session_id: str, pull: str, repo_clone_url: str, branch: str, work_branch: str,
-    provider: str, runtime_auth_token: str, ref: str,
+    provider: str, runtime_auth_token: str, ref: str, quick_tools: list[str],
 ) -> list[str]:
     """The `docker create` argv for a session's sandbox container, image `ref` last: its name and
-    session label, the capability set and seccomp profile, the tmpfs dirs, the cache/workspace/tools/
-    scan-data volumes, and the env the container boots with (repo, branches, provider credentials,
+    session label, the capability set and seccomp profile, the tmpfs dirs, the cache/workspace/tools
+    volumes, the quick checks' tools (`quick_tools`, scan_box.quick_tools_args), and the env the container boots with (repo, branches, provider credentials,
     image ref and the operator settings the sandboxed hooks read)."""
     from . import tools_installer
 
@@ -354,6 +354,9 @@ def _create_args(
         f"{_WS_VOLUME_PREFIX}{session_id}:/workspace",
         # The on-demand tools' root-owned volumes, read-only (tools_installer.mount_args).
         *tools_installer.mount_args(),
+        # bandit and the eslint-security lint tree for the Stop hooks' quick checks, read-only, from the
+        # scan image (scan_box.quick_tools_args).
+        *quick_tools,
         "-e",
         f"REPO_CLONE_URL={repo_clone_url}",
         "-e",
@@ -577,8 +580,8 @@ class LocalDockerProvider(TrackedSandboxProvider[_RunningSandbox]):
         # (Phase E audit I-3; SandboxProvider.provision's docstring in provider.py says why).
         # Both credentials this sandbox gets are masked in every sink (R12) -- registered on every
         # provision, a reattach after an agent restart included.
-        """Starts the session's container (or reattaches to a running one), with the on-demand tool and
-        scan-data volumes mounted read-only, the network rule applied, the repository cloned onto the
+        """Starts the session's container (or reattaches to a running one), with the on-demand tools'
+        and the quick checks' tool volumes mounted read-only, the network rule applied, the repository cloned onto the
         work branch and the CLI answering; the Claude CLI is installed first for a claude session and
         Core Tools when the clone holds a Functions project. Registers both credentials for masking.
         Raises RuntimeError when the container cannot be made ready."""
@@ -593,8 +596,10 @@ class LocalDockerProvider(TrackedSandboxProvider[_RunningSandbox]):
         if provider == "claude":
             await tools_installer.ensure("claude", ref)
         # Fresh vulnerability data for the scan boxes (never raises; also outside the lock). The sandbox
-        # itself mounts none: the full scan runs in a scan box (scan_box.py).
+        # itself mounts none: the full scan runs in a scan box (scan_box.py). It mounts only the quick
+        # checks' tools, copied out of the same scan image (raises when that image is not here).
         await scan_data.prepare(scan_box.scan_image(), ref)
+        quick_tools = await scan_box.quick_tools_args(scan_box.scan_image())
         functions_app = ""
         async with self._lock:
             container_name = f"{_CONTAINER_NAME_PREFIX}{session_id}"
@@ -651,7 +656,7 @@ class LocalDockerProvider(TrackedSandboxProvider[_RunningSandbox]):
                 # forever via `docker inspect`.
                 create_args = _create_args(
                     container_name, session_id, pull, repo_clone_url, branch, work_branch,
-                    provider, runtime_auth_token, ref,
+                    provider, runtime_auth_token, ref, quick_tools,
                 )
 
                 returncode, container_id, stderr = await _run_docker(
@@ -1382,9 +1387,11 @@ def _demo() -> None:
 
     ensure = AsyncMock()
     prepare = AsyncMock()
+    quick = AsyncMock(return_value=["-v", f"{scan_box.QUICK_TOOLS_PREFIX}x:{scan_box.QUICK_TOOLS_DIR}:ro"])
     with patch.object(workflow_config, "SANDBOX_PROVISION_RETRY_ATTEMPTS", 1), \
             patch.object(LocalDockerProvider, "_ensure_reaper_running", lambda self: None), \
-            patch.object(tools_installer, "ensure", ensure), patch.object(scan_data, "prepare", prepare):
+            patch.object(tools_installer, "ensure", ensure), patch.object(scan_data, "prepare", prepare), \
+            patch.object(scan_box, "quick_tools_args", quick):
         _demo_provision_create(_fake_docker, _provision, agent_command, module, patch, sent)
         # The Claude CLI is installed before the container exists, and every on-demand tool's volume
         # is mounted read-only; the clone holds no host.json, so no Core Tools.
@@ -1395,6 +1402,9 @@ def _demo() -> None:
         # Scan data is refreshed for the scan image (the rule from this sandbox image); the sandbox mounts none.
         assert prepare.await_args.args == (scan_box.scan_image(), DEFAULT_IMAGE), prepare.await_args
         assert not any(scan_data.VOLUME_PREFIX in a for a in create), create
+        # The quick checks' tools come from the same scan image, read-only.
+        assert quick.await_args.args == (scan_box.scan_image(),), quick.await_args
+        assert f"{scan_box.QUICK_TOOLS_PREFIX}x:{scan_box.QUICK_TOOLS_DIR}:ro" in create, create
         _demo_provision_network_rule(AGENT_UID, _fake_docker, _provision, module, patch, sent)
         _demo_provision_ownership(_fake_docker, _provision, module, patch, sent)
         _demo_provision_tools(_fake_docker, module, patch, ensure, sent)

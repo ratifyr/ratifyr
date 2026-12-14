@@ -18,8 +18,9 @@ controller of your deployment.
   x86-64 only.
 - Docker Engine 27 or later with the Compose plugin (`docker compose version`).
 - 5 to 7 GB of image downloads on the first start, and more for each session's sandbox image.
-- About 9.4 GB more for the scan image (`ghcr.io/ratifyr/codescan`), pulled on the first scan: the
-  full check runs in short-lived containers started from it ([docs/SANDBOX.md](docs/SANDBOX.md)). A host
+- About 9.4 GB more for the scan image (`ghcr.io/ratifyr/codescan`), pulled when the first session
+  starts: the full check runs in short-lived containers started from it, and every sandbox mounts its
+  quick-check tools ([docs/SANDBOX.md](docs/SANDBOX.md)). A session does not start without it, so a host
   with no registry access needs it pulled beforehand, at the digest `AIDW_SCAN_IMAGE` or the release pins.
 - A GitHub account that can create a GitHub App for your user or organization.
 - An Anthropic API key for the organization, or none: each person can instead save their own Claude
@@ -103,7 +104,7 @@ lock() { grep "^$1=" .github/base-images.lock; }
 docker build --build-arg "$(lock BASE_NODE)" -t ratifyr-frontend:local .
 docker build --build-context repo=. --build-arg "$(lock BASE_PYTHON)" -t ratifyr-agent:local agent
 docker build --build-context src=agent/src --build-context repo=. \
-  --build-arg "$(lock BASE_IMAGE)" --build-arg "$(lock SCANBASE_IMAGE)" --build-arg "$(lock CODESCAN_IMAGE)" \
+  --build-arg "$(lock BASE_IMAGE)" \
   -t ratifyr-sandbox:local agent/sandbox-image
 AIDW_AGENT_IMAGE=ratifyr-agent:local AIDW_FRONTEND_IMAGE=ratifyr-frontend:local \
   AIDW_SANDBOX_IMAGE=ratifyr-sandbox:local sh scripts/selfhost-init.sh
