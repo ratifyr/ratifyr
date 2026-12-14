@@ -8,11 +8,25 @@
 </p>
 
 <!--
-Badge row, added at launch. Every badge reads an endpoint JSON that CI writes to the `badges`
-branch, so none of them carries a hand-typed number:
-CI · Tests · Coverage · CodeQL · SAST · Secrets · Quality · Duplication · OSS deps · Health score ·
-Container scan · License · ghcr version · Docker pulls
+Every endpoint badge reads a JSON file that CI writes to the `badges` branch, so none of them carries a
+hand-typed number. Still to add once something writes them: Coverage, Container scan (imagescan --badge),
+ghcr version, Docker pulls.
 -->
+<p align="center">
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/ratifyr/ratifyr"><img alt="OpenSSF Scorecard" src="https://api.scorecard.dev/projects/github.com/ratifyr/ratifyr/badge"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="Code Health" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fhealth.json"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="security" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fsecurity.json"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="maintainability" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fmaintainability.json"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="complexity" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fcomplexity.json"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="duplication" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fduplication.json"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="tests" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Ftests.json"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="SAST" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fsast.json"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="secrets" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fsecrets.json"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="OSS dependencies" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Foss.json"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="license check" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Flicense.json&label=license%20check"></a>
+  <a href="LICENSE"><img alt="License: BUSL-1.1" src="https://img.shields.io/badge/license-BUSL--1.1-blue"></a>
+</p>
 
 <p align="center">
   <a href="https://bancroftway.com">Website</a> ·
