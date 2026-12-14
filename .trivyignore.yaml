@@ -15,11 +15,11 @@
         {
           "tool": "toolchain CPython (pip's vendored list)",
           "tool_version": "3.15.2/3.14.10",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-02-20T00:00:00Z",
       "vex_status": "not_affected",
       "justification": "vulnerable_code_not_present"
@@ -354,11 +354,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -376,11 +376,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -398,11 +398,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -420,11 +420,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -442,11 +442,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -464,11 +464,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -486,11 +486,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -508,11 +508,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -530,11 +530,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -552,11 +552,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -574,11 +574,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -596,11 +596,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -618,11 +618,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -640,11 +640,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -662,11 +662,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -684,11 +684,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -706,11 +706,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -728,11 +728,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     },
     {
@@ -750,11 +750,11 @@
         {
           "tool": "npm (toolchain)",
           "tool_version": "11.21.2",
-          "version": "ghcr.io/ratifyr/toolchain@sha256:db7aa55f3df12559996671a6e710f40549fa151c7f73a85e57f9dbb5d2888d69",
+          "version": "ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b",
           "pin": ".github/base-images.lock:BASE_IMAGE"
         }
       ],
-      "judged_on": "2026-12-04",
+      "judged_on": "2026-12-14",
       "expired_at": "2027-03-03T00:00:00Z"
     }
   ]
