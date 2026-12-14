@@ -110,6 +110,9 @@ AIDW_SANDBOX_IMAGE=               # empty = the published default, pinned by dig
                                   # needs @sha256:<digest> or provisioning refuses it; a bare local
                                   # name (ratifyr-sandbox:latest, which dev.ps1 sets) is used only if
                                   # present, never pulled. Environment only: it decides what code runs.
+AIDW_SCAN_IMAGE=                  # the image the full scan's boxes run (docs/SANDBOX.md "The scan box");
+                                  # empty = ratifyr/images' codescan, pinned by digest. Same rules as
+                                  # AIDW_SANDBOX_IMAGE. Environment only: it decides what the gates see.
 AIDW_TEMPLATES_DIR=templates      # the ratifyr/stacks checkout (stacks.json + files copied into repos);
                                   # relative = the agent directory (agent/templates, /app/templates in the
                                   # image). Checked at startup; see SELF_HOSTING "Bring your own stacks"

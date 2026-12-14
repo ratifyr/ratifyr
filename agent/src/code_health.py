@@ -16,16 +16,18 @@ The section is cached only when no tool was degraded, so a transient failure nev
 Advisory data in a cached section is as of its first scan (spec §12).
 
 Who wrote a row doesn't partition the cache (Auth Phase 3a, R13 / ruling P23): a run's row and the
-light job's are one row. That holds because neither scope can bend the scan. The toolchain digest is
-the `--version` output of the root-owned scanners, probed by platform exec by absolute path
-(repo_scan.toolchain_lines), with the root-owned image data hashed beside it (_platform_data_line).
-And a section is cached only from an exclusive scan (agent_sweep.exclusive): no agent exec other
-than the scan's own runs from the sweep before the extraction until the platform has read the last
-scanner output.
+light job's are one row. That holds because neither scope can bend the scan. The scanners run in a
+scan box (sandbox/scan_box.py) started from the pinned scan image, on a read-only copy of the
+extraction; the toolchain digest is their `--version` output, probed in a box of the same image
+(repo_scan.toolchain_lines), with the image's rule packs and data hashed beside it
+(_platform_data_line). And a section is cached only from an exclusive scan (agent_sweep.exclusive):
+no agent exec runs from the sweep before the extraction until the box holds its copy -- after that
+nothing in the sandbox can reach what the box scans.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -458,15 +460,20 @@ def report_only_bypass(section: Mapping[str, Any], keys: Iterable[str]) -> dict[
 
 
 async def compute_code_health(provider: Any, thread_id: str, *, owner: str, repo: str, sha: str) -> dict[str, Any]:
-    """The Code Health section for `sha` (full 40/64-hex), cache-first. On a miss: extract, scan
-    with the `code_health` profile in root mode, build, clean up, then cache (unless degraded, or
-    the scan wasn't exclusive -- P23) and return the row the cache holds (first writer wins). Cache
-    errors fail open (it scans anyway). Raises ValueError / RuntimeError as extract_commit."""
+    """The Code Health section for `sha` (full 40/64-hex), cache-first. On a miss: extract, copy into
+    a scan box, clean up, scan with the `code_health` profile in root mode, build, then cache (unless
+    degraded, or the copy wasn't exclusive -- P23) and return the row the cache holds (first writer
+    wins). Cache errors fail open (it scans anyway). Raises ValueError / RuntimeError as extract_commit,
+    and RuntimeError when no scan box starts."""
+    from .sandbox import scan_box  # local: keeps this module importable without the sandbox package
+
     _check_sha(sha)
     stopwords, allow_paths = await repo_scan.org_gitleaks_allowlist()
     scopes = await repo_scan_policy.scopes_for_repo(owner, repo)
     settings = settings_snapshot(stopwords, allow_paths, scopes)
-    lines = [*await repo_scan.toolchain_lines(provider, thread_id, "code_health"), await _platform_data_line(provider, thread_id)]
+    # A probe box (no tree): the toolchain the scan box will run, before anything is extracted.
+    async with scan_box.open_box(provider, thread_id, source=None, lifetime_seconds=int(config.REPO_SCAN_TOOL_TIMEOUT_SECONDS)) as probe:
+        lines = [*await repo_scan.toolchain_lines(probe, thread_id, "code_health"), await _platform_data_line(probe, thread_id)]
     digests = {"toolchain": toolchain_digest(lines), "settings": settings_digest(settings)}
     # What the digest covers, so two scans of one SHA that land on different digests (and so different
     # cache rows and Toolchain lines) can be told apart from the logs.
@@ -480,29 +487,35 @@ async def compute_code_health(provider: Any, thread_id: str, *, owner: str, repo
         return cached
 
     root = _extract_dir(sha)
-    # Auth Phase 3a, R6: a blocking agent sweep before every Code Health extraction and scan -- no
-    # agent process left by a turn, a test run or an app is still running while the platform writes
-    # its scratch and the scanners run as the agent. Raises when the kill fails (the measurement
-    # then reads "not measured" at every caller). Ruling P23: the sweep's claim is held until the
-    # platform has read every scanner output (run_repo_scan returns), so no other agent exec runs in
-    # between -- one could rewrite the group-writable outputs -- and only such a scan is shared.
-    async with agent_sweep.exclusive(provider, thread_id) as alone:
-        try:
-            await extract_commit(provider, thread_id, sha)
-            report = await repo_scan.run_repo_scan(
-                provider, thread_id, profile="code_health", root=root,
-                gitleaks_extra_stopwords=stopwords, gitleaks_extra_allow_paths=allow_paths,
-                scan_policy=scopes,
-            )
-        finally:
+    # Auth Phase 3a, R6: a blocking agent sweep before every Code Health extraction -- no agent
+    # process left by a turn, a test run or an app is still running while the platform writes its
+    # scratch and copies it out. Raises when the kill fails (the measurement then reads "not measured"
+    # at every caller). Ruling P23: the sweep's claim is held until the scan box holds its copy, so no
+    # other agent exec runs in between, and only such a scan is shared. The scan itself runs after:
+    # nothing in the sandbox reaches the box.
+    async with contextlib.AsyncExitStack() as stack:
+        async with agent_sweep.exclusive(provider, thread_id) as alone:
             try:
-                await provider.exec_in_sandbox(
-                    thread_id,
-                    f"rm -rf -- {shlex.quote(root)} {shlex.quote(root + '.gitdir')} {shlex.quote(repo_scan.unfiltered_root(root))}",
-                    runs_as="platform",
-                )
-            except Exception:  # noqa: BLE001 -- cleanup must never mask the scan's own outcome
-                logger.warning("code health: could not remove %s", root, exc_info=True)
+                await extract_commit(provider, thread_id, sha)
+                box = await stack.enter_async_context(scan_box.open_box(
+                    provider, thread_id, source=root,
+                    # ponytail: as in repo_scan.run_repo_scan, every tool end to end.
+                    lifetime_seconds=int(config.REPO_SCAN_TOOL_TIMEOUT_SECONDS) * (len(repo_scan.PROFILES["code_health"]) + 2),
+                ))
+            finally:
+                try:
+                    await provider.exec_in_sandbox(
+                        thread_id,
+                        f"rm -rf -- {shlex.quote(root)} {shlex.quote(root + '.gitdir')} {shlex.quote(repo_scan.unfiltered_root(root))}",
+                        runs_as="platform",
+                    )
+                except Exception:  # noqa: BLE001 -- cleanup must never mask the scan's own outcome
+                    logger.warning("code health: could not remove %s", root, exc_info=True)
+        report = await repo_scan.run_repo_scan(
+            provider, thread_id, profile="code_health", root=root, box=box,
+            gitleaks_extra_stopwords=stopwords, gitleaks_extra_allow_paths=allow_paths,
+            scan_policy=scopes,
+        )
 
     # Through JSON once, so a miss returns exactly what a later hit reads back (lists, not tuples).
     section = json.loads(json.dumps(build_section(
@@ -540,6 +553,7 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.co
     exit_criteria: Any
     f: Any
     fake_exclusive: Any
+    fake_open_box: Any
     fake_scan: Any
     full: Any
     get_section: Any
@@ -848,7 +862,7 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.co
     def _s03_regular_files_only_as_on_dev() -> None:
         """Cases: the extraction script run on a real temporary git repo extracts regular files only and refuses
         symlinks, odd names and tampered objects."""
-        nonlocal alone, fake_exclusive, fake_scan, get_section, name, no_allowlist, put_section, run_compute, scans, store
+        nonlocal alone, fake_exclusive, fake_open_box, fake_scan, get_section, name, no_allowlist, put_section, run_compute, scans, store
         with tempfile.TemporaryDirectory() as tmp:
             def git(*args: str, data: bytes = b"") -> str:
                 """Runs git in the temporary repo and returns its stripped stdout."""
@@ -957,6 +971,7 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.co
             returns the canned report."""
             scans.append(kw["root"])
             assert kw["profile"] == "code_health" and kw["root"] == f"{EXTRACT_ROOT}/{sha}"
+            assert kw["box"] is provider, "the scan runs in the box opened on the extraction"
             provider.commands.append("<scan: every output read>")
             provider.stdins.append(None)
             return replace(report, tools=({"name": "semgrep", "status": "ok"},))
@@ -983,9 +998,25 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.co
             finally:
                 provider_.commands.append("<claim released>")
                 provider_.stdins.append(None)
+
+        @contextlib.asynccontextmanager
+        async def fake_open_box(provider_: Any, _thread_id: str, *, source: str | None, lifetime_seconds: int) -> Any:
+            """Stub for scan_box.open_box: recorded in order with the execs; the box is the sandbox stand-in,
+            so the probes it answers are checked as platform execs."""
+            assert lifetime_seconds > 0
+            provider_.commands.append(f"<box on {source}>")
+            provider_.stdins.append(None)
+            try:
+                yield provider_
+            finally:
+                provider_.commands.append("<box removed>")
+                provider_.stdins.append(None)
     _s03_regular_files_only_as_on_dev()
 
+    from .sandbox import scan_box
+
     with patch.object(repo_scan, "org_gitleaks_allowlist", no_allowlist), \
+            patch.object(scan_box, "open_box", fake_open_box), \
             patch.object(repo_scan, "run_repo_scan", fake_scan), \
             patch.object(agent_sweep, "exclusive", fake_exclusive), \
             patch.object(code_health_cache, "get_section", get_section), \
@@ -1012,14 +1043,18 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.co
             def _s04_blocking_sweep_and_cache() -> None:
                 """R6 + P23: one blocking sweep after the read-only digest probes, different settings computed fresh, a scan that wasn't alone, and first-writer-wins on the cache."""
                 nonlocal box, exc, warned
-                # R6 + P23: one blocking sweep, after the read-only digest probes and right before the
-                # extraction (the platform's writes); its claim is held through the scan (the agent's
-                # scanners) until the platform has read every output, and released before anything else.
+                # R6 + P23: one blocking sweep, after the digest probes (in a probe box, removed first) and
+                # right before the extraction (the platform's writes); its claim is held until the scan box
+                # holds its copy and the extraction is gone, then released -- and only then the scan runs.
                 assert box.commands.count("<blocking agent sweep, claim held>") == 1, box.commands
-                order = [box.commands.index(c) for c in ("<blocking agent sweep, claim held>", "<scan: every output read>", "<claim released>")]
+                assert box.commands[0] == "<box on None>" and box.commands.index("<box removed>") < box.commands.index(
+                    "<blocking agent sweep, claim held>"), box.commands
+                order = [box.commands.index(c) for c in ("<blocking agent sweep, claim held>", f"<box on {EXTRACT_ROOT}/{sha}>",
+                                                         "<claim released>", "<scan: every output read>")]
                 assert order[0] == next(i for i, c in enumerate(box.commands) if "python3 -I" in c) - 1, box.commands
                 assert order[0] > max(box.commands.index(p) for p in probes) and order == sorted(order), box.commands
                 assert box.commands[order[2] - 1].startswith(f"rm -rf -- {EXTRACT_ROOT}/{sha} "), "cleanup, then the release"
+                assert box.commands[-1] == "<box removed>", "the scan box goes once the scan is done"
                 print(f"code_health self-check: toolchain digest {first['digests']['toolchain'][:16]} from "
                       f"{len(probes)} platform --version probes + the platform-data hash")
                 second_box = _Box(listing)
@@ -1061,8 +1096,24 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.co
                         raise AssertionError("a failed scan must raise")
                     except RuntimeError as exc:
                         assert str(exc) == "sandbox gone"
-                assert box.commands[-2].startswith(f"rm -rf -- {EXTRACT_ROOT}/{sha} "), "cleanup runs on failure too"
-                assert box.commands[-1] == "<claim released>", "and the claim is released"
+                assert box.commands[-3].startswith(f"rm -rf -- {EXTRACT_ROOT}/{sha} "), "cleanup runs on failure too"
+                assert box.commands[-2:] == ["<claim released>", "<box removed>"], "and the claim and the box are released"
+
+                @contextlib.asynccontextmanager
+                async def no_copy(provider_: Any, _thread_id: str, *, source: str | None, lifetime_seconds: int) -> Any:
+                    """Stub for scan_box.open_box where the copy-out fails (a probe box still starts)."""
+                    if source is not None:
+                        raise RuntimeError("scan box: copying the snapshot out failed")
+                    yield provider_
+
+                box = _Box(listing)
+                with patch.object(scan_box, "open_box", no_copy), patch.object(config, "LIZARD_MAX_CCN", 75):
+                    try:
+                        asyncio.run(run_compute(box))
+                        raise AssertionError("a failed copy must raise")
+                    except RuntimeError as exc:
+                        assert "copying the snapshot out failed" in str(exc)
+                assert box.commands[-2].startswith(f"rm -rf -- {EXTRACT_ROOT}/{sha} ") and box.commands[-1] == "<claim released>", box.commands
 
                 # First writer wins: a concurrent scan that stored this key between our miss and our put is
                 # what we return (put_section never overwrites), so both callers render one section.

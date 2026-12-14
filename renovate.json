@@ -94,9 +94,9 @@
       "labels": ["dependencies", "needs-human"]
     },
     {
-      "description": "ratifyr/images digests (.github/base-images.lock and .github/codescan.digest, following :latest): rebuilt daily with Ubuntu security fixes and fresh vulnerability data. One PR moves them all (codescan's two entries must stay equal, and each change rebuilds the sandbox); merges on green checks. No cool-off here: ratifyr/images' own lock bump already holds every upstream tool for 7 days, and a daily digest would never age past it.",
+      "description": "ratifyr/images digests (.github/base-images.lock, .github/codescan.digest and the scan box's DEFAULT_SCAN_IMAGE, following :latest): rebuilt daily with Ubuntu security fixes and fresh vulnerability data. One PR moves them all (codescan's three entries must stay equal, and each change rebuilds the sandbox); merges on green checks. No cool-off here: ratifyr/images' own lock bump already holds every upstream tool for 7 days, and a daily digest would never age past it.",
       "matchManagers": ["custom.regex"],
-      "matchFileNames": [".github/base-images.lock", ".github/codescan.digest"],
+      "matchFileNames": [".github/base-images.lock", ".github/codescan.digest", "agent/src/sandbox/scan_box.py"],
       "groupName": "ratifyr/images digests",
       "minimumReleaseAge": null,
       "automerge": true
@@ -153,6 +153,14 @@
       "matchStrings": ["^(?<currentDigest>sha256:[a-f0-9]{64})"],
       "datasourceTemplate": "docker",
       "depNameTemplate": "ghcr.io/ratifyr/codescan",
+      "currentValueTemplate": "latest"
+    },
+    {
+      "customType": "regex",
+      "description": "The scan image the agent's scan boxes run (agent/src/sandbox/scan_box.py DEFAULT_SCAN_IMAGE, following :latest); scan_box's self-check holds it equal to .github/codescan.digest.",
+      "managerFilePatterns": ["/^agent/src/sandbox/scan_box\\.py$/"],
+      "matchStrings": ["DEFAULT_SCAN_IMAGE = \"(?<depName>ghcr\\.io/ratifyr/codescan)@(?<currentDigest>sha256:[a-f0-9]{64})\""],
+      "datasourceTemplate": "docker",
       "currentValueTemplate": "latest"
     },
     {

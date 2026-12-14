@@ -18,6 +18,9 @@ controller of your deployment.
   x86-64 only.
 - Docker Engine 27 or later with the Compose plugin (`docker compose version`).
 - 5 to 7 GB of image downloads on the first start, and more for each session's sandbox image.
+- About 9.4 GB more for the scan image (`ghcr.io/ratifyr/codescan`), pulled on the first scan: the
+  full check runs in short-lived containers started from it ([docs/SANDBOX.md](docs/SANDBOX.md)). A host
+  with no registry access needs it pulled beforehand, at the digest `AIDW_SCAN_IMAGE` or the release pins.
 - A GitHub account that can create a GitHub App for your user or organization.
 - An Anthropic API key for the organization, or none: each person can instead save their own Claude
   subscription token under **My settings**; a session then runs on the plan of whoever is working on it.
@@ -228,7 +231,7 @@ The stack contacts only these destinations:
   mise registry): dependency installs inside sandboxes, and the on-demand Claude Code CLI install.
 - **Vulnerability databases** (`ghcr.io`, `osv-vulnerabilities.storage.googleapis.com`,
   `grype.anchore.io`): scanner database refreshes.
-- **Image registries**: pulling the ratifyr, SQL Server and sandbox images.
+- **Image registries**: pulling the ratifyr, SQL Server, sandbox and scan images.
 - **An OpenTelemetry endpoint**, only if you set `OTEL_EXPORTER_OTLP_ENDPOINT` in `.env` (and clear
   `OTEL_TRACES_EXPORTER=none`, which keeps tracing off by default).
 

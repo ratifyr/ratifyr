@@ -148,13 +148,14 @@ async def _install(tool: str, entry: dict, volume: str, image: str, pull: str) -
 
 async def run_helper(
     what: str, name: str, image: str, pull: str, volume_mount: str, extra: tuple[str, ...], script: str, *argv: str,
+    rule_image: str | None = None,
 ) -> None:
     """Runs `script` (`sh -c script argv...`, argv[0] its $0) in a short-lived helper container from
-    the sandbox image: root with no capabilities and no-new-privileges, the sandbox seccomp profile,
+    `image` (the sandbox image unless the caller names another): root with no capabilities and no-new-privileges, the sandbox seccomp profile,
     `volume_mount` (a -v spec) the one volume it writes, network allowed with the private ranges
     rejected by a session's own rule -- applied from outside once the container runs, then the
-    marker the script waits for written (local_docker._apply_network_rule). `extra`: more `docker
-    run` args. Raises RuntimeError naming `what` with the helper's own output on any failure; the
+    marker the script waits for written (local_docker._apply_network_rule), from `rule_image` (one with
+    iptables; default `image`). `extra`: more `docker run` args. Raises RuntimeError naming `what` with the helper's own output on any failure; the
     helper container is removed either way. Shared by the tool installs and scan_data's refresh."""
     long_timeout = workflow_config.SANDBOX_DOCKER_LONG_TIMEOUT_SECONDS
     returncode, container_id, stderr = await local_docker._run_docker(
@@ -170,7 +171,7 @@ async def run_helper(
     if returncode != 0:
         raise RuntimeError(f"{what}: the helper container did not start: {stderr}")
     try:
-        await local_docker._apply_network_rule(container_id, image)
+        await local_docker._apply_network_rule(container_id, rule_image or image)
         returncode, exit_code, stderr = await local_docker._run_docker("wait", container_id, timeout_seconds=long_timeout)
         if returncode != 0 or exit_code != "0":
             _, out, err = await local_docker._run_docker("logs", container_id)

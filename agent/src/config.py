@@ -961,6 +961,13 @@ _SETTINGS: dict[str, _Setting] = {
         "empty, registry/name@sha256:<64 hex>, or a local image name",
         env_only=True,
     ),
+    "SCAN_IMAGE": _Setting(
+        "str", "AIDW_SCAN_IMAGE", "", "sandbox",
+        "Image the full code scan runs in: a separate, short-lived container with no network that gets a read-only copy of the code. Empty means the published ratifyr/images codescan image, pinned by digest.",
+        "Applies to the next scan. Moving it updates the scanners without rebuilding the sandbox; the Code Health cache key changes with it, so the next Code Health rescans. A registry image must carry an @sha256 digest; a name with no registry (a local build) is used only if it is present locally and is never pulled. Environment variable only, like the sandbox image: the scanners decide what the quality and security gates see.",
+        "empty, registry/name@sha256:<64 hex>, or a local image name",
+        env_only=True,
+    ),
     "SCAN_DATA_REFRESH_MAX_AGE_HOURS": _Setting(
         "int", "AIDW_SCAN_DATA_REFRESH_MAX_AGE_HOURS", "24", "sandbox",
         "How old the host's vulnerability databases (trivy, OSV) may get before a session start refreshes them into a read-only volume the sandboxes scan from. 0 never refreshes (for hosts with no internet access).",

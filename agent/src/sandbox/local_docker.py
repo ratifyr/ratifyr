@@ -307,7 +307,7 @@ async def _container_repo_branch(container_name: str) -> str | None:
 
 def _create_args(
     container_name: str, session_id: str, pull: str, repo_clone_url: str, branch: str, work_branch: str,
-    provider: str, runtime_auth_token: str, ref: str, scan_data_args: list[str],
+    provider: str, runtime_auth_token: str, ref: str,
 ) -> list[str]:
     """The `docker create` argv for a session's sandbox container, image `ref` last: its name and
     session label, the capability set and seccomp profile, the tmpfs dirs, the cache/workspace/tools/
@@ -354,8 +354,6 @@ def _create_args(
         f"{_WS_VOLUME_PREFIX}{session_id}:/workspace",
         # The on-demand tools' root-owned volumes, read-only (tools_installer.mount_args).
         *tools_installer.mount_args(),
-        # The scan-data volume, read-only; scanners read it once it holds data (scan_data).
-        *scan_data_args,
         "-e",
         f"REPO_CLONE_URL={repo_clone_url}",
         "-e",
@@ -590,12 +588,13 @@ class LocalDockerProvider(TrackedSandboxProvider[_RunningSandbox]):
         # The Claude CLI is not in the image: a claude session waits for its install (a no-op once the
         # host has the locked version; a copilot session installs nothing). Outside self._lock, like
         # Core Tools below: a first install takes minutes, and every other session's exec waits on it.
-        from . import scan_data, tools_installer
+        from . import scan_box, scan_data, tools_installer
 
         if provider == "claude":
             await tools_installer.ensure("claude", ref)
-        # Fresh vulnerability data in its read-only volume (never raises; also outside the lock).
-        scan_data_args = await scan_data.prepare(ref)
+        # Fresh vulnerability data for the scan boxes (never raises; also outside the lock). The sandbox
+        # itself mounts none: the full scan runs in a scan box (scan_box.py).
+        await scan_data.prepare(scan_box.scan_image(), ref)
         functions_app = ""
         async with self._lock:
             container_name = f"{_CONTAINER_NAME_PREFIX}{session_id}"
@@ -652,7 +651,7 @@ class LocalDockerProvider(TrackedSandboxProvider[_RunningSandbox]):
                 # forever via `docker inspect`.
                 create_args = _create_args(
                     container_name, session_id, pull, repo_clone_url, branch, work_branch,
-                    provider, runtime_auth_token, ref, scan_data_args,
+                    provider, runtime_auth_token, ref,
                 )
 
                 returncode, container_id, stderr = await _run_docker(
@@ -1379,11 +1378,10 @@ def _demo() -> None:
             git_user_token="git-tok-planted", runtime_auth_token="cli-cred-planted", provider="claude",
         ))
 
-    from . import scan_data, tools_installer
+    from . import scan_box, scan_data, tools_installer
 
     ensure = AsyncMock()
-    scan_args = ["-v", f"{scan_data.VOLUME_PREFIX}abc:{scan_data.MOUNT}:ro"]
-    prepare = AsyncMock(return_value=scan_args)
+    prepare = AsyncMock()
     with patch.object(workflow_config, "SANDBOX_PROVISION_RETRY_ATTEMPTS", 1), \
             patch.object(LocalDockerProvider, "_ensure_reaper_running", lambda self: None), \
             patch.object(tools_installer, "ensure", ensure), patch.object(scan_data, "prepare", prepare):
@@ -1394,9 +1392,9 @@ def _demo() -> None:
         create = next(a for a in sent if a[0] == "create")
         mounts = tools_installer.mount_args()
         assert all(m in create for m in mounts) and all(m.endswith(":ro") for m in mounts[1::2]), create
-        # The scan-data volume, read-only, as scan_data.prepare gave it for this image.
-        at = create.index(scan_args[1]) - 1
-        assert create[at:at + len(scan_args)] == tuple(scan_args) and prepare.await_args.args == (DEFAULT_IMAGE,), create
+        # Scan data is refreshed for the scan image (the rule from this sandbox image); the sandbox mounts none.
+        assert prepare.await_args.args == (scan_box.scan_image(), DEFAULT_IMAGE), prepare.await_args
+        assert not any(scan_data.VOLUME_PREFIX in a for a in create), create
         _demo_provision_network_rule(AGENT_UID, _fake_docker, _provision, module, patch, sent)
         _demo_provision_ownership(_fake_docker, _provision, module, patch, sent)
         _demo_provision_tools(_fake_docker, module, patch, ensure, sent)

@@ -22,7 +22,7 @@ What it found is recorded three ways: `.ai-dev-workflow/manifest.json`'s `toolch
 
 ### Who runs what in the sandbox
 
-Two users share a sandbox. The platform (git, the fake IdP, the prober, every check that decides a verdict) runs as `vscode`. Everything that executes repo content (the agent CLIs, installs, builds, tests, Playwright, the app, the scanners) runs as a separate `agent` user (uid 2001), reached only through one root-owned launcher, `/opt/aidw/bin/run-as-agent <run|verify|app|cli>`, the single sudoers entry. Every exec declares its side with `exec_in_sandbox(..., runs_as=...)`; the old `trusted` flag is gone. Platform execs get a clean environment, a root-only `PATH` and a pinned git dir (`/workspace/repo.git`, readable by `agent`, writable only by the platform), and only the platform commits. Secrets live in `/home/vscode` (0700), which `agent` can't enter: the app's env file is injected by the launcher's `app` mode and only that mode carries it, and the CLI credentials reach `agent` only in `cli` mode. On local Docker the host also applies an iptables rule that rejects the private ranges, the metadata address and non-loopback IPv6 (DNS stays open), so repo code can't reach the agent server; ACI is disabled, so no sandbox runs there. After a turn and before every measurement, the platform kills every `agent` process. The mechanism and its known limitations are in [agent/sandbox-image/README.md](../agent/sandbox-image/README.md).
+Two users share a sandbox. The platform (git, the fake IdP, the prober, every check that decides a verdict) runs as `vscode`. Everything that executes repo content (the agent CLIs, installs, builds, tests, Playwright, the app, the quick checks) runs as a separate `agent` user (uid 2001), reached only through one root-owned launcher, `/opt/aidw/bin/run-as-agent <run|verify|app|cli>`, the single sudoers entry. Every exec declares its side with `exec_in_sandbox(..., runs_as=...)`; the old `trusted` flag is gone. Platform execs get a clean environment, a root-only `PATH` and a pinned git dir (`/workspace/repo.git`, readable by `agent`, writable only by the platform), and only the platform commits. Secrets live in `/home/vscode` (0700), which `agent` can't enter: the app's env file is injected by the launcher's `app` mode and only that mode carries it, and the CLI credentials reach `agent` only in `cli` mode. The full scan runs in a separate scan box (below). On local Docker the host also applies an iptables rule that rejects the private ranges, the metadata address and non-loopback IPv6 (DNS stays open), so repo code can't reach the agent server; ACI is disabled, so no sandbox runs there. After a turn and before every measurement, the platform kills every `agent` process. The mechanism and its known limitations are in [agent/sandbox-image/README.md](../agent/sandbox-image/README.md).
 
 ## Third-party components and redistribution
 
@@ -147,33 +147,55 @@ The first Claude session on a host costs one download of about 400 MB; later ses
 before. The build still checks the locked CLI's flags and validates every plugin with it, from a
 build cache that never becomes an image layer.
 
+## The scan box
+
+The full check (every tool in `repo_scan.BOX_TOOLS`: scc, lizard, jscpd, gitleaks, trivy, osv-scanner,
+semgrep and the platform pack, checkov, interrogate, bandit, eslint-security, syft and the nosem
+listing) runs outside the sandbox, in a short-lived container started from ratifyr/images' codescan
+image, pinned by digest (`AIDW_SCAN_IMAGE` overrides it; Renovate moves it with
+`.github/codescan.digest`). Moving that digest updates the scanners without rebuilding the sandbox.
+The quick checks that run while code is written (the Stop hooks' bandit and eslint-security, ruff,
+prettier, the design checks) and the tools that need the workspace's toolchain, its `.git` or a build
+(git churn, the contrast and design checks, the .NET doc build, the outdated-dependency probe, the
+Eval layer, coverage) stay in the sandbox.
+
+- **What it gets.** A read-only copy of the files: for Code Health, the commit's extraction (and its
+  unfiltered twin for the platform pack), copied while the agent sweep's claim is held; for a
+  live-tree scan, the files the next commit would hold (`git ls-files -co --exclude-standard`, listed
+  by the agent). Gitignored files (`.env`, `node_modules/`, `bin/`, `obj/`) never leave the sandbox.
+  The copy is one tar written inside the sandbox, streamed out with `docker cp` (which never follows
+  a link) into a fresh volume, and the platform rule pack is the agent's own copy, installed beside
+  it, so the rule ids stay `opt.aidw.semgrep-rules.aidw-platform.*` whichever scan image runs.
+- **How it is isolated.** No network, a read-only root filesystem, every capability dropped,
+  `no-new-privileges`, the sandbox's seccomp profile and codescan's own uid 10001. No credentials,
+  no environment secrets, no Docker socket. The copy is mounted read-only; scanners write only to a
+  tmpfs. One box per scan, removed with its volume when the scan ends; a box an agent crash leaves
+  behind stops itself (it is `sleep`, run with `--rm`), and its volume is removed a day later.
+- **Never blocking.** A box that cannot start fails its tools (each reads "failed" with the reason),
+  like any tool that cannot run; the scan's other tools still report.
+
 ## Scan data refresh
 
-The image bakes the vulnerability databases (trivy, OSV) and the semgrep rule packs of its build
-day, and every scan runs offline. A session sandbox pinned for weeks still scans with recent
+The scan image bakes the vulnerability databases (trivy, OSV) and the semgrep rule packs of its
+build day, and every scan runs offline. A scan image pinned for weeks still scans with recent
 advisory data:
 
 - **When.** Before a session's container starts, the agent host checks the Docker volume
-  `aidw-scandata-<key>`, where the key hashes the scanbase and codescan images the sandbox copied its
-  scanners from (recorded in its labels), so every sandbox build with the same scanners shares one
-  volume. If its data is older than `AIDW_SCAN_DATA_REFRESH_MAX_AGE_HOURS`
-  (default 24) or absent, it refreshes it. `0` never refreshes, for hosts with no internet access.
-- **Seeded offline.** The image carries trivy's database only as a compressed archive (under 200 MB
-  instead of 1.7 GB) with its sha256 recorded at build. When the volume holds no data and the refresh
-  is off or failed, the same helper checks that hash and unpacks the archive into the volume, with no
-  download; the next start with the refresh on fetches fresh data. OSV's smaller databases (about
-  250 MB) stay in the image as a fallback.
-- **How.** The same short-lived helper container as the on-demand installs, here also with a
-  read-only root filesystem: `trivy image --download-db-only` and osv-scanner's offline databases for
-  npm, NuGet and PyPI, checked the way the image build checks them, then swapped in by renaming a
-  `current` link. A file lock in the volume makes concurrent session starts download once. The two
-  newest downloads are kept, because another session may still be scanning with the older one.
-  Volumes for other keys are removed after a successful refresh, once no container uses them.
-- **Read-only.** Every session mounts the volume read-only at `/opt/aidw/scandata`. trivy reads only
-  `/opt/aidw/scandata/current`; osv-scanner reads it when present and the image's copy otherwise, so a
-  session scans with the newest data even if another session refreshed it later. No session can
-  write the data the platform scans with.
-- **Never blocking.** An offline host or a failed download leaves the session on the data it has,
+  `aidw-scandata-<key>`, where the key is the scan image's id, so every box from the same image
+  shares one volume. If its data is older than `AIDW_SCAN_DATA_REFRESH_MAX_AGE_HOURS` (default 24) or
+  absent, it refreshes it. `0` never refreshes, for hosts with no internet access; the boxes then
+  scan with the image's own databases.
+- **How.** The same short-lived helper container as the on-demand installs, run from the scan image
+  (its trivy and osv-scanner) with a read-only root filesystem, and the network rule a session gets,
+  applied from the sandbox image: `trivy image --download-db-only` and osv-scanner's offline
+  databases for npm, NuGet and PyPI, checked the way the image build checks them, then swapped in by
+  renaming a `current` link. A file lock in the volume makes concurrent session starts download
+  once. The two newest downloads are kept, because another box may still be scanning with the older
+  one. Volumes for other keys are removed after a successful refresh, once no container uses them.
+- **Read-only.** Every scan box mounts the volume read-only at `/opt/aidw/scandata`. trivy and
+  osv-scanner read `/opt/aidw/scandata/current` when present and the image's copy otherwise. Nothing
+  a session runs can write the data the platform scans with.
+- **Never blocking.** An offline host or a failed download leaves the boxes on the data they have,
   with a warning in the agent log. If no trivy database is available at all, the scan reports trivy
   as degraded with that reason; it never scans without one.
 - **Disclosed.** Each scan records trivy's database date. The Metrics Report's Code Health context

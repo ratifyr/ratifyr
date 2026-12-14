@@ -1,0 +1,418 @@
+"""The scan box: the full check runs in a short-lived container of its own, never in the workspace.
+
+The scanners (repo_scan.BOX_TOOLS: the static tools that neither run repository code nor need an
+install) come from ratifyr/images' codescan image, pinned by digest (DEFAULT_SCAN_IMAGE, or
+AIDW_SCAN_IMAGE). Moving that digest updates every scanner and its baked data; the session sandbox is
+not rebuilt. The workspace keeps only what runs while code is being written (the Stop hooks' quick
+checks) and the tools that need its toolchain or a build (repo_scan's other ToolSpecs).
+
+One box per scan (open_box):
+
+1. Snapshot, inside the sandbox, as one tar file, by the side allowed to read the content: a commit
+   extraction (code_health.extract_commit) and its unfiltered twin by the platform, or the live tree's
+   files the next commit would hold (`git ls-files -co --exclude-standard`) by the agent, so a link the
+   agent plants can never make the platform read its own secrets.
+2. Copy-out: `docker cp <sandbox>:<tar> -` (which never follows a link) piped into a filler container
+   that unpacks it into a fresh volume, aidw-scansrc-<tag>, next to the platform rule pack the agent
+   ships itself (agent/sandbox-image/semgrep/aidw-platform). The bytes stream; the agent never holds
+   the tree in memory. A marker file names the snapshot, and the box checks it before it scans.
+3. The box: no network, read-only root filesystem, no capabilities, no-new-privileges, the sandbox's
+   seccomp profile, codescan's own uid 10001, no credentials and no Docker socket. The volume is
+   mounted read-only at MOUNT, so the platform pack sits at its fixed path
+   (/opt/aidw/semgrep-rules/aidw-platform: rule ids stay `opt.aidw.semgrep-rules.aidw-platform.*`)
+   and the tree at TREE; scanners write only to a tmpfs at TREE/agent-work. The session's scan-data
+   volume (sandbox/scan_data.py) is mounted read-only at /opt/aidw/scandata.
+4. ScanBox.exec_in_sandbox has the provider's signature, so repo_scan runs its tools against the box
+   exactly as it ran them against the sandbox (`runs_as` means nothing here: the box has one user).
+5. Teardown: the snapshot tar goes once copied, the box and the volume in `finally`. A box outlives a
+   crashed agent by at most `lifetime_seconds` (it is `sleep`, run with --rm); a crash's volume is
+   removed by a later open once it is a day old (its name carries its creation time; one still mounted
+   refuses removal).
+
+A probe box (open_box with source=None) has no tree: it answers version probes for the Code Health
+cache key (repo_scan.toolchain_lines, code_health._platform_data_line) before any extraction.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import posixpath
+import secrets
+import shlex
+import sys
+import tarfile
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .. import config as workflow_config
+from . import local_docker, scan_data
+from .provider import ExecResult
+
+logger = logging.getLogger(__name__)
+
+# ghcr.io/ratifyr/codescan, pinned by digest: equal to .github/codescan.digest (release.yml checks it;
+# Renovate moves both in its ratifyr/images digest group).
+DEFAULT_SCAN_IMAGE = "ghcr.io/ratifyr/codescan@sha256:348e38bd6f18e84d74fe2377bd7f90d49b139c2dfc753b8b58d0ad835450caac"
+LABEL = "org.ratifyr.scan-box"
+VOLUME_PREFIX = "aidw-scansrc-"
+MOUNT = "/opt/aidw"
+TREE = f"{MOUNT}/tree"
+_MARKER = ".aidw-snapshot"
+_SCAN_UID = "10001"  # codescan's own USER
+_LEFTOVER_AGE_SECONDS = 86400  # a scan volume this old is a crashed agent's: no scan runs a day
+_PLATFORM_RULES = Path(__file__).resolve().parents[2] / "sandbox-image" / "semgrep" / "aidw-platform"
+_ISOLATION = (
+    "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    "--security-opt", f"seccomp={local_docker.SECCOMP_PROFILE}",
+)
+# Unpacks the snapshot ($1, the one member of docker cp's archive) into the volume, then makes the tree
+# readable by the box's user and writable by nobody but root (the box never runs as root).
+_FILL = (
+    'set -eu; tar -xOf - "$1" | tar -x -C /v --no-same-owner --no-same-permissions; '
+    'mkdir -p /v/tree/agent-work /v/scandata /v/semgrep-rules; printf %s "$2" > /v/' + _MARKER + "; "
+    "chmod -R a+rX,go-w /v"
+)
+
+
+def scan_image() -> str:
+    """The image every scan box runs: AIDW_SCAN_IMAGE if set, else DEFAULT_SCAN_IMAGE. Read at each open."""
+    return (workflow_config.SCAN_IMAGE or "").strip() or DEFAULT_SCAN_IMAGE
+
+
+@dataclass(frozen=True)
+class ScanBox:
+    """A running scan box: execs run in `workdir` (TREE, or / for a probe box)."""
+    container_id: str
+    workdir: str
+
+    async def exec_in_sandbox(
+        self, session_id: str, command: str, *, runs_as: str = "", timeout_seconds: float | None = None,
+        stdin: bytes | None = None,
+    ) -> ExecResult:
+        """Runs `command` with /bin/sh in the box (the provider's exec signature; `runs_as` and
+        `session_id` mean nothing here). None as the timeout is the docker admin default, as for a
+        sandbox exec."""
+        returncode, stdout, stderr = await local_docker._run_docker(
+            "exec", *(("-i",) if stdin is not None else ()), "-w", self.workdir, self.container_id,
+            "/bin/sh", "-c", command, input_bytes=stdin, timeout_seconds=timeout_seconds,
+        )
+        return ExecResult(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def _rules_tar() -> bytes:
+    """The platform rule pack as a tar (aidw-platform/<file>.yaml, 0644), from the agent's own copy."""
+    files = sorted(_PLATFORM_RULES.glob("*.yaml"))
+    if not files:
+        raise RuntimeError(f"scan box: no platform rule pack at {_PLATFORM_RULES}")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for path in files:
+            data = path.read_bytes()
+            info = tarfile.TarInfo(f"aidw-platform/{path.name}")
+            info.size, info.mode = len(data), 0o644
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+async def _snapshot(provider: Any, thread_id: str, commit_root: str | None, tag: str) -> str:
+    """Writes the snapshot tar inside the sandbox and returns its path: the extraction at `commit_root`
+    and its unfiltered twin (as tree/ and tree.full/) by the platform, else the live tree's
+    committable files (as tree/) by the agent. Raises RuntimeError when the tar cannot be written."""
+    q = shlex.quote
+    if commit_root is not None:
+        parent, name = posixpath.split(commit_root.rstrip("/"))
+        out = f"{parent}/{name}.scan-{tag}.tar"
+        # `S`: a symlink's target is the repo's own text, never renamed.
+        command = f"tar -C {q(parent)} --transform {q(f's,^{name},tree,S')} -cf {q(out)} {q(name)} {q(name + '.full')}"
+        runs_as = "platform"
+    else:
+        out = f"{local_docker.WORKSPACE_DIR_IN_CONTAINER}/agent-work/scan-{tag}.tar"
+        command = (
+            "mkdir -p agent-work && git ls-files -co --exclude-standard -z | "
+            f"tar --null --no-recursion --ignore-failed-read --transform 's,^,tree/,S' -T - -cf {q(out)}"
+        )
+        runs_as = "agent:verify"
+    result = await provider.exec_in_sandbox(
+        thread_id, command, runs_as=runs_as, timeout_seconds=workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS,
+    )
+    if not result.ok:
+        raise RuntimeError(f"scan box: cannot write the snapshot (exit {result.returncode}): {result.stderr or result.stdout}")
+    return out
+
+
+async def _pipe(src: tuple[str, ...], dst: tuple[str, ...], timeout: float) -> str | None:
+    """Runs `docker <src>` with its stdout streamed into `docker <dst>`'s stdin. None when both exit 0,
+    else what went wrong. Both stderrs are read while the bytes flow (a full stderr pipe would stall
+    the copy); both processes are killed on a timeout or a cancellation."""
+    source = await asyncio.create_subprocess_exec(
+        "docker", *src, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    sink = await asyncio.create_subprocess_exec(
+        "docker", *dst, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def pump() -> None:
+        """Copies the source's stdout into the sink's stdin, then closes it."""
+        assert source.stdout is not None and sink.stdin is not None
+        try:
+            while chunk := await source.stdout.read(1 << 16):
+                sink.stdin.write(chunk)
+                await sink.stdin.drain()
+        finally:
+            sink.stdin.close()
+
+    assert source.stderr is not None and sink.stderr is not None
+    try:
+        _, src_err, dst_err, _, _ = await asyncio.wait_for(
+            asyncio.gather(pump(), source.stderr.read(), sink.stderr.read(), source.wait(), sink.wait()), timeout,
+        )
+    except BaseException:
+        for proc in (source, sink):
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        raise
+    if source.returncode == 0 and sink.returncode == 0:
+        return None
+    return (f"docker {src[0]} exit {source.returncode}: {src_err.decode('utf-8', 'replace').strip()} | "
+            f"docker {dst[0]} exit {sink.returncode}: {dst_err.decode('utf-8', 'replace').strip()}")
+
+
+async def _docker(*args: str, what: str, input_bytes: bytes | None = None, long: bool = False) -> str:
+    """`docker <args>`'s stdout; RuntimeError naming `what` with Docker's own error on a non-zero exit."""
+    timeout = workflow_config.SANDBOX_DOCKER_LONG_TIMEOUT_SECONDS if long else None
+    returncode, out, err = await local_docker._run_docker(*args, input_bytes=input_bytes, timeout_seconds=timeout)
+    if returncode != 0:
+        raise RuntimeError(f"scan box: {what} failed (exit {returncode}): {err or out}")
+    return out
+
+
+async def _fill(thread_id: str, snapshot: str, volume: str, image: str, pull: str, tag: str) -> None:
+    """Fills `volume`: the snapshot streamed out of the sandbox, then the platform rule pack."""
+    filler = ("run", "-i", "--rm", "--pull", pull, *_ISOLATION, "--read-only", "--user", "0", "-v", f"{volume}:/v")
+    container = f"{local_docker._CONTAINER_NAME_PREFIX}{thread_id}"
+    error = await _pipe(
+        ("cp", f"{container}:{snapshot}", "-"),
+        (*filler, "--entrypoint", "/bin/sh", image, "-c", _FILL, "fill", posixpath.basename(snapshot), tag),
+        workflow_config.SANDBOX_DOCKER_LONG_TIMEOUT_SECONDS,
+    )
+    if error is not None:
+        raise RuntimeError(f"scan box: copying the snapshot out failed: {error}")
+    await _docker(
+        *filler, "--entrypoint", "/bin/sh", image, "-c",
+        "set -eu; tar -x -C /v/semgrep-rules --no-same-owner; chmod -R a+rX,go-w /v/semgrep-rules",
+        what="installing the platform rule pack", input_bytes=_rules_tar(), long=True,
+    )
+
+
+async def _start(image: str, pull: str, tag: str, volume: str | None, lifetime_seconds: int) -> ScanBox:
+    """Starts the box (see the module docstring) and, with a tree, checks it holds this scan's snapshot
+    (a box that does not is removed, and RuntimeError raised)."""
+    mounts: list[str] = []
+    if volume is not None:
+        mounts = ["-v", f"{volume}:{MOUNT}:ro", "--tmpfs", f"{TREE}/agent-work:uid={_SCAN_UID},gid={_SCAN_UID},mode=0700"]
+    out = await _docker(
+        "run", "-d", "--rm", "--name", f"aidw-scanbox-{tag}", "--label", LABEL, "--pull", pull, *_ISOLATION,
+        "--read-only", "--user", _SCAN_UID, "-e", "HOME=/tmp", "--tmpfs", "/tmp", *mounts,
+        *await scan_data.mount_args(image), "--entrypoint", "/bin/sleep", image, str(lifetime_seconds),
+        what="starting the scan box", long=True,
+    )
+    box = ScanBox(container_id=out.strip(), workdir=TREE if volume is not None else "/")
+    if volume is not None:
+        check = await box.exec_in_sandbox("", f"cat {MOUNT}/{_MARKER} && mkdir -p agent-work/jscpd")
+        if not check.ok or check.stdout.strip().splitlines()[:1] != [tag]:
+            await _quietly("removing the box", lambda: _docker("rm", "-f", box.container_id, what="removing the box"))
+            raise RuntimeError(f"scan box: the volume does not hold this scan's snapshot: {check.stdout or check.stderr}")
+    return box
+
+
+async def _quietly(what: str, step: Callable[[], Awaitable[Any]]) -> None:
+    """Runs a teardown step; a failure is logged, never raised over the scan's own outcome."""
+    try:
+        await step()
+    except Exception:  # noqa: BLE001 -- see docstring
+        logger.warning("scan box: %s failed", what, exc_info=True)
+
+
+@asynccontextmanager
+async def open_box(
+    provider: Any, thread_id: str, *, source: str | None, lifetime_seconds: int,
+) -> AsyncIterator[ScanBox]:
+    """A running scan box for one scan. `source`: "live" (the live tree's committable files), the
+    sandbox path of a commit extraction (code_health.extract_commit), or None (a probe box with no
+    tree). Raises RuntimeError when the snapshot, the copy or the box fails; everything it made is
+    removed on the way out, whatever happened."""
+    image = scan_image()
+    pull = local_docker.image_pull_policy(image)
+    tag = secrets.token_hex(6)
+    volume = f"{VOLUME_PREFIX}{int(time.time())}-{tag}" if source is not None else None
+    snapshot: str | None = None
+    box: ScanBox | None = None
+
+    async def drop_snapshot() -> None:
+        """Removes the snapshot tar from the sandbox, as the side that wrote it."""
+        assert snapshot is not None
+        await provider.exec_in_sandbox(
+            thread_id, f"rm -f -- {shlex.quote(snapshot)}", runs_as="agent" if source == "live" else "platform")
+
+    try:
+        if volume is not None:
+            await _quietly("removing leftover volumes", _prune_leftovers)
+            await _docker("volume", "create", "--label", LABEL, volume, what="creating the snapshot volume")
+            snapshot = await _snapshot(provider, thread_id, None if source == "live" else source, tag)
+            await _fill(thread_id, snapshot, volume, image, pull, tag)
+            await _quietly("removing the snapshot", drop_snapshot)
+            snapshot = None
+        box = await _start(image, pull, tag, volume, lifetime_seconds)
+        yield box
+    finally:
+        if box is not None:
+            await _quietly("removing the box", lambda: _docker("rm", "-f", box.container_id, what="removing the box"))
+        if volume is not None:
+            await _quietly("removing the volume", lambda: _docker("volume", "rm", "-f", volume, what="removing the volume"))
+        if snapshot is not None:
+            await _quietly("removing the snapshot", drop_snapshot)
+
+
+async def _prune_leftovers() -> None:
+    """Removes scan volumes a crashed agent left: labelled, named with a creation time over a day ago.
+    Never one in use (Docker refuses), never a fresh one another scan is still filling."""
+    listed = await _docker("volume", "ls", "-q", "--filter", f"label={LABEL}", what="listing scan volumes")
+    for name in listed.split():
+        created = name.removeprefix(VOLUME_PREFIX).split("-", 1)[0]
+        if created.isdigit() and time.time() - int(created) > _LEFTOVER_AGE_SECONDS:
+            await local_docker._run_docker("volume", "rm", name)
+
+
+def _demo_harness(marker: str | None = None) -> tuple[Any, list[tuple[str, ...]], list[tuple[str, str]], Any]:
+    """(fake provider, docker calls, provider execs (runs_as, command), run(source)): a scripted Docker in
+    which the box's marker reads `marker` (None: the scan's own tag), and run(source) opens a box,
+    runs one exec in it and returns (box, the exec's docker args)."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    sent: list[tuple[str, ...]] = []
+    execs: list[tuple[str, str]] = []
+    state: dict[str, str] = {}
+
+    class _Sandbox:
+        """Stand-in session provider: records each exec with its user."""
+
+        async def exec_in_sandbox(self, _thread_id: str, command: str, *, runs_as: str, **_kw: Any) -> Any:
+            """Records the exec; every one succeeds."""
+            execs.append((runs_as, command))
+            return SimpleNamespace(ok=True, returncode=0, stdout="", stderr="")
+
+    async def _run_docker(*args: str, **kw: Any) -> tuple[int, str, str]:
+        """Stub for local_docker._run_docker: answers the volume listing, the box start and the marker read."""
+        sent.append(args)
+        state["rules"] = state.get("rules") or (kw.get("input_bytes") or b"").hex()
+        if args[:2] == ("volume", "ls"):
+            return 0, f"{VOLUME_PREFIX}1000-aaaa\n{VOLUME_PREFIX}{int(time.time())}-bbbb\n", ""
+        if args[:2] == ("run", "-d"):
+            return 0, "cid\n", ""
+        if args[0] == "exec" and _MARKER in args[-1]:
+            return 0, f"{marker if marker is not None else state['tag']}\n", ""
+        return 0, "", ""
+
+    async def _fake_pipe(src: tuple[str, ...], dst: tuple[str, ...], _timeout: float) -> str | None:
+        """Stub for _pipe: records both sides and the scan's tag (the filler's last argument)."""
+        sent.extend((("pipe-src", *src), ("pipe-dst", *dst)))
+        state["tag"] = dst[-1]
+        return None
+
+    async def _mounts(_image: str) -> list[str]:
+        """Stub for scan_data.mount_args: one read-only scan-data volume."""
+        return ["-v", f"{scan_data.VOLUME_PREFIX}x:{scan_data.MOUNT}:ro"]
+
+    def run(source: str | None) -> tuple[ScanBox, tuple[str, ...]]:
+        """Opens a box on `source` against the fakes, execs `true` in it, and returns the box and that exec."""
+        sent.clear()
+        execs.clear()
+
+        async def _go() -> tuple[ScanBox, tuple[str, ...]]:
+            """The open, one exec, and the close."""
+            async with open_box(_Sandbox(), "t1", source=source, lifetime_seconds=60) as box:
+                await box.exec_in_sandbox("t1", "true", runs_as="agent:verify")
+                return box, sent[-1]
+
+        with patch.object(local_docker, "_run_docker", _run_docker), patch.object(scan_data, "mount_args", _mounts), \
+                patch.object(sys.modules[__name__], "_pipe", _fake_pipe):
+            return asyncio.run(_go())
+
+    return _Sandbox(), sent, execs, run
+
+
+def _demo() -> None:
+    """Offline self-check (`cd agent && uv run python -m src.sandbox.scan_box`): the live and commit
+    snapshots, the isolated filler and box, the marker check, the probe box, teardown on every path, the
+    leftover prune and the image setting."""
+    from unittest.mock import patch
+
+    _, sent, execs, run = _demo_harness()
+    box, exec_args = run("live")
+    # The live snapshot: the committable files, written by the agent inside the repo's ignored agent-work/.
+    (who, snap), (rm_who, rm) = execs
+    assert who == "agent:verify" and "git ls-files -co --exclude-standard -z" in snap and "s,^,tree/,S" in snap, snap
+    assert rm_who == "agent" and rm.startswith("rm -f -- /workspace/repo/agent-work/scan-"), rm
+    # Copy-out: docker cp of that file from this session's sandbox into an isolated root filler.
+    src = next(a for a in sent if a[0] == "pipe-src")
+    dst = next(a for a in sent if a[0] == "pipe-dst")
+    assert src[1:3] == ("cp", f"{local_docker._CONTAINER_NAME_PREFIX}t1:{snap.rsplit(' ', 1)[1]}") and src[3] == "-", src
+    for side in (dst, next(a for a in sent if a[0] == "run" and "-i" in a and a is not dst)):
+        assert all(flag in side for flag in _ISOLATION) and "--read-only" in side, side
+        assert side[side.index("--user") + 1] == "0", side
+    # The box: isolated, read-only, its own uid, the tree read-only at MOUNT, a tmpfs for output, scan data.
+    start = next(a for a in sent if a[:2] == ("run", "-d"))
+    volume = next(a for a in sent if a[:2] == ("volume", "create"))[-1]
+    assert all(flag in start for flag in _ISOLATION) and "--read-only" in start and LABEL in start, start
+    assert start[start.index("--user") + 1] == _SCAN_UID and f"{volume}:{MOUNT}:ro" in start, start
+    assert f"{TREE}/agent-work:uid={_SCAN_UID},gid={_SCAN_UID},mode=0700" in start, start
+    assert f"{scan_data.VOLUME_PREFIX}x:{scan_data.MOUNT}:ro" in start, start
+    assert start[start.index("--entrypoint") + 1:] == ("/bin/sleep", DEFAULT_SCAN_IMAGE, "60"), start
+    assert box == ScanBox("cid", TREE) and exec_args == ("exec", "-w", TREE, "cid", "/bin/sh", "-c", "true"), exec_args
+    # Teardown: the box, then the volume; only a day-old leftover volume is pruned.
+    assert sent[-2:] == [("rm", "-f", "cid"), ("volume", "rm", "-f", volume)], sent[-2:]
+    assert ("volume", "rm", f"{VOLUME_PREFIX}1000-aaaa") in sent and not any("bbbb" in a[-1] for a in sent if a[:2] == ("volume", "rm"))
+    # The rule pack rides into the volume as a tar of the agent's own copy.
+    with tarfile.open(fileobj=io.BytesIO(_rules_tar())) as tar:
+        names = tar.getnames()
+    assert names and all(n.startswith("aidw-platform/") and n.endswith(".yaml") for n in names), names
+
+    # A commit extraction: the platform tars it and its unfiltered twin as tree/ and tree.full/.
+    run("/workspace/scratch/code-health/abc")
+    (who, snap), (rm_who, _) = execs
+    assert who == rm_who == "platform" and "--transform 's,^abc,tree,S'" in snap and snap.endswith(" abc abc.full"), snap
+
+    # A probe box: no tree, no volume, execs from /.
+    box, exec_args = run(None)
+    assert not execs and not any(a[0] in ("volume", "pipe-src") for a in sent) and box.workdir == "/", sent
+    assert exec_args[:3] == ("exec", "-w", "/"), exec_args
+
+    # A volume that does not hold this scan's snapshot (pruned, or another scan's): refused, and torn down.
+    _, sent, execs, run = _demo_harness(marker="someone-else")
+    try:
+        run("live")
+        raise AssertionError("a foreign snapshot must be refused")
+    except RuntimeError as exc:
+        assert "does not hold this scan's snapshot" in str(exc), exc
+    assert sent[-2][:2] == ("rm", "-f") and sent[-1][:3] == ("volume", "rm", "-f"), sent[-2:]
+
+    # The image: the setting when set, else the pinned default -- the very digest CI's own codescan runs
+    # (Renovate moves both in one PR; this holds them together on every PR).
+    pinned = (Path(__file__).resolve().parents[3] / ".github" / "codescan.digest").read_text(encoding="utf-8").strip()
+    assert scan_image() == DEFAULT_SCAN_IMAGE == f"ghcr.io/ratifyr/codescan@{pinned}", (DEFAULT_SCAN_IMAGE, pinned)
+    with patch.object(workflow_config, "SCAN_IMAGE", " ratifyr-codescan:dev "):
+        assert scan_image() == "ratifyr-codescan:dev"
+    print("scan_box self-check passed")
+
+
+if __name__ == "__main__":
+    _demo()
