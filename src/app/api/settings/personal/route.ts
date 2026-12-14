@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { auditIdentity, getServerAuthToken } from "@/auth";
 import { agentFetch } from "@/lib/agent-client";
 import { E2E_GITHUB_ID, E2E_MODE } from "@/lib/e2e";
+import { jsonPassthrough } from "@/lib/session-route";
 
 /**
  * The signed-in person's own settings (agent's /personal-settings, agent/src/personal_settings.py):
@@ -16,7 +17,7 @@ async function identity(): Promise<{ id?: string; by?: string }> {
 }
 
 async function relay(response: Response): Promise<NextResponse> {
-  return NextResponse.json(await response.json().catch(() => ({})), { status: response.status });
+  return jsonPassthrough(response);
 }
 
 const UNAUTHORIZED = { detail: "Unauthorized" };

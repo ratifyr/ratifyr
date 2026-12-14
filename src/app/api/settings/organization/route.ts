@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { auditIdentity, getServerAuthToken, isAdminRequest } from "@/auth";
 import { agentFetch } from "@/lib/agent-client";
 import { E2E_MODE } from "@/lib/e2e";
+import { jsonPassthrough } from "@/lib/session-route";
 
 /**
  * Org-wide coding-agent provider + credential proxy (agent's /org-settings). Two real differences
@@ -24,7 +25,7 @@ export async function GET() {
   const forbidden = await forbidNonAdmin();
   if (forbidden) return forbidden;
   const response = await agentFetch("org-settings");
-  return NextResponse.json(await response.json(), { status: response.status });
+  return jsonPassthrough(response);
 }
 
 export async function PUT(request: Request) {
@@ -59,5 +60,5 @@ export async function PUT(request: Request) {
       updated_by: updatedBy,
     }),
   });
-  return NextResponse.json(await response.json(), { status: response.status });
+  return jsonPassthrough(response);
 }

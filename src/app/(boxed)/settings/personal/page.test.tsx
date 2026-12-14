@@ -68,9 +68,9 @@ describe("PersonalSettingsPage", () => {
     stubFetch([ ["GET /api/settings/personal", () => json({ ...SAVED, claude_token_saved_at: null })] ]);
     render(<PersonalSettingsPage />);
     expect(await screen.findByText("•••••••••••••••• saved")).toBeTruthy();
-    // The buttons sit inside the field's <label>, which names them, so they are found by text.
-    fireEvent.click(screen.getByText("Replace"));
-    expect(screen.getByPlaceholderText(TOKEN_FIELD)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Replace" }));
+    // The caption names the field (and only the field), so a screen reader announces it.
+    expect(screen.getByLabelText("Claude subscription token")).toBe(screen.getByPlaceholderText(TOKEN_FIELD));
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByPlaceholderText(TOKEN_FIELD)).toBeNull();
   });
@@ -81,7 +81,7 @@ describe("PersonalSettingsPage", () => {
       ["DELETE /api/settings/personal", () => json(NONE)],
     ]);
     render(<PersonalSettingsPage />);
-    fireEvent.click(await screen.findByText("Remove"));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
     expect((await screen.findByRole("status")).textContent).toBe("✓ Removed");
     expect(screen.getByPlaceholderText(TOKEN_FIELD)).toBeTruthy();
     const del = fn.mock.calls.find(([, init]) => init?.method === "DELETE");
@@ -140,13 +140,39 @@ describe("PersonalSettingsPage", () => {
     expect(screen.queryByText("unused")).toBeNull();
   });
 
-  it("keeps the field disabled when the settings cannot be read", async () => {
-    const fn = stubFetch([ ["GET /api/settings/personal", () => json({}, 500)] ]);
+  it("says why, and keeps the field disabled, when the settings cannot be read", async () => {
+    stubFetch([ ["GET /api/settings/personal", () => json({}, 500)] ]);
     render(<PersonalSettingsPage />);
-    await waitFor(() => expect(fn).toHaveBeenCalled());
+    expect((await screen.findByRole("alert")).textContent).toContain("Could not load your settings (HTTP 500)");
     const input = screen.getByPlaceholderText<HTMLInputElement>(TOKEN_FIELD);
     fireEvent.change(input, { target: { value: "placeholder-token" } });
     expect(input.disabled).toBe(true);
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save token" }).disabled).toBe(true);
+  });
+
+  it("says why when the settings request never reaches the server", async () => {
+    stubFetch([
+      ["GET /api/settings/personal", () => {
+        throw new TypeError("Failed to fetch");
+      }],
+    ]);
+    render(<PersonalSettingsPage />);
+    expect((await screen.findByRole("alert")).textContent).toContain("Could not load your settings (Failed to fetch)");
+  });
+
+  it("reports a save that never reaches the server, and frees the button", async () => {
+    stubFetch([
+      ["GET /api/settings/personal", () => json(NONE)],
+      ["PUT /api/settings/personal", () => {
+        throw new TypeError("Failed to fetch");
+      }],
+    ]);
+    render(<PersonalSettingsPage />);
+    const input = await screen.findByPlaceholderText<HTMLInputElement>(TOKEN_FIELD);
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.change(input, { target: { value: "placeholder-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save token" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Failed to fetch");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save token" }).disabled).toBe(false);
   });
 });

@@ -32,10 +32,15 @@ export function sessionPath(sessionId: string, rest: string): string {
   return `sessions/${encodeURIComponent(sessionId)}/${rest}`;
 }
 
-/** The agent's JSON answer passed through with its own status; an unparseable body becomes `{}`. */
-export async function jsonPassthrough(response: Response): Promise<Response> {
-  const body = await response.json().catch(() => ({}));
-  return NextResponse.json(body, { status: response.status });
+/** Statuses a response may not carry a body with; NextResponse.json throws on them. */
+const NO_CONTENT_STATUSES = new Set([204, 205, 304]);
+
+/** The agent's JSON answer passed through with its own status (and `headers`); an unparseable body
+ * becomes `{}`, and a no-content status passes through with no body. */
+export async function jsonPassthrough(response: Response, headers?: HeadersInit): Promise<NextResponse> {
+  const init = { status: response.status, headers };
+  if (NO_CONTENT_STATUSES.has(response.status)) return new NextResponse(null, init);
+  return NextResponse.json(await response.json().catch(() => ({})), init);
 }
 
 /** The agent's JSON on success, else `{ error }` with the agent's status. */

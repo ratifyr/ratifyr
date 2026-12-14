@@ -119,9 +119,9 @@ describe("OrganizationSettingsPage provider and credential", () => {
     await loaded();
     const provider = section("Coding agent provider");
     fireEvent.click(provider.getByRole("radio", { name: "Claude Code" }));
-    // The button sits inside the field's <label>, which names it, so it is found by its text.
-    fireEvent.click(provider.getByText("Change"));
-    fireEvent.change(provider.getByPlaceholderText("New credential"), { target: { value: "  placeholder-value  " } });
+    fireEvent.click(provider.getByRole("button", { name: "Change" }));
+    // The caption names the field (and only the field), so a screen reader announces it.
+    fireEvent.change(provider.getByLabelText("API key credential"), { target: { value: "  placeholder-value  " } });
     fireEvent.click(provider.getByRole("button", { name: "Save" }));
 
     expect(await provider.findByRole("status")).toBeTruthy();

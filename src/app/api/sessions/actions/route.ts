@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { agentFetch } from "@/lib/agent-client";
 import { requireAuthorizedSession } from "@/lib/session-access";
+import { jsonPassthrough } from "@/lib/session-route";
 
 /**
  * On-demand session actions ("confirm-reopen" from RequirementsView's post-completion confirm
@@ -47,5 +48,5 @@ export async function POST(request: Request) {
       ...(action === "rewind-to-stage" ? { stage_key: stageKey } : {}),
     }),
   });
-  return NextResponse.json(await response.json(), { status: response.status });
+  return jsonPassthrough(response);
 }

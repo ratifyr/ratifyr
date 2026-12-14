@@ -53,7 +53,10 @@ export function MermaidDiagram({ source, name }: { source: string; name: string 
         // block reliably, the same way a `render()` exception always has.
         await mermaid.parse(source);
         const result = await mermaid.render(diagramId, source);
-        if (!cancelled) setSvg(result.svg);
+        if (!cancelled) {
+          setSvg(result.svg);
+          setError(null);
+        }
       } catch (err) {
         // Should be rare -- the backend's own mmdc render already validated this source at
         // verify time -- but never let a render hiccup take down the whole Plan view.

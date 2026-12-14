@@ -62,6 +62,11 @@ describe("small helpers", () => {
     expect([res.status, await res.json()]).toEqual([422, { detail: "bad" }]);
   });
 
+  it("forward passes a no-content answer through with no body", async () => {
+    const res = await forward(new Response(null, { status: 204 }));
+    expect([res.status, await res.text()]).toEqual([204, ""]);
+  });
+
   it("sendJson sends a JSON body with the method", async () => {
     await sendJson("repo-x", "DELETE", { a: 1 });
     expect(agentFetch).toHaveBeenCalledWith("repo-x", {
@@ -162,6 +167,14 @@ describe("proxyRepoWrite", () => {
     expect(agentBody()).toEqual({ owner: "o", repo: "r", github_token: "gh-token-placeholder" });
     expect(res.status).toBe(201);
   });
+
+  it("E2E mode: no session, the PAT stands in for the caller's token", async () => {
+    e2e.on = true;
+    getServerAuthToken.mockResolvedValue(null);
+    const res = await proxyRepoWrite(put({ owner: "o", repo: "r" }), "PUT", "repo-x", build);
+    expect(res.status).toBe(201);
+    expect(agentBody()).toEqual({ owner: "o", repo: "r", github_token: "pat-e2e" });
+  });
 });
 
 describe("proxyAdminWrite", () => {
@@ -219,6 +232,8 @@ describe("sessionIdFrom / proxySessionAction", () => {
     expect([res.status, await res.json()]).toEqual([202, { id: "s-1" }]);
     const empty = await proxySessionAction(post({ sessionId: "s-1" }), async () => new Response("", { status: 200 }));
     expect(await empty.json()).toEqual({});
+    const none = await proxySessionAction(post({ sessionId: "s-1" }), async () => new Response(null, { status: 204 }));
+    expect([none.status, await none.text()]).toEqual([204, ""]);
   });
 });
 

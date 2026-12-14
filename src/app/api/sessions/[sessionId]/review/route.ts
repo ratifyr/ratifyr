@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { agentFetch } from "@/lib/agent-client";
 import { getAuthorizedSession, isAuthenticated, sandboxCredentials } from "@/lib/session-access";
+import { jsonPassthrough } from "@/lib/session-route";
 
 const NO_STORE = { "Cache-Control": "no-store" };
 
@@ -52,5 +53,5 @@ export async function POST(request: Request, { params }: { params: Promise<{ ses
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ stage, action_id, text, detected_fingerprint, review_id, ...credentials }),
   });
-  return NextResponse.json(await response.json().catch(() => ({})), { status: response.status, headers: NO_STORE });
+  return jsonPassthrough(response, NO_STORE);
 }

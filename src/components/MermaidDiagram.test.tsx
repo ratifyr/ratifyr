@@ -37,6 +37,15 @@ describe("MermaidDiagram", () => {
     expect(mermaid.render).not.toHaveBeenCalled();
   });
 
+  it("drops the error once a corrected source renders", async () => {
+    mermaid.parse.mockRejectedValueOnce(new Error("Syntax error in text"));
+    const { rerender } = render(<MermaidDiagram source="graph TD; A--" name="fixed" />);
+    expect(await screen.findByText("Could not render fixed: Syntax error in text")).toBeTruthy();
+    rerender(<MermaidDiagram source="graph TD; A-->B" name="fixed" />);
+    expect(await screen.findByTestId("diagram-svg")).toBeTruthy();
+    expect(screen.queryByText(/Could not render/)).toBeNull();
+  });
+
   it("uses a generic message when the failure is not an Error", async () => {
     mermaid.render.mockRejectedValueOnce("nope");
     render(<MermaidDiagram source="graph TD; A" name="odd" />);

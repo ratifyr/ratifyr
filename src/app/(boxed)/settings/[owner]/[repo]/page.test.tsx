@@ -784,4 +784,26 @@ describe("RepoSettingsPage DESIGN.md override", () => {
     fireEvent.click(design.getByRole("button", { name: "Save" }));
     expect(await design.findByText("Repository is archived")).toBeTruthy();
   });
+
+  it("names the status when the answer is not JSON, and frees the button", async () => {
+    routes(makeView(), [ ["PUT /api/repos/design-md", () => new Response("<html>Bad gateway</html>", { status: 502 })] ]);
+    await renderPage();
+    const design = section("Design system (DESIGN.md)");
+    fireEvent.click(design.getByRole("button", { name: "Save" }));
+    expect(await design.findByText("save failed (502)")).toBeTruthy();
+    expect(design.getByRole("button", { name: "Save" })).toHaveProperty("disabled", false);
+  });
+
+  it("reports a request that never reached the server, and frees the button", async () => {
+    routes(makeView(), [
+      ["PUT /api/repos/design-md", () => {
+        throw new TypeError("Failed to fetch");
+      }],
+    ]);
+    await renderPage();
+    const design = section("Design system (DESIGN.md)");
+    fireEvent.click(design.getByRole("button", { name: "Save" }));
+    expect(await design.findByText("Failed to fetch")).toBeTruthy();
+    expect(design.getByRole("button", { name: "Save" })).toHaveProperty("disabled", false);
+  });
 });
