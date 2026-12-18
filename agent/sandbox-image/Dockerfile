@@ -922,7 +922,7 @@ RUN set -eux; \
 #     NET_ADMIN.
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends tini=0.19.0-6 sudo=1.9.17p2-1ubuntu3.2 \
+    apt-get install -y --no-install-recommends tini=0.19.0-6 sudo=1.9.17p2-1ubuntu3.3 \
         iptables=1.8.11-2ubuntu3; \
     rm -rf /var/lib/apt/lists/*; \
     gpasswd -M '' sudo; \

@@ -60,11 +60,15 @@ if (-not $NoRebuild) {
         # "latest upstream" tail layers) instead of reusing whatever the layer cache last fetched.
         # --pull: the pinned base and the other FROM images are re-checked against the registry, not
         # taken from whatever this machine cached at its last build.
-        # BASE_IMAGE is ratifyr/images' toolchain, pinned by digest in the Dockerfile (an all-zero
-        # placeholder until it is published). AIDW_TOOLCHAIN_IMAGE names a local build instead (an
-        # image id or a local name such as ratifyr-toolchain:dev); a local base is never pulled.
+        # BASE_IMAGE is ratifyr/images' toolchain, pinned by digest in .github/base-images.lock, as
+        # ci.yml and release.yml pass it (the Dockerfile's own default is an all-zero placeholder).
+        # AIDW_TOOLCHAIN_IMAGE names a local build instead (an image id or a local name such as
+        # ratifyr-toolchain:dev); a local base is never pulled.
         # AIDW_SCANBASE_IMAGE / AIDW_CODESCAN_IMAGE do the same for the two scanner images.
-        $base = if ($env:AIDW_TOOLCHAIN_IMAGE) { @("--build-arg", "BASE_IMAGE=$env:AIDW_TOOLCHAIN_IMAGE") } else { @("--pull") }
+        # @(...) around the whole if: a one-item result unrolls to a bare string, and splatting a
+        # string passes it one character at a time (- - p u l l).
+        $lockedBase = (Select-String -Path .github\base-images.lock -Pattern '^BASE_IMAGE=').Line
+        $base = @(if ($env:AIDW_TOOLCHAIN_IMAGE) { "--build-arg", "BASE_IMAGE=$env:AIDW_TOOLCHAIN_IMAGE" } else { "--pull", "--build-arg", $lockedBase })
         if ($env:AIDW_SCANBASE_IMAGE) { $base += @("--build-arg", "SCANBASE_IMAGE=$env:AIDW_SCANBASE_IMAGE") }
         if ($env:AIDW_CODESCAN_IMAGE) { $base += @("--build-arg", "CODESCAN_IMAGE=$env:AIDW_CODESCAN_IMAGE") }
         docker build @base --build-context src=agent/src --build-context repo=. --build-arg "AIDW_LATEST_REFRESH=$(Get-Date -Format o)" -t ratifyr-sandbox:latest agent/sandbox-image
