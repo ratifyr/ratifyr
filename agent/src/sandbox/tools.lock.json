@@ -4,11 +4,11 @@
     "package": "@anthropic-ai/claude-code",
     "version": "2.1.345",
     "license": "Anthropic Commercial Terms; no redistribution grant, so installed on demand by the host and never baked",
-    "tarball_sha512": "b6f4a1e9b2ef11b77dec03c3df5027a233ab442dc099c463e51f2c17c408422b6edf1dae70e6f590a9939060f0e35923bdaf821897e992dfb0628ba4eb2bf9e9",
+    "tarball_sha512": "9b089f5c5adbb3f58e475a3597c203fb245fe16257f0d1e7b096bda6d21743a7dad31dd5d9d69333eade507fb54f078435bc702d56b4e54c1d3c36c28a22f772",
     "native_url": "https://downloads.claude.ai/claude-code-releases/{version}/linux-{arch}/claude",
     "native_sha256": {
-      "x64": "a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026",
-      "arm64": "50c305fcb8912851ce774429131d94ed6f84edbe3d8d0ed7a59dade5d893acc0"
+      "x64": "ae700e8ead0ca546017716bb07d708b13647de63e0cb9218eed14f3ec59139d6",
+      "arm64": "15c947b38f057fae24a172a02f236e5d08dab8377f2c7b152c41905f59975ac1"
     },
     "signed_by": "npm-registry"
   },
