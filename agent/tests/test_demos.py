@@ -85,6 +85,11 @@ def test_main_demo() -> None:
     _run(["-c", "import main; main._demo()"])
 
 
+def test_run_headless_demo() -> None:
+    """run_headless.py's self-check passes (it sits outside src/ too; its `python -m` starts a run)."""
+    _run(["-c", "import run_headless; run_headless._demo()"])
+
+
 def test_db_migrate_demo() -> None:
     """db_migrate's offline self-check passes; its `python -m` (demo-db.txt) migrates, so it runs here by import."""
     _run(["-c", "from src import db_migrate; db_migrate._demo()"])

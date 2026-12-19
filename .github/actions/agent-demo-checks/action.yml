@@ -44,6 +44,12 @@ runs:
       shell: bash
       working-directory: agent
       run: timeout 120 uv run python -c "import main; main._demo()"
+    # run_headless.py sits outside src/ as well, and its __main__ starts a pipeline run. Its _demo pins the exit
+    # path: the teardowns drain inside the heartbeat, then the checkpointer and the app pool close. Offline.
+    - name: run_headless.py self-check
+      shell: bash
+      working-directory: agent
+      run: timeout 120 uv run python -c "import run_headless; run_headless._demo()"
     # db_migrate's __main__ migrates a live DB (demo-db.txt), so the loop above skips it. Its _demo pins the
     # pre-deploy rule (R111: deploy.yml's pre-swap step never applies a destructive migration). Offline.
     - name: db_migrate pre-deploy self-check

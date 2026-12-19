@@ -248,23 +248,29 @@ async def run(args: argparse.Namespace) -> int:
     thread_id = (args.thread or str(uuid.uuid4())).lower()
     # Same durable checkpointing the server process gets (src/checkpoint.py) -- a crashed
     # headless run's thread can then be resumed instead of redrafting its gated stage. A saver
-    # that can't reach its tables raises here: no run without it. No close is needed at the end:
-    # the saver's pool threads are daemons and its idle executor threads end at exit.
+    # that can't reach its tables raises here: no run without it.
     from src import checkpoint
+    from src.db import pool
 
     await checkpoint.attach_checkpointer(graph)
-    # One owner per sandbox (O1/O2): this process beats the thread's heartbeat for its whole run
-    # -- the server's run_active badge reads it, and every other process refuses to drive the
-    # thread or work in its sandbox while it's fresh. Beat first, then check: a thread another
-    # process owns (the server driving it, its background scan) is refused before this run
-    # touches its row or its sandbox. A run started there in the same instant is settled by
-    # seniority (run_activity.driven_elsewhere): the earlier beat, then the lower pid, proceeds
-    # and the other refuses. run_lock (__main__) still keeps two --thread runs of one thread apart.
-    async with run_activity.heartbeat(thread_id):
-        if run_activity.driven_elsewhere(thread_id):
-            logger.error("thread %s is being run by another process -- finish or stop that run first", thread_id)
-            return 2
-        return await _run_pipeline(args, thread_id)
+    # Closed at the end, a raised exception included (try/finally): the saver's pool and the app pool, so their
+    # connections end with a clean logout rather than being dropped when the process exits.
+    try:
+        # One owner per sandbox (O1/O2): this process beats the thread's heartbeat for its whole run
+        # -- the server's run_active badge reads it, and every other process refuses to drive the
+        # thread or work in its sandbox while it's fresh. Beat first, then check: a thread another
+        # process owns (the server driving it, its background scan) is refused before this run
+        # touches its row or its sandbox. A run started there in the same instant is settled by
+        # seniority (run_activity.driven_elsewhere): the earlier beat, then the lower pid, proceeds
+        # and the other refuses. run_lock (__main__) still keeps two --thread runs of one thread apart.
+        async with run_activity.heartbeat(thread_id):
+            if run_activity.driven_elsewhere(thread_id):
+                logger.error("thread %s is being run by another process -- finish or stop that run first", thread_id)
+                return 2
+            return await _run_pipeline(args, thread_id)
+    finally:
+        await checkpoint.close_checkpointer()
+        await pool.reset()
 
 
 def _abandoned(outcome: dict) -> bool:
@@ -992,10 +998,11 @@ def _demo() -> None:
     assert not closed and not owned.discarded and registry.get("t-owned") is None, (closed, owned.discarded)
 
     # R2: an abandoned run (here a failed provision) closes its row through the real close_session
-    # (a fake pool), and the teardown that schedules is drained before the beat ends and the
-    # checkpointer closes.
+    # (a fake pool), and the teardown that schedules is drained before the beat ends, then the
+    # checkpointer and the app pool close.
     import contextlib
 
+    from src.db import pool as db_pool
     from src.metrics_report_store import _FakeDb
 
     order: list[str] = []
@@ -1041,7 +1048,7 @@ def _demo() -> None:
             patch.object(run_activity, "heartbeat", _beat), patch.object(run_activity, "driven_elsewhere", lambda _t: False), \
             patch.object(checkpoint, "attach_checkpointer", AsyncMock()), \
             patch.object(checkpoint, "close_checkpointer", AsyncMock(side_effect=lambda: order.append("close_checkpointer"))), \
-            _FakeDb().patched(), \
+            _FakeDb().patched(), patch.object(db_pool, "reset", AsyncMock(side_effect=lambda: order.append("pool reset"))), \
             patch.object(sandbox_factory, "schedule_teardown", _schedule), patch.object(sandbox_factory, "drain_teardowns", _drain), \
             patch.object(module, "get_sandbox_provider", lambda: failing), patch.object(sandbox_factory, "_provider", failing):
         args.requirements_file = str(Path(tmp) / "req.md")
@@ -1052,7 +1059,7 @@ def _demo() -> None:
         except RuntimeError as exc:
             assert str(exc) == "docker create failed", exc
     # The stop finished inside the beat: drained, not cancelled by asyncio.run's end.
-    assert order == ["schedule", "drain", "stopped", "heartbeat exit", "close_checkpointer"], order
+    assert order == ["schedule", "drain", "stopped", "heartbeat exit", "close_checkpointer", "pool reset"], order
     assert registry.get("t-abandoned") is None
     print("run_headless self-check: ok")
 
