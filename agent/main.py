@@ -189,10 +189,11 @@ async def healthz() -> dict[str, str]:
 
 
 def _is_connectivity_error(exc: BaseException | None) -> bool:
-    """An OperationalError/InterfaceError anywhere in the chain. A dead pooled connection fails with
-    08S01, then closing its cursor raises ProgrammingError over it -- the outer error is not the cause."""
+    """A connectivity error (pool.is_connectivity_error) anywhere in the chain. A dead pooled connection
+    fails with 08S01, then closing its cursor raises ProgrammingError over it -- the outer error is not
+    the cause."""
     while exc is not None:
-        if isinstance(exc, pool.CONNECTIVITY_ERRORS):
+        if pool.is_connectivity_error(exc):
             return True
         exc = exc.__cause__ or exc.__context__
     return False
@@ -812,7 +813,7 @@ def _demo_db_boot() -> None:
         assert timeout == _DB_PROBE_LOGIN_TIMEOUT_SECONDS, timeout
         calls.append("probe")
         if calls.count("probe") < 3:
-            raise pool.CONNECTIVITY_ERRORS[0]("HYT00", "Login timeout expired")
+            raise ConnectionResetError("Login timeout expired")
 
     async def _no_sleep(seconds: float) -> None:
         """Stand-in for asyncio.sleep that records the requested delay without waiting."""
@@ -826,30 +827,32 @@ def _demo_db_boot() -> None:
         assert module._db_ready is True
     assert calls == ["probe", "probe", "probe", "lock", "reap"], calls
     assert sleeps == [1.0, 2.0], "exponential backoff"
-    # After boot a connectivity error is a 503 that drops the pool (the next request reconnects).
+    # After boot a connectivity error is a 503 that drops the pool (the next request reconnects). Which driver errors
+    # are connectivity errors is pool.is_connectivity_error's (pool.py's self-check); here a stand-in, `lost`.
     assert app.exception_handlers[pool.Error] is _database_unavailable
-    lost = pool.CONNECTIVITY_ERRORS[0]  # pyodbc's OperationalError; a plain pool.Error stands for a SQL bug
-    # The shape seen live: 08S01 on the dead connection, then the cursor close raises over it.
-    try:
+    assert not _is_connectivity_error(pool.Error("42S02", "Invalid object name"))  # a plain pool.Error: a SQL bug
+    lost = ConnectionResetError
+    with patch.object(pool, "is_connectivity_error", lambda exc: isinstance(exc, lost)):
+        # The shape seen live: 08S01 on the dead connection, then the cursor close raises over it.
         try:
-            raise lost("08S01", "Communication link failure")
-        except lost:
-            raise pool.Error("The cursor's connection has been closed.")  # noqa: B904
-    except pool.Error as chained:
-        assert _is_connectivity_error(chained)
-    assert not _is_connectivity_error(pool.Error("42S02", "Invalid object name"))
-    try:
-        asyncio.run(_database_unavailable(None, pool.Error("42S02", "Invalid object name")))  # type: ignore[arg-type]
-        raise AssertionError("a real SQL error must stay a 500")
-    except pool.Error:
-        pass
-    assert any(m.cls is _DatabaseReadiness for m in app.user_middleware)
-    resets: list[str] = []
-    with patch.object(pool, "reset", AsyncMock(side_effect=lambda: resets.append("common"))):
-        from starlette.requests import Request as _Request
+            try:
+                raise lost("08S01 Communication link failure")
+            except lost:
+                raise pool.Error("The cursor's connection has been closed.")  # noqa: B904
+        except pool.Error as chained:
+            assert _is_connectivity_error(chained)
+        try:
+            asyncio.run(_database_unavailable(None, pool.Error("42S02", "Invalid object name")))  # type: ignore[arg-type]
+            raise AssertionError("a real SQL error must stay a 500")
+        except pool.Error:
+            pass
+        assert any(m.cls is _DatabaseReadiness for m in app.user_middleware)
+        resets: list[str] = []
+        with patch.object(pool, "reset", AsyncMock(side_effect=lambda: resets.append("common"))):
+            from starlette.requests import Request as _Request
 
-        resp = asyncio.run(_database_unavailable(_Request({"type": "http", "path": "/sessions", "headers": []}),
-                                                 lost("08S01", "Communication link failure")))
+            resp = asyncio.run(_database_unavailable(_Request({"type": "http", "path": "/sessions", "headers": []}),
+                                                     lost("08S01 Communication link failure")))
     assert resp.status_code == 503 and resets == ["common"], (resp.status_code, resets)
 
 

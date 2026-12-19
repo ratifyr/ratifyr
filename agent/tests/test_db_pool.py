@@ -302,17 +302,53 @@ def test_probe_connects_and_raises_when_unreachable(monkeypatch: pytest.MonkeyPa
 
 
 def test_driver_errors_are_the_engines_own(monkeypatch: pytest.MonkeyPatch) -> None:
-    """main.py's 503 handler catches pool.Error and pool.CONNECTIVITY_ERRORS: they are the engine's own driver
-    classes, a failed statement raises a pool.Error, and an unreachable server a CONNECTIVITY_ERRORS member."""
+    """main.py's 503 handler catches pool.Error, the engine's own driver class, and asks pool.is_connectivity_error
+    of it: a failed statement is a pool.Error and no connectivity error, an unreachable server both."""
     driver = {"mssql": "pyodbc", "postgres": "psycopg"}[db.engine()]
-    assert {cls.__module__ for cls in (pool.Error, *pool.CONNECTIVITY_ERRORS)} == {driver}
-    with pytest.raises(pool.Error):
+    assert pool.Error.__module__ == driver
+    with pytest.raises(pool.Error) as failed:
         _run(lambda: pool.fetch_val("SELECT n FROM dbo.no_such_table"))
+    assert not pool.is_connectivity_error(failed.value)
     monkeypatch.setenv("AIDW_SQL_SERVER", "127.0.0.1,1")
     monkeypatch.setenv("AIDW_DB_HOST", "127.0.0.1")
     monkeypatch.setenv("AIDW_DB_PORT", "1")
-    with pytest.raises(pool.CONNECTIVITY_ERRORS):
+    with pytest.raises(pool.Error) as unreachable:
         pool.probe(2)
+    assert pool.is_connectivity_error(unreachable.value)
+
+
+def test_a_cancelled_or_deadlocked_statement_is_no_connectivity_error(table: str) -> None:
+    """psycopg's OperationalError also covers a statement the server cancelled (statement_timeout) and a deadlock: the
+    server answered, so neither is a connectivity error (no 503, no pool reset), unlike a refused connection
+    (test_driver_errors_are_the_engines_own). PostgreSQL only: SQL Server's classes are pyodbc's, unchanged."""
+    if db.engine() != "postgres":
+        pytest.skip("PostgreSQL only")
+
+    async def timed_out() -> None:
+        async with pool.acquire() as tx:
+            await tx.execute("SET LOCAL statement_timeout = 100")
+            await tx.execute("SELECT pg_sleep(2)")
+
+    async def crossed(first: str, second: str, mine: asyncio.Event, other: asyncio.Event) -> None:
+        async with pool.acquire() as tx:
+            await tx.execute("UPDATE dbo.pool_test SET v = %s WHERE k = %s", "x", first)
+            mine.set()
+            await other.wait()
+            await tx.execute("UPDATE dbo.pool_test SET v = %s WHERE k = %s", "x", second)
+
+    async def case() -> list[Any]:
+        with pytest.raises(pool.Error) as cancelled:
+            await timed_out()
+        for key in ("dl1", "dl2"):
+            await pool.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", key, "a")
+        one, two = asyncio.Event(), asyncio.Event()
+        results = await asyncio.wait_for(asyncio.gather(crossed("dl1", "dl2", one, two), crossed("dl2", "dl1", two, one),
+                                                        return_exceptions=True), 20)
+        return [cancelled.value, *(r for r in results if r is not None)]
+    errors = _run(case)
+    assert [type(e).__name__ for e in errors] == ["QueryCanceled", "DeadlockDetected"], errors
+    assert [e.sqlstate for e in errors] == ["57014", "40P01"]
+    assert not any(pool.is_connectivity_error(e) for e in errors)
 
 
 @pytest.mark.parametrize("as_role", ["owner", "superuser"])

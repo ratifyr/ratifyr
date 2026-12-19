@@ -46,16 +46,28 @@ _PG_POOL_MAX = 10  # aioodbc's default size; psycopg_pool's maximum would be its
 # then never queue that transaction's commit, or the cancel that would end their wait, behind themselves.
 _PG_THREADS = 2 * _PG_POOL_MAX + 4
 
-# The driver's errors, for main.py's 503 handler: Error is any database error, CONNECTIVITY_ERRORS the ones that
-# mean the server could not be reached or a pooled connection died. Chosen once at import: main.py loads the
-# environment before it imports this module. psycopg_pool's PoolTimeout (an OperationalError) means no connection
-# could be opened in time; a busy pool never raises it, because acquire() waits for a free connection first (_gate).
-Error: type[Exception]
-CONNECTIVITY_ERRORS: tuple[type[Exception], ...]
-if conn.engine() == "postgres":
-    Error, CONNECTIVITY_ERRORS = psycopg.Error, (psycopg.OperationalError, psycopg.InterfaceError)
-else:
-    Error, CONNECTIVITY_ERRORS = pyodbc.Error, (pyodbc.OperationalError, pyodbc.InterfaceError)
+# The driver's base error, for main.py's 503 handler (which asks is_connectivity_error of each). Chosen once at
+# import: main.py loads the environment before it imports this module.
+Error: type[Exception] = psycopg.Error if conn.engine() == "postgres" else pyodbc.Error
+# PostgreSQL SQLSTATEs besides class 08 that mean the server is going away or not yet serving: admin_shutdown,
+# crash_shutdown, cannot_connect_now.
+_PG_SERVER_GONE = frozenset({"57P01", "57P02", "57P03"})
+
+
+def is_connectivity_error(exc: BaseException) -> bool:
+    """Whether `exc` means the database could not be reached or a connection died (main.py answers 503 and drops the
+    pool), rather than that a statement failed on a server that is there. SQL Server: pyodbc's OperationalError and
+    InterfaceError. PostgreSQL: an InterfaceError; an OperationalError with no SQLSTATE, which no server sent (a
+    refused or lost connection, a closed one, psycopg_pool's PoolTimeout, which a busy pool never raises: acquire()
+    waits for a free connection first, _gate); SQLSTATE class 08 (connection_exception); and _PG_SERVER_GONE. Not
+    query_canceled, deadlock_detected, serialization_failure or lock_not_available: OperationalErrors as well, but
+    from a server that answered."""
+    if isinstance(exc, (pyodbc.OperationalError, pyodbc.InterfaceError, psycopg.InterfaceError)):
+        return True
+    if not isinstance(exc, psycopg.OperationalError):
+        return False
+    state = exc.sqlstate
+    return state is None or state.startswith("08") or state in _PG_SERVER_GONE
 
 # E11: the agent's role must not own a table nor bypass privileges, so a SQL injection can't drop or alter the
 # schema; the owner role (bootstrap, migrate) owns it.
@@ -524,6 +536,15 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
     # SELECT COUNT(*) is '' on SQL Server and `count` on PostgreSQL; a repeated name would lose a value.
     assert refused(_columns, [("",)]) and refused(_columns, [("id",), ("ID",)])
     assert _guid(sid.bytes_le) == sid and _guid(None) is None
+    # Connectivity: a lost or refused connection and a server going away; never a statement the server failed.
+    from psycopg import errors as pg
+    for lost in (psycopg.OperationalError("connection failed: Connection refused"), psycopg.InterfaceError("closed"),
+                 psycopg_pool.PoolTimeout("couldn't get a connection"), pg.ConnectionFailure(), pg.AdminShutdown(),
+                 pg.CannotConnectNow(), pyodbc.OperationalError("08S01", "link failure"), pyodbc.InterfaceError()):
+        assert is_connectivity_error(lost), lost
+    for failed in (pg.QueryCanceled(), pg.DeadlockDetected(), pg.SerializationFailure(), pg.LockNotAvailable(),
+                   pg.UndefinedTable(), psycopg.Error("x"), pyodbc.ProgrammingError("42S02", "x"), ValueError()):
+        assert not is_connectivity_error(failed), failed
     print("db.pool self-check: ok")
 
 
