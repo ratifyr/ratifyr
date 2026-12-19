@@ -83,8 +83,8 @@ async def _settle(work: Awaitable[T]) -> T:
             await asyncio.shield(inner)
         except asyncio.CancelledError:
             cancelled = True
-        except Exception:  # noqa: BLE001, S110 -- inner's own error, raised by inner.result() below
-            pass
+        except Exception:  # noqa: BLE001 -- inner finished with its own error: inner.result() below raises it
+            break
     if cancelled:
         if not inner.cancelled():
             inner.exception()  # retrieved: the cancellation wins

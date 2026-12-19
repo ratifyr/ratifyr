@@ -38,15 +38,18 @@ export const KEYWORDS = [
   ["OUTPUT INSERTED", /\bOUTPUT\s+INSERTED\b/],
   ["NVARCHAR", /\bNVARCHAR\b/],
 ];
-// A string literal's opening: an optional prefix (r, b, u, f, rb, fr, ...) that does not continue an identifier.
-const OPENING = /(?:(?<!\w)[rRbBuUfF]{1,2})?('''|"""|'|")/y;
+// A string literal's opening: its quote, after an optional prefix (r, b, u, f, rb, fr, ...) that does not
+// continue an identifier.
+const OPENING = /(?<!\w)[rRbBuUfF]{0,2}('''|"""|'|")/y;
+const blank = (piece) => piece.replace(/[^\n]/g, " ");
 
 /** Where the string whose body starts at `from` closes: the offset of its closing quote (a backslash always
  * escapes the next character, as in Python's tokenizer); a one-line string stops at its line end. */
 function closingQuote(text, from, quote) {
   for (let j = from; j < text.length; j++) {
-    if (text[j] === "\\") j++;
-    else if (text.startsWith(quote, j) || (quote.length === 1 && text[j] === "\n")) return j;
+    const ch = text.charAt(j);
+    if (ch === "\\") j++;
+    else if (text.startsWith(quote, j) || (quote.length === 1 && ch === "\n")) return j;
   }
   return text.length;
 }
@@ -58,33 +61,40 @@ function isDocstring(text, at, lastCode) {
   return (lastCode === "" || lastCode === ":") && text.slice(lineStart, at).trim() === "";
 }
 
+/** The token at offset `i`: a comment (to its line end), a string literal (`quote`, and its body from `start`
+ * to `close`), or one character of code (no `quote`, `code: true`). `end`: the offset after it. */
+function tokenAt(text, i) {
+  if (text.charAt(i) === "#") {
+    const lineEnd = text.indexOf("\n", i);
+    return { end: lineEnd < 0 ? text.length : lineEnd };
+  }
+  OPENING.lastIndex = i;
+  const m = OPENING.exec(text);
+  if (!m) return { end: i + 1, code: true };
+  const quote = m[1], start = i + m[0].length, close = closingQuote(text, start, quote);
+  return { end: Math.min(close + quote.length, text.length), quote, start, close };
+}
+
 /** Python source split into `code` (strings and comments blanked, newlines kept) and its string literals as
  * `{ start, body, doc }` (`start`: the body's offset). */
 // ponytail: one-pass tokenizer; a 3.12 f-string that nests its own quote kind ends early. Use Python's
 // tokenize module if that ever hides SQL.
 function pythonTokens(text) {
-  const code = [...text], strings = [];
-  const blank = (from, to) => { for (let k = from; k < to; k++) if (code[k] !== "\n") code[k] = " "; };
+  const parts = [], strings = [];
   let i = 0, lastCode = "";
   while (i < text.length) {
-    OPENING.lastIndex = i;
-    const m = text[i] === "#" ? null : OPENING.exec(text);
-    if (text[i] === "#") {
-      const end = text.indexOf("\n", i);
-      blank(i, end < 0 ? text.length : end);
-      i = end < 0 ? text.length : end;
-    } else if (m) {
-      const start = i + m[0].length, end = closingQuote(text, start, m[1]);
-      strings.push({ start, body: text.slice(start, end), doc: isDocstring(text, i, lastCode) });
-      blank(i, end + m[1].length);
-      i = end + m[1].length;
-      lastCode = m[1][0];
-    } else {
-      if (!/\s/.test(text[i])) lastCode = text[i];
-      i++;
+    const t = tokenAt(text, i);
+    const piece = text.slice(i, t.end);
+    parts.push(t.code ? piece : blank(piece));
+    if (t.quote) {
+      strings.push({ start: t.start, body: text.slice(t.start, t.close), doc: isDocstring(text, i, lastCode) });
+      lastCode = t.quote.charAt(0);
+    } else if (t.code && piece.trim()) {
+      lastCode = piece;
     }
+    i = t.end;
   }
-  return { code: code.join(""), strings };
+  return { code: parts.join(""), strings };
 }
 
 /** The findings in one file (`rel`: its path from the repository root), as "path:line: what" lines. */

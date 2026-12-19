@@ -2,7 +2,7 @@
 the dialect's statements, sync transactions, session locks and the probe.
 
 THROWAWAY database only (ci.yml's `db` job): `AIDW_DB_TESTS=1 uv run pytest -m db tests/test_db_pool.py`. The
-module creates one uniquely named table and drops it afterwards.
+module creates dbo.pool_test (dropping any left by an aborted run) and drops it afterwards.
 """
 
 from __future__ import annotations
@@ -52,28 +52,29 @@ def _run(case: Callable[[], Awaitable[Any]]) -> Any:
 
 @pytest.fixture(scope="module")
 def table() -> Iterator[str]:
-    """A fresh table (k, v, id identity, updated_at) for the module, dropped afterwards."""
-    name = f"dbo.pool_test_{uuid.uuid4().hex[:12]}"
+    """A fresh dbo.pool_test (k, v, id identity, updated_at) for the module, dropped afterwards. The tests
+    spell its name in their SQL: literal statements, no string-built SQL."""
     identity, stamp, _, _ = DDL[db.engine()]
     with pool.sync_tx(as_owner=True) as tx:
-        tx.execute(f"CREATE TABLE {name} (k VARCHAR(64) NOT NULL PRIMARY KEY, v VARCHAR(64) NULL, "
+        tx.execute("DROP TABLE IF EXISTS dbo.pool_test")
+        tx.execute(f"CREATE TABLE dbo.pool_test (k VARCHAR(64) NOT NULL PRIMARY KEY, v VARCHAR(64) NULL, "
                    f"id {identity} NOT NULL, updated_at {stamp} NULL)")
-    yield name
+    yield "dbo.pool_test"
     with pool.sync_tx(as_owner=True) as tx:
-        tx.execute(f"DROP TABLE {name}")
+        tx.execute("DROP TABLE dbo.pool_test")
 
 
 def test_acquire_commits_a_clean_block_and_rolls_back_a_failed_one(table: str) -> None:
     """Both writes of a clean block land; a block that raises leaves nothing, and its error comes out."""
     async def case() -> None:
         async with pool.acquire() as tx:
-            await tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "c1", "a")
-            await tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "c2", "b")
+            await tx.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", "c1", "a")
+            await tx.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", "c2", "b")
         with pytest.raises(RuntimeError, match="boom"):
             async with pool.acquire() as tx:
-                await tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "r1", "a")
+                await tx.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", "r1", "a")
                 raise RuntimeError("boom")
-        keys = await pool.fetch_all(f"SELECT k FROM {table} WHERE k IN (%s, %s, %s) ORDER BY k", "c1", "c2", "r1")
+        keys = await pool.fetch_all("SELECT k FROM dbo.pool_test WHERE k IN (%s, %s, %s) ORDER BY k", "c1", "c2", "r1")
         assert keys == [{"k": "c1"}, {"k": "c2"}]
     _run(case)
 
@@ -87,13 +88,13 @@ def test_fetch_normalizes_rows_and_execute_counts_rows(table: str) -> None:
         assert row == {"mixed_name": "x", "session_id": str(sid)}
         assert await pool.fetch_val(f"SELECT {cast}", str(sid).upper()) == str(sid)
         assert await pool.fetch_all(f"SELECT {cast} AS ID", str(sid)) == [{"id": str(sid)}]
-        assert await pool.fetch_one(f"SELECT k FROM {table} WHERE k = %s", "none") is None
-        assert await pool.fetch_val(f"SELECT k FROM {table} WHERE k = %s", "none") is None
-        assert await pool.fetch_all(f"SELECT k FROM {table} WHERE k = %s", "none") == []
-        await pool.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "n1", "old")
-        await pool.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "n2", "old")
-        assert await pool.execute(f"UPDATE {table} SET v = %s WHERE k IN (%s, %s)", "new", "n1", "n2") == 2
-        assert await pool.execute(f"UPDATE {table} SET v = %s WHERE k = %s", "new", "none") == 0
+        assert await pool.fetch_one("SELECT k FROM dbo.pool_test WHERE k = %s", "none") is None
+        assert await pool.fetch_val("SELECT k FROM dbo.pool_test WHERE k = %s", "none") is None
+        assert await pool.fetch_all("SELECT k FROM dbo.pool_test WHERE k = %s", "none") == []
+        await pool.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", "n1", "old")
+        await pool.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", "n2", "old")
+        assert await pool.execute("UPDATE dbo.pool_test SET v = %s WHERE k IN (%s, %s)", "new", "n1", "n2") == 2
+        assert await pool.execute("UPDATE dbo.pool_test SET v = %s WHERE k = %s", "new", "none") == 0
     _run(case)
 
 
@@ -101,20 +102,20 @@ def test_fetch_refuses_unaliased_or_repeated_columns(table: str) -> None:
     """An unaliased expression (named '' on SQL Server, `count` on PostgreSQL) or a repeated name is refused by
     fetch_one/fetch_all; fetch_val still reads a single unaliased value."""
     async def case() -> None:
-        for sql in (f"SELECT COUNT(*) FROM {table}", f"SELECT k, K FROM {table}"):
+        for sql in ("SELECT COUNT(*) FROM dbo.pool_test", "SELECT k, K FROM dbo.pool_test"):
             with pytest.raises(ValueError, match="alias"):
                 await pool.fetch_one(sql)
             with pytest.raises(ValueError, match="alias"):
                 await pool.fetch_all(sql)
-        assert isinstance(await pool.fetch_val(f"SELECT COUNT(*) FROM {table}"), int)
-        assert await pool.fetch_one(f"SELECT COUNT(*) AS n FROM {table} WHERE k = %s", "none") == {"n": 0}
+        assert isinstance(await pool.fetch_val("SELECT COUNT(*) FROM dbo.pool_test"), int)
+        assert await pool.fetch_one("SELECT COUNT(*) AS n FROM dbo.pool_test WHERE k = %s", "none") == {"n": 0}
     _run(case)
 
 
 async def _leftover_rows(table: str, key: str) -> int:
     """Rows under `key` as a new transaction sees them; a transaction left open on a pooled connection either shows
     its own row or blocks this read past LEFTOVER_WAIT."""
-    return await asyncio.wait_for(pool.fetch_val(f"SELECT COUNT(*) FROM {table} WHERE k = %s", key), LEFTOVER_WAIT)
+    return await asyncio.wait_for(pool.fetch_val("SELECT COUNT(*) FROM dbo.pool_test WHERE k = %s", key), LEFTOVER_WAIT)
 
 
 def test_acquire_closes_the_connection_when_commit_fails(table: str) -> None:
@@ -124,7 +125,7 @@ def test_acquire_closes_the_connection_when_commit_fails(table: str) -> None:
             raise RuntimeError("commit lost")
         with pytest.raises(RuntimeError, match="commit lost"):
             async with pool.acquire() as tx:
-                await tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "cf1", "a")
+                await tx.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", "cf1", "a")
                 connection = tx._conn
                 connection.commit = lost_commit
         aio_pool = await pool._get_pool()
@@ -142,7 +143,7 @@ def test_acquire_closes_the_connection_when_cancelled(table: str, during: str) -
         held: list[Any] = []
         async def body() -> None:
             async with pool.acquire() as tx:
-                await tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", key, "a")
+                await tx.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", key, "a")
                 held.append(tx._conn)
                 if during == "await":
                     await asyncio.sleep(LEFTOVER_WAIT * 6)
@@ -157,7 +158,7 @@ def test_acquire_closes_the_connection_when_cancelled(table: str, during: str) -
             await task
         assert held[0].closed
         assert await _leftover_rows(table, key) == 0
-        await pool.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", key, "b")
+        await pool.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", key, "b")
         assert await _leftover_rows(table, key) == 1
     _run(case)
 
@@ -167,31 +168,31 @@ def test_dialect_statements_run(table: str) -> None:
     async def case() -> None:
         upsert = dialect.upsert(table, ["k"], ["v"], set_now=["updated_at"])
         await pool.execute(upsert, "u1", "first")
-        first = await pool.fetch_one(f"SELECT v, updated_at FROM {table} WHERE k = %s", "u1")
+        first = await pool.fetch_one("SELECT v, updated_at FROM dbo.pool_test WHERE k = %s", "u1")
         await pool.execute(upsert, "u1", "second")
-        second = await pool.fetch_one(f"SELECT v, updated_at FROM {table} WHERE k = %s", "u1")
+        second = await pool.fetch_one("SELECT v, updated_at FROM dbo.pool_test WHERE k = %s", "u1")
         assert first and second and first["v"] == "first" and second["v"] == "second"
         assert isinstance(first["updated_at"], datetime) and second["updated_at"] >= first["updated_at"]
         absent = dialect.insert_if_absent(table, ["k", "v"], ["k"])
         await pool.execute(absent, "i1", "first")
         await pool.execute(absent, "i1", "second")
-        assert await pool.fetch_val(f"SELECT v FROM {table} WHERE k = %s", "i1") == "first"
+        assert await pool.fetch_val("SELECT v FROM dbo.pool_test WHERE k = %s", "i1") == "first"
         new_id = await pool.fetch_val(dialect.insert_returning(table, ["k", "v"], "id"), "ret1", "x")
-        assert new_id == await pool.fetch_val(f"SELECT id FROM {table} WHERE k = %s", "ret1")
+        assert new_id == await pool.fetch_val("SELECT id FROM dbo.pool_test WHERE k = %s", "ret1")
     _run(case)
 
 
 def test_sync_tx_commits_and_rolls_back(table: str) -> None:
     """A clean sync block commits; one that raises leaves nothing."""
     with pool.sync_tx() as tx:
-        assert tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "s1", "a") == 1
+        assert tx.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", "s1", "a") == 1
     with pytest.raises(RuntimeError), pool.sync_tx() as tx:
-        tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "s2", "a")
+        tx.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", "s2", "a")
         raise RuntimeError("boom")
     with pool.sync_tx() as tx:
-        assert tx.fetch_all(f"SELECT k, v FROM {table} WHERE k IN (%s, %s)", "s1", "s2") == [{"k": "s1", "v": "a"}]
-        assert tx.fetch_one(f"SELECT v FROM {table} WHERE k = %s", "s1") == {"v": "a"}
-        assert tx.fetch_val(f"SELECT v FROM {table} WHERE k = %s", "s2") is None
+        assert tx.fetch_all("SELECT k, v FROM dbo.pool_test WHERE k IN (%s, %s)", "s1", "s2") == [{"k": "s1", "v": "a"}]
+        assert tx.fetch_one("SELECT v FROM dbo.pool_test WHERE k = %s", "s1") == {"v": "a"}
+        assert tx.fetch_val("SELECT v FROM dbo.pool_test WHERE k = %s", "s2") is None
 
 
 def _other_process_gets_exclusive(name: str) -> bool:
