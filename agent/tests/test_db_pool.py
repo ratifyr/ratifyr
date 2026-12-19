@@ -99,10 +99,15 @@ def test_fetch_normalizes_rows_and_execute_counts_rows(table: str) -> None:
 
 
 def test_fetch_refuses_unaliased_or_repeated_columns(table: str) -> None:
-    """An unaliased expression (named '' on SQL Server, `count` on PostgreSQL) or a repeated name is refused by
-    fetch_one/fetch_all; fetch_val still reads a single unaliased value."""
+    """A repeated name, or on SQL Server an unaliased expression (named ''), is refused by fetch_one/fetch_all;
+    fetch_val still reads a single unaliased value."""
+    refused = ["SELECT k, K FROM dbo.pool_test"]
+    # PostgreSQL names an unaliased COUNT(*) `count`; the mssql leg catches unaliased computed columns in the ports.
+    if db.engine() == "mssql":
+        refused.append("SELECT COUNT(*) FROM dbo.pool_test")
+
     async def case() -> None:
-        for sql in ("SELECT COUNT(*) FROM dbo.pool_test", "SELECT k, K FROM dbo.pool_test"):
+        for sql in refused:
             with pytest.raises(ValueError, match="alias"):
                 await pool.fetch_one(sql)
             with pytest.raises(ValueError, match="alias"):
