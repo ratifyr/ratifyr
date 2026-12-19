@@ -6,9 +6,10 @@ sandbox-image
 # ...except the platform semgrep rule pack: the agent installs its own copy into every scan box
 # (src/sandbox/scan_box.py), so the rule ids never depend on which scan image runs.
 !sandbox-image/semgrep/aidw-platform/*.yaml
-# Local run state (gitignored): never baked into an image. compose mounts a volume at /app/data, and
-# Docker seeds a new volume from the image, so a baked checkpoints.sqlite would leak into it.
+# A dev machine's agent/data from the SQLite releases (gitignored): it may still hold checkpoints.sqlite, which no
+# image may carry. This line goes once the owner deletes that folder.
 data
+# Local run state (gitignored): never baked into an image.
 agent-work
 build
 *.log

@@ -11,7 +11,8 @@ param([switch]$NoRebuild, [int]$ShutdownTimeout = 30)
 Set-Location $PSScriptRoot
 
 # Stops the process listening on $Port (or $ProcessId). An agent started by `python main.py` wrote
-# a shutdown token to agent\data\shutdown-<port>.token: POST it to /admin/shutdown and the agent
+# a shutdown token to <temp>\ratifyr-agent\shutdown-<port>.token (agent/src/scratch.py; <temp> is Python's
+# tempfile.gettempdir(): TMPDIR, TEMP or TMP, the first one set): POST it to /admin/shutdown and the agent
 # runs its own shutdown -- cancels graph runs and stops their CLI turns inside the sandboxes --
 # before exiting. taskkill /F alone skips all of that, and a turn left running keeps editing the
 # session's workspace with nobody waiting on it. Only after $ShutdownTimeout seconds (or straight
@@ -21,7 +22,8 @@ Set-Location $PSScriptRoot
 # out of reach entirely.
 function Stop-AgentGracefully([int]$ProcessId, [int]$Port, [switch]$AlreadyStopping) {
     $asked = $false
-    $tokenFile = Join-Path $PSScriptRoot "agent\data\shutdown-$Port.token"
+    $temp = @($env:TMPDIR, $env:TEMP, $env:TMP) | Where-Object { $_ } | Select-Object -First 1
+    $tokenFile = Join-Path $temp "ratifyr-agent\shutdown-$Port.token"
     if (Test-Path $tokenFile) {
         try {
             $token = (Get-Content -Raw $tokenFile).Trim()

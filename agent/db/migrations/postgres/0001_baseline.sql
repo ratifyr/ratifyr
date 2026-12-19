@@ -1,5 +1,5 @@
 -- aidw:pre-deploy
--- The PostgreSQL baseline: the end state of SQL Server migrations 0001-0037 (agent/db/migrations/mssql/),
+-- The PostgreSQL baseline: the end state of SQL Server migrations 0001-0037 (agent/db/migrations/mssql/ to 20514a3),
 -- translated. Objects those migrations dropped (projects, repo_vaults, repo_access_matrix, sessions.project_id,
 -- org_settings.credential_kind) are absent. Run as the owner role (db_migrate, from db_bootstrap), which owns
 -- every table; db_bootstrap's default privileges give the agent's role row access to each.

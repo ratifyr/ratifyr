@@ -3,12 +3,11 @@
 Each case records TODAY's behaviour of a store module through its public API only, never SQL, so a later
 task can port the module and run these cases unchanged on another engine. The exceptions are `_reset()`,
 which drops the store pools between cases, as main.py's 503 handler does after a database error, the
-provenance case's portable SQL that empties and restores dbo.provenance_keys, the seq-resync case, which
-seeds and deletes its own rows and runs SQL Server's migration 0037, and the checkpoint cases (PostgreSQL only:
-SQL Server keeps its SQLite saver until it goes), which count a thread's blobs in the saver's tables.
+provenance case's portable SQL that empties and restores dbo.provenance_keys, and the checkpoint cases, which
+count a thread's blobs in the saver's tables.
 
 Point AIDW_DB_TESTS=1 at a THROWAWAY database only (ci.yml's `db` job): `AIDW_DB_TESTS=1 uv run pytest -m db
-tests/test_db_contract.py`, with the AIDW_SQL_* connection variables set. Cases use unique ids and delete what
+tests/test_db_contract.py`, with the AIDW_DB_* connection variables set. Cases use unique ids and delete what
 they created where the module has a delete; tables with none keep their rows under unique repo names. Some
 cases act on the whole database: the running-lock case rekeys every sealed secret (and back), deploy_drain
 fails every in-progress session, the org_settings case rewrites the one org row (restoring what it can), the
@@ -43,7 +42,7 @@ from src import (
     metrics_report_store, org_settings, repo_auth_settings, repo_design_settings, repo_scan_policy, repo_test_config,
     repo_test_users, run_event_store, runtime_settings, seats, secret_store, session_store, verify_check_store,
 )
-from src.db import dialect, pool
+from src.db import pool
 from src.run_events import RunEvent, RunEventType
 
 pytestmark = [
@@ -719,39 +718,6 @@ def test_posture_decision_with_a_stale_seq_writes_nothing(run):
     run(case())
 
 
-@pytest.mark.skipif(os.environ.get("AIDW_DB_ENGINE") == "postgres",
-                    reason="a SQL Server migration: the PostgreSQL baseline starts with the column, nothing to resync")
-def test_seq_resync_migration_matches_the_json(run):
-    """Migration 0037 (0036's backfill again, after the swap) sets detected_auth_seq to the JSON's integer seq, else
-    NULL. SQL, because the module never writes a seq that disagrees with its JSON: the case seeds what the old
-    agent's writes left during the deploy window (seq stale, or NULL on a row it inserted), runs the migration file
-    itself through src.db.pool, and deletes its rows in `finally`. Like the migration, the statement rewrites every
-    row's seq from its JSON, which leaves rows this module wrote as they were."""
-    owner, prefix = "acme", _repo()
-    seeded = {  # repo suffix -> (detected_auth, stale detected_auth_seq, expected after the resync)
-        "seq7": ('{"seq": 7}', 3, 7),           # the old agent's update: JSON moved on, column did not
-        "inserted": ('{"seq": 1}', None, 1),   # the old agent's insert: JSON seq 1, column NULL
-        "noseq": ('{"status": "x"}', 5, None),  # JSON without a seq
-        "notjson": ("not json", None, None),    # text that isn't JSON
-    }
-    resync = (dialect.MIGRATIONS / "mssql" / "0037_repo_auth_detected_seq_resync.sql").read_text(encoding="utf-8")
-
-    async def case():
-        """Seed, run the file, read the column back; always delete the seeded rows."""
-        try:
-            for suffix, (detected, stale, _) in seeded.items():
-                await pool.execute("INSERT INTO dbo.repo_auth_settings (owner, repo, detected_auth, detected_auth_seq) "
-                                   "VALUES (%s, %s, %s, %s)", owner, f"{prefix}-{suffix}", detected, stale)
-            await pool.execute(resync)
-            rows = await pool.fetch_all("SELECT repo, detected_auth_seq FROM dbo.repo_auth_settings "
-                                        "WHERE owner = %s AND repo LIKE %s", owner, f"{prefix}-%")
-            assert {r["repo"]: r["detected_auth_seq"] for r in rows} == {
-                f"{prefix}-{suffix}": expected for suffix, (_, _, expected) in seeded.items()}
-        finally:
-            await pool.execute("DELETE FROM dbo.repo_auth_settings WHERE owner = %s AND repo LIKE %s", owner, f"{prefix}-%")
-    run(case())
-
-
 def test_auth_history_latest(run):
     """append_history twice; latest_history returns the second row. (Append-only: the rows stay.)"""
     repo = _repo()
@@ -867,8 +833,8 @@ def test_code_health_cache_first_writer_wins(run):
 # ---- concurrency ---------------------------------------------------------------------------------------------
 
 async def _concurrently(call: Callable[[int], Awaitable[Any]]) -> None:
-    """CONCURRENT_CALLS calls at once, none raising: every upsert is dialect.upsert/insert_if_absent (MERGE WITH
-    (HOLDLOCK) on mssql, ON CONFLICT on postgres), so concurrent first writes never fail on the primary key."""
+    """CONCURRENT_CALLS calls at once, none raising: every upsert is dialect.upsert/insert_if_absent (ON
+    CONFLICT), so concurrent first writes never fail on the primary key."""
     results = await asyncio.gather(*(call(i) for i in range(CONCURRENT_CALLS)), return_exceptions=True)
     unexpected = [r for r in results if isinstance(r, BaseException)]
     if unexpected:
@@ -1115,10 +1081,8 @@ def test_deploy_drain_returns_promptly(run):
     run(case())
 
 
-# ---- checkpoint (PostgreSQL's saver; SQL Server keeps SQLite until it goes) ---------------------------------
+# ---- checkpoint ----------------------------------------------------------------------------------------------
 
-postgres_saver = pytest.mark.skipif(os.environ.get("AIDW_DB_ENGINE") != "postgres",
-                                    reason="the Postgres saver; SQL Server's SQLite saver is not in the database")
 # The blobs of a thread that no checkpoint of it references (the prune deletes them).
 UNREFERENCED_BLOBS = """
 SELECT COUNT(*) FROM checkpoint_blobs b WHERE b.thread_id = %s AND NOT EXISTS (
@@ -1151,7 +1115,6 @@ def _thread(thread_id: str) -> dict[str, Any]:
     return {"configurable": {"thread_id": thread_id}}
 
 
-@postgres_saver
 @pytest.mark.parametrize("keep", [1, 2])
 def test_checkpoint_prune_keeps_the_latest_with_its_interrupt(run, keep):
     """prune(keep) deletes all but a thread's newest `keep` checkpoints and returns how many it deleted. The latest
@@ -1185,7 +1148,6 @@ def test_checkpoint_prune_keeps_the_latest_with_its_interrupt(run, keep):
     run(case())
 
 
-@postgres_saver
 def test_checkpoint_orphans_are_threads_without_a_session(run):
     """delete_orphans() deletes the checkpoints of a thread with no dbo.sessions row and keeps a session's (E15),
     whatever the case of its thread id (a uuid reads back lowercase; `run_headless --thread` once took it verbatim)."""
@@ -1214,7 +1176,6 @@ def test_checkpoint_orphans_are_threads_without_a_session(run):
     run(case())
 
 
-@postgres_saver
 def test_checkpoint_keeps_a_nul_in_a_string_channel(run):
     """A str channel value with a NUL in it (command, test or model output), which jsonb refuses inline, saves and
     reads back exactly, in every later checkpoint too and after a prune, and the gate still resumes. The config's
@@ -1239,7 +1200,6 @@ def test_checkpoint_keeps_a_nul_in_a_string_channel(run):
     run(case())
 
 
-@postgres_saver
 @pytest.mark.parametrize("variable", ["AIDW_DB_PASSWORD", "AIDW_DB_NAME"])
 def test_checkpoint_attach_fails_loud(run, monkeypatch, variable):
     """attach_checkpointer raises when the database refuses the agent's login (a wrong password; a database that does
@@ -1255,7 +1215,6 @@ def test_checkpoint_attach_fails_loud(run, monkeypatch, variable):
     assert graph.checkpointer == "the graph's boot saver"
 
 
-@postgres_saver
 @pytest.mark.parametrize("tables, refusal", [
     ("behind", "db_bootstrap --apply"), ("missing", "db_bootstrap --apply"), ("ahead", "a newer saver")])
 def test_checkpoint_attach_refuses_tables_not_at_the_saver(run, monkeypatch, tables, refusal):
@@ -1278,7 +1237,6 @@ def test_checkpoint_attach_refuses_tables_not_at_the_saver(run, monkeypatch, tab
     assert graph.checkpointer == "the graph's boot saver"
 
 
-@postgres_saver
 def test_checkpoint_saver_settles_a_cancelled_call(run):
     """A saver call cancelled mid-statement runs to its end in the saver's own thread before the cancellation goes
     on, so its connection goes back idle: every pooled connection is free and none is in a transaction."""
@@ -1316,7 +1274,6 @@ class _NoDefaultExecutor(ThreadPoolExecutor):
         raise AssertionError("a saver call ran in the event loop's default executor")
 
 
-@postgres_saver
 def test_checkpoint_saver_never_uses_the_default_executor():
     """Attach, a put, a read, a delete and close on a loop whose default executor refuses every call: the saver runs
     everything in its own threads (db/pool.py saw the default executor deadlock when blocked statements filled it)."""
@@ -1342,7 +1299,6 @@ def test_checkpoint_saver_never_uses_the_default_executor():
     assert read.checkpoint["channel_values"] == {"topic": "x"} and gone is None, read
 
 
-@postgres_saver
 def test_checkpoint_saver_runs_on_the_default_event_loop(run):
     """A gated run, a list, a read and a delete through the saver on asyncio's default loop. On Windows that is a
     ProactorEventLoop (the agent's asyncio subprocesses need it), which psycopg's async mode refuses; the saver runs
@@ -1365,3 +1321,51 @@ def test_checkpoint_saver_runs_on_the_default_event_loop(run):
     if sys.platform == "win32":
         assert loop == "ProactorEventLoop", loop
     assert listed == 3 and latest.checkpoint["channel_values"]["notes"] == ["draft of loop"] and gone is None
+
+
+PREDATES_UPGRADE = ("This session predates the database upgrade; its run details weren't kept. Its results are in the"
+                    " repository and its pull request.")
+
+
+def test_checkpoint_state_notice_for_a_session_from_before_the_upgrade(run, monkeypatch):
+    """GET /sessions/{id}/checkpoint-state (the workflow page's hydration read): a session that ran (its row has a
+    run_id) but has no checkpoint, as every session from before the database upgrade (their checkpoints were not
+    moved), answers no state and the server's info notice; one with a checkpoint answers its state and no notice, and
+    so does one that never ran."""
+    import httpx
+    from fastapi import FastAPI
+
+    from src import sessions_api
+
+    monkeypatch.setenv("AIDW_AGENT_SHARED_SECRET", "contract-secret")
+    app = FastAPI()
+    app.include_router(sessions_api.router)
+    ran, fresh, saved = _session(), _session(), _session()
+
+    async def case() -> list[Any]:
+        """Three sessions (ran, never ran, ran with a checkpoint), one read each."""
+        await checkpoint.attach_checkpointer(sessions_api.graph)
+        client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agent",
+                                   headers={"x-aidw-secret": "contract-secret"})
+        try:
+            for args in (ran, fresh, saved):
+                await session_store.create_session(**args)
+            for args in (ran, saved):
+                await session_store.touch_run(args["session_id"], run_id="r1", title="Contract case")
+            saver, saved_checkpoint = sessions_api.graph.checkpointer, empty_checkpoint()
+            saved_checkpoint["channel_values"] = {"run_id": "r1"}
+            saved_checkpoint["channel_versions"] = {"run_id": saver.get_next_version(None, None)}
+            await saver.aput({"configurable": {"thread_id": saved["session_id"], "checkpoint_ns": ""}}, saved_checkpoint,
+                             {"source": "input", "step": -1, "parents": {}}, saved_checkpoint["channel_versions"])
+            return [(await client.get(f"/sessions/{args['session_id']}/checkpoint-state")).json()
+                    for args in (ran, fresh, saved)]
+        finally:
+            await client.aclose()
+            for args in (ran, fresh, saved):
+                await checkpoint.delete_thread_checkpoints(args["session_id"])
+                await session_store.delete_session(args["session_id"])
+            await checkpoint.close_checkpointer()
+    ran_body, fresh_body, saved_body = run(case())
+    assert ran_body == {"notice": {"tone": "info", "text": PREDATES_UPGRADE}}, ran_body
+    assert fresh_body == {"notice": None}, fresh_body
+    assert saved_body == {"run_id": "r1", "notice": None}, saved_body

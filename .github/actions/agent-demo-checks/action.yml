@@ -50,6 +50,12 @@ runs:
       shell: bash
       working-directory: agent
       run: timeout 120 uv run python -c "from src import db_migrate; db_migrate._demo()"
+    # move_from_sqlserver's __main__ moves a live SQL Server database (demo-skip.txt). Its _demo pins the source
+    # connection settings (modes, ODBC value escaping) and needs no driver. Offline.
+    - name: move_from_sqlserver self-check
+      shell: bash
+      working-directory: agent
+      run: timeout 120 uv run python -c "from src import move_from_sqlserver; move_from_sqlserver._demo()"
     # Every <stage>-draft / <stage>-audit agent pair names different models (adversarial second opinion).
     - name: draft/audit model diversity
       shell: bash

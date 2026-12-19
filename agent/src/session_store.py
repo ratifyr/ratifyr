@@ -1,4 +1,4 @@
-"""Single source of truth for session metadata (SQL Server, `agent/db/migrations/0001_create_sessions.sql`)
+"""Single source of truth for session metadata (dbo.sessions, `agent/db/migrations/postgres/0001_baseline.sql`)
 -- replaces the git-committed `.ai-dev-workflow/sessions.json` (session_index.py) and the durable
 half of `sandbox/registry.py`'s `_meta`.
 

@@ -198,89 +198,53 @@ jobs:
           status: ${{ job.status }}
 
   # The database contract (Postgres step 1, E5): agent/tests/test_db_contract.py's characterization cases,
-  # tests/test_db_pool.py and the database-only _demo()s (agent/demo-db.txt) on each engine
-  # (AIDW_DB_ENGINE): a throwaway SQL Server, the image docker-compose.yml pins, and a throwaway PostgreSQL 18,
-  # which starts empty, so db_bootstrap creates its roles, database and schema. The passwords are generated
-  # here and die with the job, so they are no secret; that is also why each server is a `docker run` step, not
-  # a `services:` entry (a service starts before any step, and its env cannot read one). openssl's hex is all
-  # lowercase and digits, so a fixed "Aa1-" meets SQL Server's password policy. It runs a container, so it has
-  # the same-repo guard.
+  # tests/test_db_pool.py and the database-only _demo()s (agent/demo-db.txt) on a throwaway PostgreSQL 18, which
+  # starts empty, so db_bootstrap creates its roles, database and schema. The passwords are generated here and die
+  # with the job, so they are no secret; that is also why the server is a `docker run` step, not a `services:` entry
+  # (a service starts before any step, and its env cannot read one). It runs a container, so it has the same-repo
+  # guard.
   db:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        engine: [mssql, postgres]
     defaults:
       run:
         working-directory: agent
     env:
-      AIDW_DB_ENGINE: ${{ matrix.engine }}
-      AIDW_SQL_AUTH: sql-login
-      AIDW_SQL_SERVER: localhost
-      AIDW_SQL_USER: ratifyr
       AIDW_DB_HOST: localhost
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: passwords
         run: |
-          for name in MSSQL_SA_PASSWORD AIDW_SQL_PASSWORD POSTGRES_PASSWORD AIDW_DB_OWNER_PASSWORD AIDW_DB_PASSWORD; do
+          for name in POSTGRES_PASSWORD AIDW_DB_OWNER_PASSWORD AIDW_DB_PASSWORD; do
             value="$(openssl rand -hex 16)Aa1-"
             echo "::add-mask::$value"
             echo "$name=$value" >> "$GITHUB_ENV"
           done
-      # SQL Server Express; its usage data (CEIP) off, as compose's mssql-conf does.
-      - name: mssql
-        if: matrix.engine == 'mssql'
-        run: |
-          printf '[telemetry]\ncustomerfeedback = false\n' > "$RUNNER_TEMP/mssql.conf"
-          docker run -d --name mssql -p 1433:1433 -e ACCEPT_EULA=Y -e MSSQL_PID=Express -e MSSQL_SA_PASSWORD \
-            -v "$RUNNER_TEMP/mssql.conf:/var/opt/mssql/mssql.conf:ro" \
-            mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
-      # db_bootstrap retries a login for about a minute (30 tries 2 s apart while the port refuses); a first start
-      # can take longer, so wait for an sa login first (compose's healthcheck command), at most about 3 minutes.
-      - name: wait for mssql
-        if: matrix.engine == 'mssql'
-        run: |
-          for _ in $(seq 90); do
-            docker exec mssql sh -c '/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -b -Q "SELECT 1" -o /dev/null' && exit 0
-            sleep 2
-          done
-          exit 1
       - name: postgres
-        if: matrix.engine == 'postgres'
         run: |
           docker run -d --name postgres -p 5432:5432 -e POSTGRES_PASSWORD \
             postgres:18@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f
       # Over TCP: the image's first-start initdb runs a server on its socket alone, then restarts it.
       - name: wait for postgres
-        if: matrix.engine == 'postgres'
         run: |
           for _ in $(seq 60); do
             docker exec postgres pg_isready -h 127.0.0.1 -U postgres -q && exit 0
             sleep 2
           done
           exit 1
-      # pyodbc's driver, on both legs (pool.py imports pyodbc); installed only if the runner image lacks it.
-      - name: ODBC Driver 18
-        run: |
-          odbcinst -q -d -n "ODBC Driver 18 for SQL Server" >/dev/null 2>&1 ||
-            { sudo apt-get update && sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18; }
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
       - run: sh fetch-templates.sh
       - run: uv sync --frozen
-      # Creates the database and the agent's login (mssql, as sa) or its owner and agent roles (postgres, as the
-      # superuser), retrying while the server starts, then migrates.
+      # Creates the owner and agent roles and the database as the superuser, retrying while the server starts, then
+      # migrates.
       - run: uv run python -m src.db_bootstrap --apply
       - run: AIDW_DB_TESTS=1 uv run pytest -m db tests/test_db_contract.py tests/test_db_pool.py tests/test_demos.py
       - if: failure()
-        run: docker logs "$AIDW_DB_ENGINE" 2>&1 | tail -50
+        run: docker logs postgres 2>&1 | tail -50
 
-  # The database badge: both engines' legs (a leg each would upload the same badge artifact).
   db-badge:
     needs: db
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -297,10 +261,14 @@ jobs:
           label: database
           status: ${{ needs.db.result }}
 
-  # The move from SQL Server (agent/tests/test_move.py, SELF_HOSTING.md "Upgrade"): both servers at once, as the
-  # db job starts them. The test seeds its own scratch SQL Server database through the store APIs, moves it into
-  # its own scratch PostgreSQL database and reads it back there, so nothing is bootstrapped first. Same
-  # throwaway passwords and same-repo guard as the db job.
+  # The move from SQL Server (agent/tests/test_move.py, SELF_HOSTING.md "Upgrade"): both servers at once. The agent
+  # no longer reaches SQL Server, so the last release that did seeds the source: a second checkout of it (legacy/,
+  # LEGACY_SHA in test_move.py), in a venv of its own, runs test_move.py as a script on that release's code. That
+  # release's db_bootstrap creates a scratch SQL Server database at its last migration, and its store APIs seed one
+  # row in every table and read each back. Then this tree's move tool copies the database into a scratch PostgreSQL
+  # one, and test_move.py reads the same rows back through this tree's store APIs, table by table. Same throwaway
+  # passwords and same-repo guard as the db job; openssl's hex is all lowercase and digits, so a fixed "Aa1-" meets
+  # SQL Server's password policy.
   move:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -317,6 +285,12 @@ jobs:
       AIDW_DB_HOST: localhost
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The last commit with the SQL Server backend (LEGACY_SHA in agent/tests/test_move.py).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 20514a32d1c135abca0be2832263e63590a447ce
+          path: legacy
+          persist-credentials: false
       - name: passwords
         run: |
           for name in MSSQL_SA_PASSWORD AIDW_SQL_PASSWORD POSTGRES_PASSWORD AIDW_DB_OWNER_PASSWORD AIDW_DB_PASSWORD; do
@@ -339,6 +313,9 @@ jobs:
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
       - run: sh fetch-templates.sh
       - run: uv sync --frozen --extra move
+      - name: the last SQL Server release's venv
+        working-directory: legacy/agent
+        run: uv sync --frozen --extra move
       - name: wait for both servers
         run: |
           for _ in $(seq 90); do
@@ -348,7 +325,14 @@ jobs:
             sleep 2
           done
           exit 1
-      - run: AIDW_DB_TESTS=1 uv run pytest -m db tests/test_move.py
+      # -P and PYTHONPATH: `src` is the legacy release's, never this tree's.
+      - name: seed the source with the last SQL Server release
+        working-directory: legacy/agent
+        env:
+          AIDW_DB_ENGINE: mssql
+          PYTHONPATH: .
+        run: uv run --frozen python -P "$GITHUB_WORKSPACE/agent/tests/test_move.py" "$RUNNER_TEMP/move-seed.json"
+      - run: AIDW_DB_TESTS=1 AIDW_MOVE_SEED="$RUNNER_TEMP/move-seed.json" uv run pytest -m db tests/test_move.py
       - if: failure()
         run: for c in mssql postgres; do docker logs "$c" 2>&1 | tail -50; done
 

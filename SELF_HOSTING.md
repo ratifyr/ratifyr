@@ -202,9 +202,11 @@ across once, with the `move` profile. Until it has, the new agent stays up but s
    SQL Server. It refuses a PostgreSQL database that already holds rows, and a failed move leaves
    it empty, so you can fix the cause and run it again. Stored secrets open with the same
    `AIDW_CONFIG_SECRET_KEY`.
-6. Sign in and check your sessions and settings. Keep `mssql-data`, the SQL Server backup and the
-   SQL Server lines in `.env` for as long as you may roll back; afterwards
-   `docker volume rm ratifyr_mssql-data` and delete those lines.
+6. Sign in and check your sessions and settings. A session from before the move keeps its results in
+   its repository and pull request, but not its run details: the old agent's checkpoints (its
+   `agent-data` volume) are not moved, and the session says so. Keep `mssql-data`, `agent-data`, the
+   SQL Server backup and the SQL Server lines in `.env` for as long as you may roll back; afterwards
+   `docker volume rm ratifyr_mssql-data ratifyr_agent-data` and delete those lines.
 
 **Rolling back** is the previous release's compose file and image digests: `docker compose down`,
 check out that release, set its digests in `.env` and `docker compose up -d`. The move never writes
@@ -229,12 +231,11 @@ restore the pre-upgrade backup as well.
 
 ## Backup and restore
 
-Back up the database, the agent's data volume and `.env` together. `AIDW_CONFIG_SECRET_KEY` in
+Back up the database and `.env` together. `AIDW_CONFIG_SECRET_KEY` in
 `.env` seals the secrets stored in the database, and nothing stored can be read without it.
 
 ```sh
 docker compose exec -T postgres pg_dump -U postgres -Fc ratifyr > ratifyr.dump
-docker compose cp agent:/app/data ./agent-data
 ```
 
 To restore, stop the agent, restore the dump and start it again:

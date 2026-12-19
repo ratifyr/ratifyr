@@ -1,4 +1,4 @@
-"""Durable per-run event store (SQL Server, `agent/db/migrations/0006_create_run_events.sql`) --
+"""Durable per-run event store (dbo.run_events, `agent/db/migrations/postgres/0001_baseline.sql`) --
 the durable counterpart to `repo_files.append_ledger_entry`'s ephemeral JSON-lines ledger, which
 lives only inside the sandbox's own workspace and is gone once that sandbox is torn down. Part 2
 (run-visibility UI redesign) needs history that survives that teardown; graph.py's draft/audit/
@@ -79,7 +79,7 @@ _MAX_ROWS_PER_INSERT = 150
 def _event_row_params(event: RunEvent) -> list[Any]:
     """The values one dbo.run_events row binds, in _EVENT_COLUMNS order; payload and token_usage as JSON text,
     NULL when absent. A NULL input/output text is fine in this plain INSERT, which the driver types from the
-    target column (unlike dialect.upsert's MERGE row on SQL Server)."""
+    target column."""
     return [
         event.run_id,
         event.session_id,

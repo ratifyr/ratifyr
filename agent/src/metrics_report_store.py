@@ -1,5 +1,5 @@
-"""The authoritative copy of each run's Metrics Report (SQL Server, `agent/db/migrations/
-0024_metrics_reports.sql`), design spec 2026-10-08 section 4.2.
+"""The authoritative copy of each run's Metrics Report (dbo.metrics_reports,
+`agent/db/migrations/postgres/0001_baseline.sql`), design spec 2026-10-08 section 4.2.
 
 One row per (thread_id, run_id), upserted at finalize. The report model is stored as canonical JSON
 (sorted keys, no whitespace) next to its sha256. A read whose hash no longer matches is refused,

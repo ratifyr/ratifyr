@@ -9,3 +9,5 @@ telemetry
 graph
 e2e_nodes
 rebuild
+# Its `python -m` moves a live SQL Server database; its offline _demo runs by import (test_demos.py, the action).
+move_from_sqlserver

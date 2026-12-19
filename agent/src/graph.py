@@ -325,14 +325,13 @@ class GraphState(TypedDict):
     # Nothing about a fresh top-level GraphState key makes this field any less durable than those.
     #
     # Checkpoint durability (updated 2026-08-31): the graph COMPILES with InMemorySaver, but at
-    # process startup src/checkpoint.py attaches a durable AsyncSqliteSaver (main.py lifespan /
-    # run_headless), so thread state and open interrupts now survive restarts on the ordinary
-    # path. The in-memory saver remains only as the fail-soft boot fallback, and
-    # workflow_persistence.hydrate_state() remains the recovery path for a lost/deleted
-    # checkpoint DB -- intake restores just `stages` from it (never a bare top-level field --
-    # manifest_exists/app_scan/run_baseline_commit are recomputed fresh every run instead of
-    # hydrated, same as this one). So `state.get("provider")` can still come back empty (fresh
-    # thread, fallback boot, lost DB) and the `or await chat_model.get_provider()` fallback stays
+    # process startup src/checkpoint.py attaches the durable PostgreSQL saver (main.py lifespan /
+    # run_headless), so thread state and open interrupts survive restarts. Nothing runs on the
+    # in-memory saver (attach fails loud), and workflow_persistence.hydrate_state() remains the
+    # recovery path for a lost/deleted checkpoint -- intake restores just `stages` from it (never
+    # a bare top-level field -- manifest_exists/app_scan/run_baseline_commit are recomputed fresh
+    # every run instead of hydrated, same as this one). So `state.get("provider")` can still come
+    # back empty (fresh thread, lost checkpoint) and the `or await chat_model.get_provider()` fallback stays
     # this field's ordinary defensive behavior, not a migration shim.
     provider: Literal["copilot", "claude"]
     # Task 1 (backend mode threading, plan Part 2): "yolo"/"draft_verify"/"mission_critical" this
@@ -7622,8 +7621,8 @@ def make_gate_node(stage_spec: StageSpec) -> Callable[[GraphState, RunnableConfi
         # docs/superpowers/plans/part-3-tickets-tasks.md) -- current_stage alone can't tell
         # "still drafting stage_spec.key" apart from "paused at its gate", since
         # update_current_stage only ever fires post-approval (_run_post_approve_hook below),
-        # and LangGraph's interrupt bookkeeping (durable via src/checkpoint.py's sqlite saver,
-        # in-process on the fail-soft fallback) is in either case invisible
+        # and LangGraph's interrupt bookkeeping (durable via src/checkpoint.py's saver)
+        # is invisible
         # to the board's separate GET /sessions DB read. Best-effort and
         # swallowed like every other sandbox-adjacent write in this function: no sandbox
         # registered means no row worth updating (mirrors _run_post_approve_hook's own guard).
@@ -9041,10 +9040,10 @@ def compile_graph():
     assert_pipeline_nodes_registered(builder)
     assert_no_dead_clusters(builder)
     assert_no_stub_stages()
-    # Boot-time saver only: src/checkpoint.py swaps in the durable AsyncSqliteSaver at process
+    # Boot-time saver only: src/checkpoint.py swaps in the durable PostgreSQL saver at process
     # startup (main.py lifespan / run_headless) -- safe as a post-compile attribute assignment
-    # because Pregel resolves self.checkpointer per invoke (verified on langgraph 1.2.10). The
-    # InMemorySaver here is the fail-soft fallback when that attach fails.
+    # because Pregel resolves self.checkpointer per invoke (verified on langgraph 1.2.10). No
+    # graph runs on this InMemorySaver: the routes answer 503 until that attach succeeds.
     checkpointer = InMemorySaver()
     store = InMemoryStore()
     # Async checkpoint durability (Section 3.5): "async" is the documented

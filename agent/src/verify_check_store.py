@@ -1,4 +1,4 @@
-"""Durable per-check verify history (SQL Server, `agent/db/migrations/0022_create_verify_check_results.sql`).
+"""Durable per-check verify history (dbo.verify_check_results, `agent/db/migrations/postgres/0001_baseline.sql`).
 
 One row per CheckResult (gates/checks.py) per verify attempt. The verify nodes call
 `append_results` once per attempt; sessions_api.py reads it back through `list_attempts` (a

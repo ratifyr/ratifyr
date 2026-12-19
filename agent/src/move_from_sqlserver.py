@@ -1,9 +1,10 @@
 """The one-time move of a ratifyr database from SQL Server into PostgreSQL (spec 5.8; roadmap E4, E10).
 
 `python -m src.move_from_sqlserver` (compose: `docker compose --profile move run --rm move`, SELF_HOSTING.md
-"Upgrade") reads the source with today's SQL Server settings (AIDW_SQL_*: windows, sql-login or azure-token, as
-db/conn.py chooses) and writes the target as its schema owner (AIDW_DB_* with AIDW_DB_OWNER_PASSWORD). It prints
-every table's row count.
+"Upgrade") reads the source with the SQL Server release's settings (AIDW_SQL_*: windows, sql-login or azure-token, as
+mode() chooses) and writes the target as its schema owner (AIDW_DB_* with AIDW_DB_OWNER_PASSWORD). It prints
+every table's row count. This module alone reaches SQL Server: pyodbc and azure-identity are the `move` extra
+(pyproject), imported only when a connection opens.
 
 - The source must be at the last SQL Server release's last migration (LAST_SQL_SERVER_MIGRATION). An older one is
   refused: upgrade to that release first, with the agent stopped, so its post-deploy migrations apply.
@@ -17,18 +18,34 @@ every table's row count.
 - Sealed secrets move as they are: the same AIDW_CONFIG_SECRET_KEY opens them, since their AAD names the row, never
   the engine. LangGraph checkpoints are not moved (owner decision, 2026-12-18).
 
-Its tests are tests/test_move.py (ci.yml's `move` job), on live databases.
+Its tests are tests/test_move.py (ci.yml's `move` job), on live databases; the connection settings' offline
+self-check is _demo (run by import: `python -m` moves).
+
+SQL Server connection modes, chosen by AIDW_SQL_AUTH (when unset: `azure-token` if AZURE_SQL_SERVER is set, else
+`sql-login` if AIDW_SQL_USER is set, else `windows`):
+
+- `windows`: Windows Trusted_Connection to AIDW_SQL_LOCAL_SERVER / AIDW_SQL_LOCAL_DATABASE (local dev against an
+  already-provisioned localhost `Ai-Dev-Workflow` DB; no secrets involved).
+- `azure-token` (the hosted edition): AAD auth via a token fetched with DefaultAzureCredential and handed to pyodbc
+  via SQL_COPT_SS_ACCESS_TOKEN -- NOT driver-native ActiveDirectoryMsi, which has a documented history of breaking
+  against Container Apps' App-Service-style managed-identity endpoint (IDENTITY_ENDPOINT/IDENTITY_HEADER).
+- `sql-login` (self-host compose): AIDW_SQL_USER / AIDW_SQL_PASSWORD against AIDW_SQL_SERVER / AIDW_SQL_DATABASE.
 """
 
 from __future__ import annotations
 
+import os
+import struct
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import psycopg
 from psycopg import sql
 
 from .db import conn
+
+if TYPE_CHECKING:
+    import pyodbc
 
 LAST_SQL_SERVER_MIGRATION = "0037_repo_auth_detected_seq_resync.sql"
 BASELINE = "0001_baseline.sql"
@@ -54,8 +71,111 @@ _CONTINUE = ("SELECT setval(pg_get_serial_sequence(%s, %s), COALESCE(MAX({column
              " FROM {table}")
 
 
+_DRIVER = "{ODBC Driver 18 for SQL Server}"
+_SQL_COPT_SS_ACCESS_TOKEN = 1256
+MODES = ("windows", "azure-token", "sql-login")
+
+
 class MoveRefused(Exception):
     """The move did not happen and the target is unchanged; the message says why."""
+
+
+def _odbc_value(value: str) -> str:
+    """One ODBC connection-string value, braced so `;`, `=`, `{` or a leading space in a password
+    cannot end the attribute early; a `}` inside is doubled (the ODBC escaping rule)."""
+    return "{" + value.replace("}", "}}") + "}"
+
+
+def mode() -> str:
+    """The connection mode: AIDW_SQL_AUTH when set (ValueError if unknown), else azure-token when
+    AZURE_SQL_SERVER is set, sql-login when AIDW_SQL_USER is set, otherwise windows."""
+    explicit = os.environ.get("AIDW_SQL_AUTH", "").strip().lower()
+    if explicit:
+        if explicit not in MODES:
+            raise ValueError(f"AIDW_SQL_AUTH={explicit!r}: expected one of {', '.join(MODES)}")
+        return explicit
+    if os.environ.get("AZURE_SQL_SERVER"):
+        return "azure-token"
+    if os.environ.get("AIDW_SQL_USER"):
+        return "sql-login"
+    return "windows"
+
+
+def _windows_connection_string() -> str:
+    """ODBC connection string for a local SQL Server with Windows (trusted) authentication."""
+    server = os.environ.get("AIDW_SQL_LOCAL_SERVER") or "localhost"
+    database = os.environ.get("AIDW_SQL_LOCAL_DATABASE") or "Ai-Dev-Workflow"
+    return (
+        f"DRIVER={_DRIVER};SERVER={server};DATABASE={database};"
+        "Trusted_Connection=yes;TrustServerCertificate=yes;"
+    )
+
+
+def _azure_connection_string() -> str:
+    """ODBC connection string for Azure SQL; the access token is passed separately at connect time."""
+    server = os.environ["AZURE_SQL_SERVER"]
+    database = os.environ["AZURE_SQL_DATABASE"]
+    return f"DRIVER={_DRIVER};SERVER={server};DATABASE={database};Encrypt=yes;"
+
+
+def sql_login_connection_string(*, user: str | None = None, password: str | None = None, database: str | None = None) -> str:
+    """The SQL-login string; the keyword arguments let a caller connect as `sa` to `master` (tests/test_move.py)."""
+    server = os.environ.get("AIDW_SQL_SERVER") or "mssql"
+    database = database or os.environ.get("AIDW_SQL_DATABASE") or "ratifyr"
+    user = user if user is not None else os.environ.get("AIDW_SQL_USER", "")
+    password = password if password is not None else os.environ.get("AIDW_SQL_PASSWORD", "")
+    if not user or not password:
+        raise RuntimeError("AIDW_SQL_AUTH=sql-login needs AIDW_SQL_USER and AIDW_SQL_PASSWORD")
+    # ponytail: TrustServerCertificate=yes -- compose's mssql has a self-signed certificate on a
+    # private network; set AIDW_SQL_TRUST_SERVER_CERTIFICATE=no once the server has a real one.
+    trust = "no" if os.environ.get("AIDW_SQL_TRUST_SERVER_CERTIFICATE", "yes").lower() == "no" else "yes"
+    return (
+        f"DRIVER={_DRIVER};SERVER={server};DATABASE={database};"
+        f"UID={_odbc_value(user)};PWD={_odbc_value(password)};Encrypt=yes;TrustServerCertificate={trust};"
+    )
+
+
+def connect_sql_login(*, user: str, password: str, database: str, timeout: int) -> pyodbc.Connection:
+    """An autocommit connection as SQL login `user` to `database`, with a `timeout`-second login timeout."""
+    import pyodbc
+
+    return pyodbc.connect(sql_login_connection_string(user=user, password=password, database=database),
+                          autocommit=True, timeout=timeout)
+
+
+def _azure_access_token_struct() -> bytes:
+    """An Entra access token for Azure SQL packed as the ODBC SQL_COPT_SS_ACCESS_TOKEN struct. Raises
+    RuntimeError when the optional `move` extra (azure-identity) is not installed."""
+    try:
+        from azure.identity import DefaultAzureCredential
+    except ImportError as exc:  # optional extra: pyproject [project.optional-dependencies] move
+        raise RuntimeError("AZURE_SQL_SERVER is set but azure-identity is not installed: uv sync --extra move") from exc
+
+    token = DefaultAzureCredential().get_token("https://database.windows.net/.default").token
+    token_bytes = token.encode("utf-16-le")
+    return struct.pack("=i", len(token_bytes)) + token_bytes
+
+
+def connection_kwargs() -> dict:
+    """dsn/attrs_before for connect() -- the one place the mode branches."""
+    current = mode()
+    if current == "azure-token":
+        return {
+            "dsn": _azure_connection_string(),
+            "attrs_before": {_SQL_COPT_SS_ACCESS_TOKEN: _azure_access_token_struct()},
+        }
+    if current == "sql-login":
+        return {"dsn": sql_login_connection_string()}
+    return {"dsn": _windows_connection_string()}
+
+
+def connect(*, timeout: int | None = None) -> pyodbc.Connection:
+    """A connection to the source (autocommit off), in mode()'s way. `timeout`: the login timeout in seconds."""
+    import pyodbc
+
+    kwargs = connection_kwargs()
+    extra = {"timeout": timeout} if timeout is not None else {}
+    return pyodbc.connect(kwargs["dsn"], attrs_before=kwargs.get("attrs_before"), **extra)
 
 
 def _table(name: str) -> sql.Composable:
@@ -160,7 +280,7 @@ def run(*, source_conn: Any, target_conninfo: str) -> dict[str, int]:
 
 def _main() -> int:
     """The CLI: moves the AIDW_SQL_* database into the AIDW_DB_* one and prints the counts; 1 when refused."""
-    source = conn.connect(timeout=30)
+    source = connect(timeout=30)
     try:
         counts = run(source_conn=source, target_conninfo=conn.pg_conninfo(as_owner=True))
     except MoveRefused as exc:
@@ -172,6 +292,55 @@ def _main() -> int:
         print(f"{table}: {rows}")
     print(f"moved {sum(counts.values())} rows in {len(counts)} tables")
     return 0
+
+
+def _demo() -> None:  # pragma: no cover -- by import: `python -c "from src import move_from_sqlserver as m; m._demo()"`
+    """Offline self-check of mode selection and every connection string; never connects, needs no pyodbc."""
+    from unittest.mock import patch
+
+    def env(**values: str) -> dict[str, str]:
+        """An environment with every SQL variable cleared and `values` set, so each case starts clean."""
+        # Empty means unset (the code reads `get(...) or default`), so every case starts clean.
+        base = {k: "" for k in ("AIDW_SQL_AUTH", "AZURE_SQL_SERVER", "AZURE_SQL_DATABASE", "AIDW_SQL_USER",
+                                "AIDW_SQL_PASSWORD", "AIDW_SQL_SERVER", "AIDW_SQL_DATABASE",
+                                "AIDW_SQL_LOCAL_SERVER", "AIDW_SQL_LOCAL_DATABASE", "AIDW_SQL_TRUST_SERVER_CERTIFICATE")}
+        return {**base, **values}
+
+    # Inferred mode = what the SQL Server releases inferred; an explicit AIDW_SQL_AUTH wins.
+    with patch.dict(os.environ, env()):
+        assert mode() == "windows"
+        dsn = connection_kwargs()["dsn"]
+        assert "Trusted_Connection=yes" in dsn and "SERVER=localhost" in dsn and "Ai-Dev-Workflow" in dsn, dsn
+    with patch.dict(os.environ, env(AZURE_SQL_SERVER="x.database.windows.net", AZURE_SQL_DATABASE="d")):
+        assert mode() == "azure-token"
+        assert _azure_connection_string() == f"DRIVER={_DRIVER};SERVER=x.database.windows.net;DATABASE=d;Encrypt=yes;"
+    with patch.dict(os.environ, env(AIDW_SQL_USER="ratifyr", AIDW_SQL_PASSWORD="p")):
+        assert mode() == "sql-login"
+        dsn = connection_kwargs()["dsn"]
+        assert dsn == (f"DRIVER={_DRIVER};SERVER=mssql;DATABASE=ratifyr;UID={{ratifyr}};PWD={{p}};"
+                       "Encrypt=yes;TrustServerCertificate=yes;"), dsn
+    with patch.dict(os.environ, env(AIDW_SQL_AUTH="windows", AIDW_SQL_USER="ratifyr", AIDW_SQL_PASSWORD="p")):
+        assert mode() == "windows", "an explicit mode wins over inference"
+    with patch.dict(os.environ, env(AIDW_SQL_AUTH="sql")):
+        try:
+            mode()
+            raise AssertionError("an unknown mode must be refused")
+        except ValueError as exc:
+            assert "sql-login" in str(exc)
+    # A password that would end the attribute early stays inside its braces; `}` is doubled.
+    with patch.dict(os.environ, env(AIDW_SQL_USER="u", AIDW_SQL_PASSWORD="a;b}c=d", AIDW_SQL_SERVER="db,1433",
+                                    AIDW_SQL_TRUST_SERVER_CERTIFICATE="no")):
+        dsn = connection_kwargs()["dsn"]
+        assert "PWD={a;b}}c=d};" in dsn and "SERVER=db,1433;" in dsn and "TrustServerCertificate=no;" in dsn, dsn
+    assert sql_login_connection_string(user="sa", password="s", database="master").count("DATABASE=master;") == 1
+    with patch.dict(os.environ, env(AIDW_SQL_AUTH="sql-login")):
+        try:
+            connection_kwargs()
+            raise AssertionError("sql-login without credentials must say so")
+        except RuntimeError as exc:
+            assert "AIDW_SQL_USER" in str(exc)
+    assert "pyodbc" not in sys.modules, "the connection settings need no driver"
+    print("move_from_sqlserver self-check: ok")
 
 
 if __name__ == "__main__":  # pragma: no cover -- reads and writes live databases; tests/test_move.py covers run()

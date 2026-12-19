@@ -20,7 +20,6 @@ from typing import Any, Awaitable, Callable, Iterator
 
 import pytest
 
-from src import db
 from src.db import dialect, pool
 
 pytestmark = [
@@ -30,11 +29,6 @@ pytestmark = [
 
 AGENT = Path(__file__).resolve().parents[1]
 LOCK_WAIT = 0.6  # seconds a refused hold_lock waits before it answers None
-# Per engine: the test table's identity and timestamp types, a UUID cast, and a one-second statement.
-DDL = {
-    "mssql": ("INT IDENTITY(1,1)", "DATETIME2", "CAST(%s AS UNIQUEIDENTIFIER)", "WAITFOR DELAY '00:00:01'"),
-    "postgres": ("INT GENERATED ALWAYS AS IDENTITY", "TIMESTAMP", "CAST(%s AS UUID)", "SELECT pg_sleep(1)"),
-}
 CANCEL_AFTER = 0.2  # seconds into the body (or into its one-second statement) the task is cancelled
 LEFTOVER_WAIT = 5  # a read that waits longer is blocked by a transaction left open
 # A subprocess (argv: lock name) that tries the exclusive lock once and prints whether it got it.
@@ -55,11 +49,10 @@ def _run(case: Callable[[], Awaitable[Any]]) -> Any:
 def table() -> Iterator[str]:
     """A fresh dbo.pool_test (k, v, id identity, updated_at) for the module, dropped afterwards. The tests
     spell its name in their SQL: literal statements, no string-built SQL."""
-    identity, stamp, _, _ = DDL[db.engine()]
     with pool.sync_tx(as_owner=True) as tx:
         tx.execute("DROP TABLE IF EXISTS dbo.pool_test")
-        tx.execute(f"CREATE TABLE dbo.pool_test (k VARCHAR(64) NOT NULL PRIMARY KEY, v VARCHAR(64) NULL, "
-                   f"id {identity} NOT NULL, updated_at {stamp} NULL)")
+        tx.execute("CREATE TABLE dbo.pool_test (k VARCHAR(64) NOT NULL PRIMARY KEY, v VARCHAR(64) NULL, "
+                   "id INT GENERATED ALWAYS AS IDENTITY NOT NULL, updated_at TIMESTAMP NULL)")
     yield "dbo.pool_test"
     with pool.sync_tx(as_owner=True) as tx:
         tx.execute("DROP TABLE dbo.pool_test")
@@ -83,7 +76,7 @@ def test_acquire_commits_a_clean_block_and_rolls_back_a_failed_one(table: str) -
 def test_fetch_normalizes_rows_and_execute_counts_rows(table: str) -> None:
     """Lowercase keys and lowercase UUID strings from every fetch; None for no row; execute's rowcount."""
     sid = uuid.uuid4()
-    cast = DDL[db.engine()][2]
+    cast = "CAST(%s AS UUID)"
     async def case() -> None:
         row = await pool.fetch_one(f"SELECT %s AS Mixed_Name, {cast} AS Session_Id", "x", str(sid).upper())
         assert row == {"mixed_name": "x", "session_id": str(sid)}
@@ -100,12 +93,9 @@ def test_fetch_normalizes_rows_and_execute_counts_rows(table: str) -> None:
 
 
 def test_fetch_refuses_unaliased_or_repeated_columns(table: str) -> None:
-    """A repeated name, or on SQL Server an unaliased expression (named ''), is refused by fetch_one/fetch_all;
-    fetch_val still reads a single unaliased value."""
-    refused = ["SELECT k, K FROM dbo.pool_test"]
-    # PostgreSQL names an unaliased COUNT(*) `count`; the mssql leg catches unaliased computed columns in the ports.
-    if db.engine() == "mssql":
-        refused.append("SELECT COUNT(*) FROM dbo.pool_test")
+    """A repeated name (two unaliased COUNT(*)s are both `count`) is refused by fetch_one/fetch_all; fetch_val still
+    reads a single unaliased value."""
+    refused = ["SELECT k, K FROM dbo.pool_test", "SELECT COUNT(*), COUNT(k) FROM dbo.pool_test"]
 
     async def case() -> None:
         for sql in refused:
@@ -127,15 +117,15 @@ async def _leftover_rows(table: str, key: str) -> int:
 def test_acquire_closes_the_connection_when_commit_fails(table: str) -> None:
     """A commit that raises leaves the connection closed and out of the pool, and its write is gone."""
     async def case() -> None:
-        def lost_commit() -> None:  # raises when called: aioodbc's commit() is awaited, psycopg's runs in a thread
+        def lost_commit() -> None:  # raises when called, in the pool's worker thread
             raise RuntimeError("commit lost")
         with pytest.raises(RuntimeError, match="commit lost"):
             async with pool.acquire() as tx:
                 await tx.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", "cf1", "a")
                 connection = tx._conn
                 connection.commit = lost_commit
-        shared = await pool._shared_pool()  # its idle (and, for aioodbc, busy) connections
-        held = list(shared._pool) if db.engine() == "postgres" else [*shared._free, *shared._used]
+        shared = await pool._shared_pool()
+        held = list(shared._pool)  # its idle connections
         assert connection.closed and connection not in held
         assert await _leftover_rows(table, "cf1") == 0
     _run(case)
@@ -145,7 +135,7 @@ def test_acquire_closes_the_connection_when_commit_fails(table: str) -> None:
 def test_acquire_closes_the_connection_when_cancelled(table: str, during: str) -> None:
     """A task cancelled inside its block (between statements, or while one runs) leaves the connection closed, and
     the next transaction sees no row and no lock from it."""
-    key, slow = f"cx-{during}", DDL[db.engine()][3]
+    key, slow = f"cx-{during}", "SELECT pg_sleep(1)"
     async def case() -> None:
         held: list[Any] = []
         async def body() -> None:
@@ -226,10 +216,7 @@ def test_a_busy_pool_waits_for_a_connection() -> None:
 def test_row_lock_waits_never_starve_the_lock_holders_commit(table: str) -> None:
     """As many transactions as the pool has connections update one row on a warm pool (every connection open), with
     asyncio's default executor at 8 threads, as on a 4-vCPU host. The ones waiting for the row lock each hold a worker
-    thread; the lock holder's commit and putconn still find one (the pool's own executor), so all of them finish.
-    PostgreSQL only: aioodbc runs on the default executor (deferred, gone with the SQL Server backend)."""
-    if db.engine() != "postgres":
-        pytest.skip("PostgreSQL only")
+    thread; the lock holder's commit and putconn still find one (the pool's own executor), so all of them finish."""
 
     async def hold() -> None:
         async with pool.acquire() as tx:
@@ -255,9 +242,7 @@ def test_reset_lets_the_transactions_in_flight_finish(table: str) -> None:
     """reset() mid-flight (main.py's 503 handler, after one connection was lost): every transaction holding a pooled
     connection, paused between two statements, still finishes on it and commits, and its connection is closed when
     given back to the closed pool; the transactions waiting for a connection (_gate) fail with a pool.Error (the
-    closed pool's PoolClosed). None is left open on the server. PostgreSQL only: aioodbc's reset is unchanged."""
-    if db.engine() != "postgres":
-        pytest.skip("PostgreSQL only")
+    closed pool's PoolClosed). None is left open on the server."""
     in_flight, waiting = pool._PG_POOL_MAX, 3
 
     async def case() -> tuple[list[Any], list[Any]]:
@@ -319,7 +304,7 @@ def _other_process_gets_exclusive(name: str) -> bool:
 
 def test_hold_lock_shared_exclusive_and_timeout() -> None:
     """Shared holders coexist; an exclusive try waits wait_seconds and answers None; release() frees the lock for
-    another process (a pooled ODBC session would otherwise keep it)."""
+    another process."""
     name = f"pool-test-{uuid.uuid4().hex[:12]}"
     a = pool.hold_lock(name, shared=True, wait_seconds=0)
     b = pool.hold_lock(name, shared=True, wait_seconds=0)
@@ -341,7 +326,6 @@ def test_hold_lock_shared_exclusive_and_timeout() -> None:
 def test_probe_connects_and_raises_when_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
     """probe() returns on a reachable database and raises within its timeout on an unreachable one."""
     pool.probe(5)
-    monkeypatch.setenv("AIDW_SQL_SERVER", "127.0.0.1,1")
     monkeypatch.setenv("AIDW_DB_HOST", "127.0.0.1")
     monkeypatch.setenv("AIDW_DB_PORT", "1")
     with pytest.raises(Exception):  # noqa: B017 -- the driver's own connection error
@@ -349,14 +333,12 @@ def test_probe_connects_and_raises_when_unreachable(monkeypatch: pytest.MonkeyPa
 
 
 def test_driver_errors_are_the_engines_own(monkeypatch: pytest.MonkeyPatch) -> None:
-    """main.py's 503 handler catches pool.Error, the engine's own driver class, and asks pool.is_connectivity_error
-    of it: a failed statement is a pool.Error and no connectivity error, an unreachable server both."""
-    driver = {"mssql": "pyodbc", "postgres": "psycopg"}[db.engine()]
-    assert pool.Error.__module__ == driver
+    """main.py's 503 handler catches pool.Error, the driver's own class, and asks pool.is_connectivity_error of it:
+    a failed statement is a pool.Error and no connectivity error, an unreachable server both."""
+    assert pool.Error.__module__ == "psycopg"
     with pytest.raises(pool.Error) as failed:
         _run(lambda: pool.fetch_val("SELECT n FROM dbo.no_such_table"))
     assert not pool.is_connectivity_error(failed.value)
-    monkeypatch.setenv("AIDW_SQL_SERVER", "127.0.0.1,1")
     monkeypatch.setenv("AIDW_DB_HOST", "127.0.0.1")
     monkeypatch.setenv("AIDW_DB_PORT", "1")
     with pytest.raises(pool.Error) as unreachable:
@@ -367,9 +349,7 @@ def test_driver_errors_are_the_engines_own(monkeypatch: pytest.MonkeyPatch) -> N
 def test_a_cancelled_or_deadlocked_statement_is_no_connectivity_error(table: str) -> None:
     """psycopg's OperationalError also covers a statement the server cancelled (statement_timeout) and a deadlock: the
     server answered, so neither is a connectivity error (no 503, no pool reset), unlike a refused connection
-    (test_driver_errors_are_the_engines_own). PostgreSQL only: SQL Server's classes are pyodbc's, unchanged."""
-    if db.engine() != "postgres":
-        pytest.skip("PostgreSQL only")
+    (test_driver_errors_are_the_engines_own)."""
 
     async def timed_out() -> None:
         async with pool.acquire() as tx:
@@ -401,9 +381,7 @@ def test_a_cancelled_or_deadlocked_statement_is_no_connectivity_error(table: str
 @pytest.mark.parametrize("as_role", ["owner", "superuser"])
 def test_app_role_cannot_own(monkeypatch: pytest.MonkeyPatch, as_role: str) -> None:
     """E11: the agent refuses to boot (pool creation raises) as a role that owns the tables or is a superuser, so a
-    SQL injection through the agent cannot change the schema. PostgreSQL only: SQL Server's agent login owns it."""
-    if db.engine() != "postgres":
-        pytest.skip("PostgreSQL only")
+    SQL injection through the agent cannot change the schema."""
     user, password = {"owner": (os.environ.get("AIDW_DB_OWNER_USER") or "ratifyr_owner", "AIDW_DB_OWNER_PASSWORD"),
                       "superuser": ("postgres", "POSTGRES_PASSWORD")}[as_role]
     monkeypatch.setenv("AIDW_DB_USER", user)

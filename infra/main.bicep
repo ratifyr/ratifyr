@@ -265,11 +265,13 @@ resource agentApp 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'AZURE_ACI_VNET_NAME', value: sandboxVnet.name }
             { name: 'AZURE_ACI_SUBNET_NAME', value: 'aci-subnet' }
             { name: 'AZURE_ACI_IDENTITY', value: sandboxIdentity.id }
-            // session_store.py's db/conn.py picks the Azure AD token connection path whenever this is
-            // set (vs. the local Trusted_Connection path for dev) -- see agent/src/db/conn.py.
+            // The last SQL Server release's agent (the one this template deploys) and the move tool
+            // (agent/src/move_from_sqlserver.py) take the Entra token connection path whenever this is set.
             { name: 'AZURE_SQL_SERVER', value: '${sqlServer.name}.database.windows.net' }
             { name: 'AZURE_SQL_DATABASE', value: sqlDatabase.name }
-            // This template provisions Azure SQL Database, not PostgreSQL (docs/DEPLOY-AZURE.md, Option 2).
+            // This template provisions Azure SQL Database, not PostgreSQL (docs/DEPLOY-AZURE.md, Option 2):
+            // read by the last SQL Server release's agent, which runs on SQL Server only with it; later agents
+            // ignore it.
             { name: 'AIDW_DB_ENGINE', value: 'mssql' }
           ])
           resources: {

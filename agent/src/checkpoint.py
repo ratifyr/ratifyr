@@ -2,8 +2,8 @@
 in-memory saver cost four spec redrafts in one working session, 2026-08-31: every restart abandoned the paused
 interrupt). One saver serves the whole agent, its rows keyed by thread_id (== dbo.sessions.session_id).
 
-PostgreSQL (AIDW_DB_ENGINE=postgres): langgraph-checkpoint-postgres's saver, on its own pool (autocommit,
-prepare_threshold 0, dict rows, as it requires), never mixed with the app's transactional pool (E2).
+langgraph-checkpoint-postgres's saver, on its own pool (autocommit, prepare_threshold 0, dict rows, as it
+requires), never mixed with the app's transactional pool (E2).
 - Its tables (checkpoints, checkpoint_blobs, checkpoint_writes, checkpoint_migrations) sit in schema public. The
   owner role creates and migrates them in `db_bootstrap --apply` (setup_postgres), never the agent; the agent's
   role gets their rows through the owner's default privileges.
@@ -16,10 +16,6 @@ prepare_threshold 0, dict rows, as it requires), never mixed with the app's tran
   Proactor event loop, which the agent's asyncio subprocesses need (db/pool.py moved the app pool for the same
   reason).
 
-SQL Server (until SQLite goes): AsyncSqliteSaver on one file, agent/data/checkpoints.sqlite (AIDW_CHECKPOINT_DB;
-in a container it must sit on a mounted volume). Fail-soft: a failed attach logs and leaves the in-memory saver,
-with workflow_persistence hydration as the cross-restart fallback. Valid only while uvicorn runs one worker.
-
 Engine-specific by nature: the driver import and the saver's SQL live here (scripts/check-db-portability.mjs). The
 checkpoint cases in tests/test_db_contract.py pin the PostgreSQL behaviour.
 """
@@ -28,10 +24,8 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
 from collections.abc import AsyncIterator, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from typing import Any, TypeVar
 
 import psycopg
@@ -45,7 +39,6 @@ from .db import conn, pool
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_DB_PATH = Path(__file__).parents[1] / "data" / "checkpoints.sqlite"
 # The saver's pooled connections, a fixed number; its executor has one thread for each, so a call never waits for a
 # connection inside a thread, and calls beyond them queue on the executor, with no timeout.
 _SAVER_CONNECTIONS = 4
@@ -90,8 +83,7 @@ _COUNT = "SELECT COUNT(*) AS n FROM checkpoints"
 _MIGRATED = "SELECT MAX(v) AS v FROM checkpoint_migrations"
 
 T = TypeVar("T")
-_saver: Any | None = None  # the attached saver: _Saver on PostgreSQL, AsyncSqliteSaver on SQL Server
-_conn: Any | None = None  # SQL Server: the aiosqlite connection under AsyncSqliteSaver
+_saver: _Saver | None = None  # the attached saver
 
 
 class _Blob:
@@ -170,11 +162,6 @@ class _Saver(PostgresSaver):
             return connection.execute(sql, params).fetchall()
 
 
-def db_path() -> Path:
-    """SQL Server: the SQLite checkpoint database path, AIDW_CHECKPOINT_DB if set, else the default under agent/data."""
-    return Path(os.environ.get("AIDW_CHECKPOINT_DB") or _DEFAULT_DB_PATH)
-
-
 def _open_saver(threads: ThreadPoolExecutor) -> _Saver:
     """The saver on its opened pool, once a login works and its tables are at the saver's own migration
     (db_bootstrap --apply sets them up); raises otherwise, the pool closed. Sync: runs in `threads`."""
@@ -207,66 +194,40 @@ async def attach_checkpointer(graph: Any) -> None:
     attaches the same saver. Called before the graph runs (main.py's _await_database, run_headless): the installed
     Pregel reads `self.checkpointer` at run time on every invoke.
 
-    PostgreSQL: raises when the database refuses the login or its saver tables are missing or behind, and leaves the
-    graph's saver as it was. SQL Server: SQLite, fail-soft (see the module docstring)."""
+    Raises when the database refuses the login or its saver tables are missing or behind, and leaves the graph's saver
+    as it was."""
     global _saver
     if _saver is None:
-        if conn.engine() != "postgres":
-            await _attach_sqlite()
-        else:
-            threads = ThreadPoolExecutor(_SAVER_CONNECTIONS, thread_name_prefix="checkpoint")
-            try:
-                saver = await pool._settle(pool._thread(threads, _open_saver, threads),
-                                           undo=lambda opened: pool._thread(threads, opened.connections.close))
-            except BaseException:
-                threads.shutdown(wait=False)
-                raise
-            _saver = saver
-            logger.info("durable checkpointer attached: PostgresSaver")
-    if _saver is not None:
-        graph.checkpointer = _saver
-
-
-async def _attach_sqlite() -> None:
-    """SQL Server: AsyncSqliteSaver on db_path(); any failure logs loudly and leaves the in-memory saver."""
-    global _saver, _conn
-    try:
-        import aiosqlite
-        from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-
-        path = db_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _conn = await aiosqlite.connect(path)
-        saver = AsyncSqliteSaver(_conn)
-        await saver.setup()
+        threads = ThreadPoolExecutor(_SAVER_CONNECTIONS, thread_name_prefix="checkpoint")
+        try:
+            saver = await pool._settle(pool._thread(threads, _open_saver, threads),
+                                       undo=lambda opened: pool._thread(threads, opened.connections.close))
+        except BaseException:
+            threads.shutdown(wait=False)
+            raise
         _saver = saver
-        logger.info("durable checkpointer attached: AsyncSqliteSaver at %s", path)
-    except Exception:  # noqa: BLE001 - SQLite never blocks boot on checkpoint durability
-        logger.warning("durable checkpointer attach FAILED -- continuing on the in-memory saver "
-                       "(gates will not survive a restart)", exc_info=True)
+        logger.info("durable checkpointer attached: PostgresSaver")
+    graph.checkpointer = _saver
 
 
 async def close_checkpointer() -> None:
-    """Shutdown counterpart of attach_checkpointer: closes the saver's pool (and its executor) or the aiosqlite
-    connection. Never raises."""
-    global _saver, _conn
+    """Shutdown counterpart of attach_checkpointer: closes the saver's pool and its executor. Never raises."""
+    global _saver
     saver, _saver = _saver, None
+    if saver is None:
+        return
     try:
-        if isinstance(saver, _Saver):
-            try:
-                await pool._thread(saver.threads, saver.connections.close, _CLOSE_SECONDS)
-            finally:
-                saver.threads.shutdown(wait=False)
-        elif _conn is not None:
-            await _conn.close()
+        try:
+            await pool._thread(saver.threads, saver.connections.close, _CLOSE_SECONDS)
+        finally:
+            saver.threads.shutdown(wait=False)
     except Exception:  # noqa: BLE001 - shutdown must not raise
         logger.warning("closing the checkpointer failed", exc_info=True)
-    _conn = None
 
 
 async def delete_thread_checkpoints(thread_id: str) -> None:
     """Best-effort removal of one thread's checkpoints, from the session delete path. Fail-soft, like the rest of that
-    delete: on PostgreSQL delete_orphans catches what it leaves."""
+    delete: delete_orphans catches what it leaves."""
     if _saver is None:
         return
     try:
@@ -277,8 +238,8 @@ async def delete_thread_checkpoints(thread_id: str) -> None:
 
 
 def _postgres_saver() -> _Saver:
-    """The attached PostgreSQL saver; RuntimeError when there is none (SQL Server, or not attached yet)."""
-    if not isinstance(_saver, _Saver):
+    """The attached saver; RuntimeError when there is none (not attached yet)."""
+    if _saver is None:
         raise RuntimeError("no PostgreSQL checkpointer is attached")
     return _saver
 

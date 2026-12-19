@@ -136,6 +136,12 @@ GATE_TEXT: dict[str, Any] = {
         "workspace starts again on its own when you continue."
     ),
     "action_reconnect": "Reconnect now",
+    # The checkpoint read's notice (sessions_api.get_checkpoint_state): a session that ran before the database
+    # upgrade, whose LangGraph checkpoints were not moved.
+    "notice_predates_upgrade": (
+        "This session predates the database upgrade; its run details weren't kept. Its results are in the "
+        "repository and its pull request."
+    ),
     # Recovery actions the server puts on the failed check's row (or its section, when no row
     # recorded the failure) of the gate the run failed at. Ids are what the frontend dispatches on.
     "action_retry": "Retry this check",

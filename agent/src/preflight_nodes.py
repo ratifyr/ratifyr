@@ -24,7 +24,7 @@ from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, ValidationError
 
 from . import config as workflow_config
-from . import access_policy, app_config, config_inventory, git_ops, model_config, repo_auth_settings, repo_design_settings, repo_files, repo_scan, repo_test_config, session_store, tech_stack_signals, template_loader, workflow_persistence
+from . import access_policy, app_config, config_inventory, git_ops, model_config, repo_auth_settings, repo_design_settings, repo_files, repo_scan, repo_test_config, scratch, session_store, tech_stack_signals, template_loader, workflow_persistence
 from .chat_model import ainvoke_structured, get_chat_model_for_thread
 from .gates.checks import Check, CheckLog
 from .gates.exit_readiness_checks import tech_stack_resolves_test_command
@@ -867,12 +867,12 @@ async def prefill_tech_stack_from_repo_file(
 _TECH_STACK_EXTRACT_PROMPT = load_prompt("tech_stack_extract")
 
 
-# Content-hash cache for _extract_tech_stack results, one json file on the agent host (same
-# disposable-run-plumbing lifecycle as agent/data/checkpoints.sqlite -- losing it just costs one
-# LLM call per distinct markdown). Validated through TechStack on read so a stale/corrupt row can
-# never feed downstream gates a wrong shape.
+# Content-hash cache for _extract_tech_stack results, one json file in the agent host's scratch
+# folder (src/scratch.py: disposable run plumbing -- losing it just costs one LLM call per distinct
+# markdown). Validated through TechStack on read so a stale/corrupt row can never feed downstream
+# gates a wrong shape.
 _EXTRACT_CACHE_PATH = Path(
-    os.environ.get("AIDW_TECH_STACK_EXTRACT_CACHE", Path(__file__).parents[1] / "data" / "tech_stack_extract_cache.json")
+    os.environ.get("AIDW_TECH_STACK_EXTRACT_CACHE") or scratch.scratch_dir() / "tech_stack_extract_cache.json"
 )
 
 
@@ -2789,7 +2789,7 @@ def _demo_later_ticket_hydration_approval(real_scan, _real_db, _real_stored_post
         return True, None, f"cd {path} && {candidate.get('start_command')}", 4000
 
     # R128: CI runs this self-check with no database -- the probe's best-effort session/config
-    # lookup finds no session row instead of opening a real aioodbc pool.
+    # lookup finds no session row instead of opening a real database pool.
     async def _no_session(_thread_id):  # noqa: ANN001, ANN202
         """Stand-in for get_session finding no session row."""
         return None

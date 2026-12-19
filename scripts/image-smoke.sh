@@ -51,7 +51,7 @@ echo "$name: /licenses/LICENSE and /licenses/THIRD-PARTY-NOTICES.md present"
 case "$name" in
   agent)
     docker run --rm --network none --entrypoint /app/.venv/bin/python "$image" -m src.templates_check /app/templates
-    cid=$(docker run -d "${common[@]}" --tmpfs /app/data:uid=10001,gid=10001,mode=0700 \
+    cid=$(docker run -d "${common[@]}" \
       --tmpfs /app/agent-work:uid=10001,gid=10001,mode=0700 -e HOME=/tmp -e AIDW_AGENT_SHARED_SECRET=smoke \
       -e AIDW_DB_HOST=127.0.0.1 -e AIDW_DB_PASSWORD=smoke "$image") ;;
   frontend)

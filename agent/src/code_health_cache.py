@@ -1,4 +1,4 @@
-"""The Code Health section cache (SQL Server, `agent/db/migrations/0024_metrics_reports.sql`),
+"""The Code Health section cache (dbo.code_health_cache, `agent/db/migrations/postgres/0001_baseline.sql`),
 design spec 2026-10-08 section 5.1.
 
 One section per (owner, repo, sha, toolchain digest, settings digest). Whichever scope computes it

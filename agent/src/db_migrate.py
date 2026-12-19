@@ -1,6 +1,6 @@
 """Tiny migration runner -- no ORM, no Alembic, just numbered .sql files plus a tracking table, connected
-as the schema owner (pool.sync_tx(as_owner=True)). `agent/db/migrations/<engine>/*.sql` (dialect.migrations_dir)
-is the single DDL source of truth for each engine.
+as the schema owner (pool.sync_tx(as_owner=True)). `agent/db/migrations/postgres/*.sql` (dialect.migrations_dir)
+is the single DDL source of truth.
 
 Run: `cd agent && uv run python -m src.db_migrate` (deploy.yml's pre-swap step adds `--pre-deploy`).
 """
@@ -76,11 +76,6 @@ def _demo() -> None:
         "stops at the first unmarked file: 0027 waits behind 0026 for the post-deploy run")
     assert _pre_deploy_prefix(pending[2:]) == [] and _pre_deploy_prefix([]) == []
     assert not _is_pre_deploy(f"-- note\n{PRE_DEPLOY_MARKER}\n"), "only the first line declares it"
-    on_disk = {path.name: path.read_text(encoding="utf-8") for path in (dialect.MIGRATIONS / "mssql").glob("*.sql")}
-    assert not _is_pre_deploy(on_disk["0023_drop_projects.sql"]), "0023 drops a column: only after the code stopped reading it"
-    assert _is_pre_deploy(on_disk["0024_metrics_reports.sql"]) and _is_pre_deploy(on_disk["0025_auth_posture_and_roles.sql"])
-    assert _is_pre_deploy(on_disk["0026_access_matrices.sql"]) and not _is_pre_deploy(on_disk["0027_drop_repo_access_matrix.sql"]), (
-        "0026 is additive; 0027 drops a table, so it waits for the post-deploy run")
     baseline = (dialect.MIGRATIONS / "postgres" / "0001_baseline.sql").read_text(encoding="utf-8")
     assert _is_pre_deploy(baseline), "the PostgreSQL baseline only creates, so it may run before the agent swaps"
     print("db_migrate self-check: ok")
@@ -88,7 +83,7 @@ def _demo() -> None:
 
 if __name__ == "__main__":  # pragma: no cover -- cd agent && uv run python -m src.db_migrate [--pre-deploy]
     # argparse, not a bare argv check: a mistyped flag must stop here, never migrate everything early.
-    parser = argparse.ArgumentParser(description="Apply the pending agent/db/migrations/<engine>/*.sql files.")
+    parser = argparse.ArgumentParser(description="Apply the pending agent/db/migrations/postgres/*.sql files.")
     parser.add_argument(
         "--pre-deploy", action="store_true",
         help="apply only the leading pending files marked as safe before the new agent serves traffic",

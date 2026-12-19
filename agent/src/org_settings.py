@@ -1,5 +1,5 @@
-"""Org-wide active coding-agent provider + a pointer to its credential (SQL Server,
-agent/db/migrations/0003_create_org_settings.sql) -- the DB-backed store an org admin's Settings
+"""Org-wide active coding-agent provider + a pointer to its credential (dbo.org_settings,
+agent/db/migrations/postgres/0001_baseline.sql) -- the DB-backed store an org admin's Settings
 UI (Part 4) reads from and writes to, so the active provider (Claude Code or GitHub Copilot) can
 change without a redeploy.
 

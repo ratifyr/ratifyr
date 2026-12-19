@@ -135,7 +135,7 @@ COPY templates.lock.json fetch-templates.sh /build/
 # safe.directory: a bind-mounted clone belongs to another user, which git otherwise refuses to read.
 RUN --mount=type=bind,from=stacks,target=/stacks     git config --global --add safe.directory '*'     && sh /build/fetch-templates.sh /out/templates
 
-# msodbcsql18 (session_store.py's pyodbc/aioodbc link the ODBC driver manager, which the base carries),
+# msodbcsql18 (the move tool's pyodbc links the ODBC driver manager, which the base carries),
 # libpq5 and the libraries it links that the base lacks (libldap2, libsasl2-2; psycopg's C module links
 # libpq), and the license texts of what the runtime adds, staged under /stage for one COPY.
 FROM build AS driver
@@ -169,18 +169,18 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project --extra move
 COPY . .
 # No bytecode in the image (read-only root: Python compiles in memory); uv's lock file is world-writable,
-# and nothing in /app may be. data/ (checkpoints, run locks; a volume in compose) and agent-work/ are the
-# only paths the agent writes.
+# and nothing in /app may be. agent-work/ is the only path in /app the agent writes (its scratch files, run locks
+# among them, go to /tmp: src/scratch.py).
 # SHELL (bash -o pipefail) is inherited from the build stage; hadolint does not follow FROM build.
 # hadolint ignore=DL4006
-RUN set -eu; rm -f /app/.venv/.lock; find /app -name __pycache__ -type d -prune -exec rm -rf {} +;     mkdir -p /app/data /app/agent-work; chown 10001:10001 /app/data /app/agent-work;     if find /app -xdev -perm -0002 ! -type l | grep .; then echo "world-writable files in /app" >&2; exit 1; fi
+RUN set -eu; rm -f /app/.venv/.lock; find /app -name __pycache__ -type d -prune -exec rm -rf {} +;     mkdir -p /app/agent-work; chown 10001:10001 /app/agent-work;     if find /app -xdev -perm -0002 ! -type l | grep .; then echo "world-writable files in /app" >&2; exit 1; fi
 
 FROM pybase AS image
 COPY --from=driver /stage/ /
 # The static docker CLI: SANDBOX_PROVIDER=local starts sandbox containers through the host's Docker
 # socket (docker-compose.yml mounts it). Without a socket the binary is simply unused.
 COPY --from=docker:cli@sha256:34507eb5069d8be82c95dd3b6987d4250fd5fee49b82e2509b7d7a7030740d6d /usr/local/bin/docker /usr/local/bin/docker
-# Root-owned code; only data/ and agent-work/ belong to the agent user (ownership kept from the venv stage).
+# Root-owned code; only agent-work/ belongs to the agent user (ownership kept from the venv stage).
 COPY --from=venv /app /app
 # Root-owned too: the agent process cannot change what it copies into repositories. AIDW_TEMPLATES_DIR's
 # default ("templates", relative to /app) names it; a mounted fork replaces it.

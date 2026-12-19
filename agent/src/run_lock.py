@@ -10,9 +10,10 @@ log output byte-for-byte. A durable lock file, checked BEFORE any of that happen
 and much safer thing to get right than remembering to audit every process tree by hand before every
 relaunch.
 
-A plain lock FILE, not a row in the checkpoint sqlite: it must be checkable by a fresh process
-before that process ever opens the checkpoint DB, and a lock a crashed/killed process failed to
-release (the ordinary case here -- these processes get taskkilled, not asked to shut down cleanly)
+A plain lock FILE in the host's scratch folder (src/scratch.py), not a row in the database: it must
+be checkable by a fresh process before that process ever opens the database, and a lock a
+crashed/killed process failed to release (the ordinary case here -- these processes get
+taskkilled, not asked to shut down cleanly)
 must never wedge the thread forever. So the file holds the PID that took it, and a lock whose
 recorded PID is no longer alive is reclaimed automatically -- durable does not mean permanent.
 """
@@ -26,9 +27,9 @@ import sys
 from pathlib import Path
 from typing import Iterator
 
-from . import config
+from . import config, scratch
 
-_LOCK_DIR = Path(__file__).resolve().parents[1] / "data" / "run_locks"
+_LOCK_DIR = scratch.scratch_dir() / "run_locks"
 
 
 def _pid_alive(pid: int) -> bool:

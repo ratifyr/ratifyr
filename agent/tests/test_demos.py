@@ -88,3 +88,9 @@ def test_main_demo() -> None:
 def test_db_migrate_demo() -> None:
     """db_migrate's offline self-check passes; its `python -m` (demo-db.txt) migrates, so it runs here by import."""
     _run(["-c", "from src import db_migrate; db_migrate._demo()"])
+
+
+def test_move_from_sqlserver_demo() -> None:
+    """The move tool's offline self-check (its SQL Server connection settings) passes; its `python -m` moves live
+    data (demo-skip.txt), so it runs here by import."""
+    _run(["-c", "from src import move_from_sqlserver; move_from_sqlserver._demo()"])

@@ -29,7 +29,7 @@ from fastapi.responses import JSONResponse
 logging.basicConfig(level=logging.INFO)
 
 from src import agent_api_guard, checkpoint, cli_agent_exec, config, config_secrets, run_activity, runtime_settings
-from src import template_loader, templates_check
+from src import scratch, template_loader, templates_check
 from src.db import conn as db_conn
 from src.db import pool
 from src.graph import graph
@@ -53,7 +53,7 @@ from src.sessions_api import sandbox_in_use_elsewhere
 from src.telemetry import setup as telemetry_setup
 
 
-# The agent serves HTTP before its database is reachable: compose starts mssql next to it, and any
+# The agent serves HTTP before its database is reachable: compose starts postgres next to it, and any
 # deployment can see a database restart. Until _await_database has run once, /healthz answers and
 # every other route is a 503 -- never the driver's long login timeout and a crash at boot.
 _DB_PROBE_LOGIN_TIMEOUT_SECONDS = 5  # each boot probe fails fast instead of hanging on the driver default
@@ -118,9 +118,7 @@ async def _maintain_checkpoints() -> None:
     AIDW_CHECKPOINT_MAINTENANCE_HOURS, prunes each thread to its newest AIDW_CHECKPOINT_KEEP checkpoints
     and deletes the threads with no session row (E15), logging the counts. A failed step (a database
     error, or a concurrent change: the prune's serialization failure or deadlock) is logged, the other
-    step still runs, and the next round tries again. SQL Server's SQLite saver gets none."""
-    if db_conn.engine() != "postgres":
-        return
+    step still runs, and the next round tries again."""
     log = logging.getLogger("app")
     await asyncio.sleep(_CHECKPOINT_MAINTENANCE_FIRST_SECONDS)
     while True:
@@ -195,7 +193,7 @@ async def _lifespan(_app: FastAPI):
         # Background graph tasks (_ReattachStateAgent._drive_graph) are detached from any HTTP
         # request, so uvicorn's own graceful-shutdown drain (in-flight requests only) never waits
         # for them -- cancel them explicitly before the checkpointer connection underneath them
-        # closes, or a task can still be mid-write to an already-closed SQLite connection.
+        # closes, or a task can still be mid-write to an already-closed database connection.
         cancelled = await run_activity.cancel_all_tasks()
         # Cancelling ends only the asyncio side: a turn's CLI runs backgrounded INSIDE the sandbox
         # and kept writing into the workspace with nobody waiting on it (session c2bbdca1).
@@ -236,8 +234,7 @@ async def healthz() -> dict[str, str]:
 
 def _is_connectivity_error(exc: BaseException | None) -> bool:
     """A connectivity error (pool.is_connectivity_error) anywhere in the chain. A dead pooled connection
-    fails with 08S01, then closing its cursor raises ProgrammingError over it -- the outer error is not
-    the cause."""
+    fails, then closing its cursor can raise another error over it -- the outer error is not the cause."""
     while exc is not None:
         if pool.is_connectivity_error(exc):
             return True
@@ -560,9 +557,9 @@ _shutdown_token: str | None = None
 
 
 def shutdown_token_path(port: int) -> Path:
-    """Where _serve writes the shutdown token for the agent on `port` (agent/data/, gitignored):
-    only something with access to this checkout -- dev.ps1 -- can read it."""
-    return Path(__file__).resolve().parent / "data" / f"shutdown-{port}.token"
+    """Where _serve writes the shutdown token for the agent on `port`: the scratch folder (src/scratch.py),
+    readable by this user only -- dev.ps1 reads it from there."""
+    return scratch.scratch_dir() / f"shutdown-{port}.token"
 
 
 @app.post("/admin/shutdown", status_code=202)
@@ -585,7 +582,7 @@ async def _admin_shutdown(request: Request) -> dict[str, bool]:
 
 
 def _serve() -> None:
-    """Runs the agent under uvicorn for `python main.py`: mints the shutdown token into agent/data, bounds
+    """Runs the agent under uvicorn for `python main.py`: mints the shutdown token into the scratch folder, bounds
     graceful shutdown so an open SSE stream cannot hold it forever, and removes the token on exit."""
     global _server, _shutdown_token
     import uvicorn
@@ -912,8 +909,8 @@ def _demo_db_boot() -> None:
             raise pool.Error("40001 could not serialize access")
         return 2
 
-    with patch.dict(os.environ, {"AIDW_DB_ENGINE": "postgres", "AIDW_CHECKPOINT_KEEP": "3",
-                                 "AIDW_CHECKPOINT_MAINTENANCE_HOURS": "6"}), patch.object(module, "_db_ready", True), \
+    with patch.dict(os.environ, {"AIDW_CHECKPOINT_KEEP": "3", "AIDW_CHECKPOINT_MAINTENANCE_HOURS": "6"}), \
+            patch.object(module, "_db_ready", True), \
             patch.object(checkpoint, "prune", _prune), \
             patch.object(checkpoint, "delete_orphans", AsyncMock(side_effect=lambda: rounds.append("orphans") or 1)), \
             patch.object(module.asyncio, "sleep", _two_rounds):
@@ -923,10 +920,6 @@ def _demo_db_boot() -> None:
             pass
     assert sleeps == [_CHECKPOINT_MAINTENANCE_FIRST_SECONDS, 6 * 3600, 6 * 3600], sleeps
     assert rounds == [3, "orphans", 3, "orphans"], rounds
-    with patch.dict(os.environ, {"AIDW_DB_ENGINE": "mssql"}), patch.object(module.asyncio, "sleep", _two_rounds):
-        sleeps.clear()
-        asyncio.run(_maintain_checkpoints())
-    assert sleeps == [], "SQL Server's SQLite saver gets no maintenance"
     # After boot a connectivity error is a 503 that drops the pool (the next request reconnects). Which driver errors
     # are connectivity errors is pool.is_connectivity_error's (pool.py's self-check); here a stand-in, `lost`.
     assert app.exception_handlers[pool.Error] is _database_unavailable

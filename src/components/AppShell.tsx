@@ -105,6 +105,22 @@ interface RunNotice {
   action: { id: "open_gate" | "open_overview" | "resume"; label: string; tab_id?: string };
 }
 
+/** sessions_api.get_checkpoint_state's notice: why a session that ran has no checkpoint to show. */
+interface CheckpointNotice {
+  tone: "info";
+  text: string;
+}
+
+/** sessions_api.get_checkpoint_state: the thread's state values, and its notice beside them. */
+type CheckpointRead = Record<string, unknown> & { notice?: CheckpointNotice | null };
+
+/** A checkpoint read's state values: everything but the notice. */
+function stateOf(read: CheckpointRead | null): Record<string, unknown> {
+  const state: Record<string, unknown> = { ...read };
+  delete state.notice;
+  return state;
+}
+
 const NOTICE_CLASS: Record<RunNotice["tone"], string> = {
   error: "border-danger/40 bg-danger-tint text-foreground",
   warn: "border-warning/40 bg-warning-tint text-foreground",
@@ -547,6 +563,7 @@ export function AppShell({
   // applying: a real run (a Continue/Restart click, or another tab) may have delivered genuine live
   // state while this fetch was in flight, and that must win, never this stale disk read.
   const checkpointHydratedRef = useRef(false);
+  const [checkpointNotice, setCheckpointNotice] = useState<CheckpointNotice | null>(null);
   useEffect(() => {
     if (checkpointHydratedRef.current) return;
     // Root-caused 2026-09-12: useAgent (react-core/v2) returns a throwaway PROVISIONAL agent
@@ -564,7 +581,9 @@ export function AppShell({
       try {
         const res = await fetch(`/api/sessions/${encodeURIComponent(threadId)}/checkpoint-state`);
         if (!res.ok) return;
-        const snapshot = (await res.json()) as Record<string, unknown>;
+        const read = (await res.json()) as CheckpointRead;
+        setCheckpointNotice(read.notice ?? null);
+        const snapshot = stateOf(read);
         if (Object.keys(stateRef.current.stages ?? {}).length > 0) return;
         if (Object.keys(snapshot).length > 0) agent.setState(snapshot);
       } catch {
@@ -584,9 +603,10 @@ export function AppShell({
     if (hydratedReviewRef.current === review.id) return;
     hydratedReviewRef.current = review.id;
     fetch(`/api/sessions/${encodeURIComponent(threadId)}/checkpoint-state`)
-      .then((res) => (res.ok ? (res.json() as Promise<Record<string, unknown>>) : null))
-      .then((snapshot) => {
-        if (snapshot && Object.keys(snapshot).length > 0 && !agent.isRunning) agent.setState(snapshot);
+      .then((res) => (res.ok ? (res.json() as Promise<CheckpointRead>) : null))
+      .then((read) => {
+        const snapshot = stateOf(read);
+        if (Object.keys(snapshot).length > 0 && !agent.isRunning) agent.setState(snapshot);
       })
       .catch(() => {});
   }, [threadId, agent, agentIsReady, agent.isRunning, review.open, review.id]);
@@ -827,6 +847,14 @@ export function AppShell({
               . The pipeline keeps running in the background; this page updates automatically.
             </span>
           </div>
+        )}
+
+        {/* Why the tabs are empty (server-built, sessions_api.get_checkpoint_state's notice): the session ran
+            before the database upgrade, whose checkpoints were not moved. Gone once a run delivers state. */}
+        {checkpointNotice && Object.keys(state.stages ?? {}).length === 0 && (
+          <p role="status" data-testid="checkpoint-notice" className="ui-notice-info mx-4 mt-3 px-3 py-2 text-sm">
+            {checkpointNotice.text}
+          </p>
         )}
 
         {/* The open review's card, above whichever tab is open -- built server-side

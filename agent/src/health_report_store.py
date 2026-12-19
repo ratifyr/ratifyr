@@ -1,5 +1,5 @@
-"""Durable store for on-demand "Generate Code Health Report" jobs (SQL Server, `agent/db/
-migrations/0018_create_health_reports.sql`).
+"""Durable store for on-demand "Generate Code Health Report" jobs (dbo.health_reports,
+`agent/db/migrations/postgres/0001_baseline.sql`).
 
 One row per job, mutated in place through queued -> running -> completed|failed. Deliberately a
 separate table from `dbo.sessions` (session_store.py): a report job has no work branch, no PR, and

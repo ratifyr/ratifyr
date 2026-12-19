@@ -1,12 +1,18 @@
 """The one-time move from SQL Server to PostgreSQL (src/move_from_sqlserver.py; spec 5.8, E4, E10) on live databases.
 
-ci.yml's `move` job runs it against a throwaway SQL Server and a throwaway PostgreSQL 18: `AIDW_DB_TESTS=1 uv run
-pytest -m db tests/test_move.py`, with both engines' connection variables set (AIDW_SQL_* with MSSQL_SA_PASSWORD, and
-AIDW_DB_* with POSTGRES_PASSWORD). The module creates a scratch database on each server with db_bootstrap: the SQL
-Server one at the last SQL Server migration, the PostgreSQL one at the baseline. It seeds one row in every table
-through the store APIs on SQL Server (AIDW_DB_ENGINE=mssql) and reads each one back, moves the source into the
-target, and reads the same rows back through the same APIs on PostgreSQL. Both scratch databases are dropped at the
-end.
+SQL Server left the agent with this tree, so the source is seeded by the LAST SQL SERVER RELEASE's code (LEGACY_SHA)
+and moved and read back by this tree's. ci.yml's `move` job, against a throwaway SQL Server and a throwaway PostgreSQL
+18, with both engines' connection variables set (AIDW_SQL_* with MSSQL_SA_PASSWORD, and AIDW_DB_* with
+POSTGRES_PASSWORD):
+
+1. This file as a script, on the legacy tree (its `src` first on the path, its venv with the `move` extra):
+   `cd <legacy>/agent && AIDW_DB_ENGINE=mssql PYTHONPATH=. uv run python -P <this>/agent/tests/test_move.py seed.json`.
+   That release's db_bootstrap creates a scratch SQL Server database at the last SQL Server migration; its store APIs
+   seed one row in every table and read each one back (_read); the JSON holds the database's name, the seeded
+   names, those reads (_canon) and every table's row count.
+2. `AIDW_DB_TESTS=1 AIDW_MOVE_SEED=seed.json uv run pytest -m db tests/test_move.py` on this tree: it moves that
+   source into a scratch PostgreSQL database at the baseline (this tree's db_bootstrap) and reads the same rows back
+   through this tree's store APIs, which must equal the legacy reads. Both scratch databases are dropped at the end.
 """
 
 from __future__ import annotations
@@ -14,16 +20,25 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import dataclasses
+import enum
+import json
 import os
+import sys
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import psycopg
 import pytest
 from psycopg import sql
+from pydantic import BaseModel
 
+# The same modules and store APIs on both trees: the legacy release's in script mode, this tree's under pytest.
 from src import (
     access_matrix, code_health_cache, config_secrets, db_bootstrap, health_report_store, metrics_report_store,
     move_from_sqlserver, org_settings, repo_auth_settings, repo_design_settings, repo_scan_policy, repo_test_config,
@@ -37,6 +52,8 @@ pytestmark = [
     pytest.mark.skipif(os.environ.get("AIDW_DB_TESTS") != "1", reason="needs live databases (AIDW_DB_TESTS=1)"),
 ]
 
+# The last commit with the SQL Server backend: ci.yml's `move` job checks it out to seed the source (step 1 above).
+LEGACY_SHA = "20514a32d1c135abca0be2832263e63590a447ce"
 SHA = "0123456789abcdef" * 2 + "01234567"
 BY = "move-tester"
 CONFIG_VALUE = "sealed-config-value"  # a repo config secret's plain value, sealed under KEY
@@ -67,11 +84,40 @@ def _no_nul(value: Any) -> Any:
     return value
 
 
-def _source_counts() -> dict[str, int]:
-    """Every moved table's row count on the source, read on a connection of its own."""
-    source = conn.connect(timeout=10)
+def _canon(value: Any) -> Any:
+    """`value` as JSON: a model or dataclass as its fields, an enum as its value, a date or datetime as ISO text,
+    bytes as base64, a UUID or Decimal as text, a tuple as a list, dict keys as text. A type it does not know is left
+    for json.dumps to refuse, so nothing is compared by a lossy stand-in."""
+    if isinstance(value, BaseModel):
+        return _canon(value.model_dump())
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _canon(dataclasses.asdict(value))
+    if isinstance(value, enum.Enum):
+        return _canon(value.value)
+    if isinstance(value, date):  # datetime included
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return base64.b64encode(bytes(value)).decode()
+    if isinstance(value, (uuid.UUID, Decimal)):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): _canon(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_canon(v) for v in value]
+    return value
+
+
+def _json(value: Any) -> Any:
+    """`value` exactly as the seed JSON carries it (_canon, then a round trip through json)."""
+    return json.loads(json.dumps(_canon(value)))
+
+
+def _source_counts(connect: Callable[..., Any]) -> dict[str, int]:
+    """Every moved table's row count on the source, read on a connection of its own from `connect` (this tree's
+    move_from_sqlserver.connect, or the legacy release's db.connect in script mode)."""
+    source = connect(timeout=10)
     try:
-        return {t: source.cursor().execute(SOURCE_COUNT, t).fetchval() for t in move_from_sqlserver.MOVE_ORDER}
+        return {t: int(source.cursor().execute(SOURCE_COUNT, t).fetchval()) for t in move_from_sqlserver.MOVE_ORDER}
     finally:
         source.close()
 
@@ -81,22 +127,6 @@ def _target_counts() -> dict[str, int]:
     with psycopg.connect(conn.pg_conninfo(as_owner=True)) as target:
         return {t: target.execute(sql.SQL("SELECT COUNT(*) FROM {}").format(sql.Identifier("dbo", t))).fetchone()[0]
                 for t in move_from_sqlserver.MOVE_ORDER}
-
-
-@contextlib.contextmanager
-def _scratch_source() -> Iterator[str]:
-    """A new SQL Server database at the last SQL Server migration (db_bootstrap as sa, engine mssql), named in
-    AIDW_SQL_DATABASE while it lasts; dropped afterwards, and AIDW_SQL_DATABASE restored."""
-    name = f"ratifyr_move_{uuid.uuid4().hex[:12]}"
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("AIDW_SQL_DATABASE", name)
-        db_bootstrap.run()
-        try:
-            yield name
-        finally:
-            with contextlib.closing(conn.connect_sql_login(user="sa", password=os.environ["MSSQL_SA_PASSWORD"],
-                                                           database="master", timeout=10)) as sa:
-                sa.execute(DROP_SOURCE, name)
 
 
 @contextlib.contextmanager
@@ -119,7 +149,8 @@ class _Seed(SimpleNamespace):
 
 
 async def _seed() -> _Seed:
-    """One row in every moved table through the store APIs (engine mssql), with a NUL in the session's title."""
+    """One row in every moved table through the store APIs (the legacy release's, on SQL Server), with a NUL in the
+    session's title."""
     s = _Seed(owner="Acme", repo=f"Move-X-{uuid.uuid4().hex[:8]}", sid=str(uuid.uuid4()), job=str(uuid.uuid4()),
               thread=str(uuid.uuid4()), key=f"MOVE_TEST_{uuid.uuid4().hex[:8].upper()}", user=f"move-{uuid.uuid4().hex[:8]}",
               scope="move-test", name=str(uuid.uuid4()))
@@ -186,54 +217,62 @@ async def _read(s: _Seed) -> dict[str, Any]:
     }
 
 
-async def _switch(mp: pytest.MonkeyPatch, engine: str) -> None:
-    """The stores' pool dropped and the engine set: the next store call opens a pool on `engine`."""
-    await pool.reset()
-    mp.setenv("AIDW_DB_ENGINE", engine)
+def _drop_source(name: str) -> None:
+    """Drops the scratch SQL Server database `name`, as sa in master."""
+    with contextlib.closing(move_from_sqlserver.connect_sql_login(
+            user="sa", password=os.environ["MSSQL_SA_PASSWORD"], database="master", timeout=10)) as sa:
+        sa.execute(DROP_SOURCE, name)
 
 
 @pytest.fixture(scope="module")
 def moved() -> Iterator[SimpleNamespace]:
-    """Seeds a scratch SQL Server source, moves it into a scratch PostgreSQL target and reads it back there; the
-    engine stays postgres, on that target, for the module's cases. Both databases are dropped at the end."""
+    """The legacy-seeded SQL Server source (AIDW_MOVE_SEED), moved into a scratch PostgreSQL target and read back
+    there through this tree's store APIs; the target stays AIDW_DB_NAME for the module's cases. Both databases are
+    dropped at the end. Fails when AIDW_MOVE_SEED is unset: without a seeded source nothing here can run."""
+    path = os.environ.get("AIDW_MOVE_SEED")
+    if not path:
+        pytest.fail("AIDW_MOVE_SEED is not set: seed the source with the last SQL Server release first (this file's "
+                    "docstring, step 1; ci.yml's `move` job)")
+    seeded = json.loads(Path(path).read_text(encoding="utf-8"))
+    seed = _Seed(**seeded["seed"])
     with pytest.MonkeyPatch.context() as mp, asyncio.Runner() as loop:
         mp.setenv("AIDW_CONFIG_SECRET_KEY", KEY)
-        loop.run(_switch(mp, "mssql"))
-        with _scratch_source():
-            try:
-                seed = loop.run(_seed())
-                before = loop.run(_read(seed))
-                source_before = _source_counts()
-                loop.run(_switch(mp, "postgres"))
-                with _scratch_target():
-                    source = conn.connect(timeout=10)
-                    try:
-                        counts = move_from_sqlserver.run(source_conn=source,
-                                                         target_conninfo=conn.pg_conninfo(as_owner=True))
-                    finally:
-                        source.close()
-                    try:
-                        yield SimpleNamespace(loop=loop, seed=seed, before=before, after=loop.run(_read(seed)),
-                                              counts=counts, source_before=source_before, source_after=_source_counts())
-                    finally:
-                        loop.run(pool.reset())
-            finally:
-                loop.run(_switch(mp, "mssql"))
+        mp.setenv("AIDW_SQL_DATABASE", seeded["database"])
+        try:
+            source_before = _source_counts(move_from_sqlserver.connect)
+            with _scratch_target():
+                source = move_from_sqlserver.connect(timeout=10)
+                try:
+                    counts = move_from_sqlserver.run(source_conn=source,
+                                                     target_conninfo=conn.pg_conninfo(as_owner=True))
+                finally:
+                    source.close()
+                try:
+                    yield SimpleNamespace(loop=loop, seed=seed, before=seeded["before"], seeded_counts=seeded["counts"],
+                                          after=_json(loop.run(_read(seed))), counts=counts,
+                                          source_before=source_before,
+                                          source_after=_source_counts(move_from_sqlserver.connect))
+                finally:
+                    loop.run(pool.reset())
+        finally:
+            _drop_source(seeded["database"])
 
 
 def test_every_table_moves_with_equal_counts(moved):
     """run() returns every table but schema_migrations, each with the source's count, at least the seeded row;
-    the target holds those counts and the source is unchanged."""
+    the target holds those counts and the source is unchanged since the legacy release seeded it."""
     assert set(moved.counts) == set(move_from_sqlserver.MOVE_ORDER), moved.counts
     assert "schema_migrations" not in moved.counts
-    assert moved.counts == moved.source_before == moved.source_after, (moved.counts, moved.source_before)
+    assert moved.counts == moved.seeded_counts == moved.source_before == moved.source_after, (
+        moved.counts, moved.seeded_counts, moved.source_before)
     assert all(n >= 1 for n in moved.counts.values()), moved.counts
     assert _target_counts() == moved.counts
 
 
 def test_the_seeded_rows_read_back_on_postgres(moved):
-    """Every seeded row reads back through the same store API on PostgreSQL as it did on SQL Server; the session
-    title's NUL is gone (stripped), and the owner/repo asked in lower case reach the mixed-case rows (E1)."""
+    """Every seeded row reads back through this tree's store API on PostgreSQL as it did through the legacy release's
+    on SQL Server; the session title's NUL is gone (stripped), and the owner/repo asked in lower case reach the
+    mixed-case rows (E1)."""
     assert moved.before["sessions"]["title"] == "Move\x00 case" and moved.after["sessions"]["title"] == "Move case"
     assert moved.after["sessions"]["owner"] == "Acme" and moved.after["sessions"]["repo"] == moved.seed.repo
     for table in move_from_sqlserver.MOVE_ORDER:
@@ -257,7 +296,7 @@ def test_identity_values_keep_their_ids(moved):
             "SELECT table_name || '.' || column_name, identity_generation FROM information_schema.columns"
             " WHERE table_schema = 'dbo' AND is_identity = 'YES'").fetchall())
     assert kinds == {f"{t}.{c}": "ALWAYS" for t, c, _ in IDENTITIES}, kinds
-    assert [e.seq for e in moved.after["run_events"]] == [e.seq for e in moved.before["run_events"]]
+    assert [e["seq"] for e in moved.after["run_events"]] == [e["seq"] for e in moved.before["run_events"]]
     assert [r["id"] for r in moved.after["repo_access_matrices"]] == [r["id"] for r in moved.before["repo_access_matrices"]]
 
 
@@ -296,7 +335,7 @@ def test_new_rows_get_fresh_ids(moved):
 def test_a_second_move_into_a_filled_target_is_refused(moved):
     """run() refuses a target that holds rows, and writes nothing."""
     counts = _target_counts()
-    source = conn.connect(timeout=10)
+    source = move_from_sqlserver.connect(timeout=10)
     try:
         with pytest.raises(move_from_sqlserver.MoveRefused, match="not empty"):
             move_from_sqlserver.run(source_conn=source, target_conninfo=conn.pg_conninfo(as_owner=True))
@@ -310,7 +349,7 @@ def test_a_target_past_the_baseline_is_refused(moved):
     extra = "0002_not_a_baseline.sql"
     with psycopg.connect(conn.pg_conninfo(as_owner=True)) as target:
         target.execute("INSERT INTO dbo.schema_migrations (filename) VALUES (%s)", (extra,))
-    source = conn.connect(timeout=10)
+    source = move_from_sqlserver.connect(timeout=10)
     try:
         with pytest.raises(move_from_sqlserver.MoveRefused, match=move_from_sqlserver.BASELINE):
             move_from_sqlserver.run(source_conn=source, target_conninfo=conn.pg_conninfo(as_owner=True))
@@ -323,7 +362,7 @@ def test_a_target_past_the_baseline_is_refused(moved):
 def test_a_source_before_the_last_release_is_refused(moved):
     """A source whose last migration is 0036 (or earlier) is refused with the upgrade step. The case removes 0037's
     row inside a transaction it rolls back, so the source never changes."""
-    source = conn.connect(timeout=10)  # autocommit off: the DELETE stays in this transaction
+    source = move_from_sqlserver.connect(timeout=10)  # autocommit off: the DELETE stays in this transaction
     try:
         source.cursor().execute("DELETE FROM dbo.schema_migrations WHERE filename = ?",
                                 move_from_sqlserver.LAST_SQL_SERVER_MIGRATION)
@@ -332,7 +371,7 @@ def test_a_source_before_the_last_release_is_refused(moved):
     finally:
         source.rollback()
         source.close()
-    source = conn.connect(timeout=10)
+    source = move_from_sqlserver.connect(timeout=10)
     try:
         last = source.cursor().execute("SELECT MAX(filename) FROM dbo.schema_migrations").fetchval()
     finally:
@@ -353,10 +392,43 @@ def test_a_failed_move_leaves_the_target_empty(moved, monkeypatch):
 
     monkeypatch.setattr(move_from_sqlserver, "_copy", failing_copy)
     with _scratch_target():
-        source = conn.connect(timeout=10)
+        source = move_from_sqlserver.connect(timeout=10)
         try:
             with pytest.raises(RuntimeError, match="part way"):
                 move_from_sqlserver.run(source_conn=source, target_conninfo=conn.pg_conninfo(as_owner=True))
         finally:
             source.close()
         assert set(_target_counts().values()) == {0}
+
+
+def _seed_source(out: str) -> None:
+    """Script mode, on the legacy tree (step 1): a scratch SQL Server database by that release's db_bootstrap, seeded
+    and read back through its store APIs; writes the JSON the module fixture reads to `out`."""
+    from src import db  # the legacy release's: SQL Server's connection settings, re-exported
+
+    if not hasattr(db, "connect"):
+        sys.exit(f"run this on the last SQL Server release's tree ({LEGACY_SHA}): this tree cannot reach SQL Server")
+    if db.engine() != "mssql":  # read at import too (that release's pool.Error), so it must come from the caller
+        sys.exit("run this with AIDW_DB_ENGINE=mssql")
+    name = f"ratifyr_move_{uuid.uuid4().hex[:12]}"
+    os.environ.update(AIDW_SQL_DATABASE=name, AIDW_CONFIG_SECRET_KEY=KEY)
+    db_bootstrap.run()
+
+    async def seed_and_read() -> tuple[_Seed, dict[str, Any]]:
+        """Seeds, reads back, and drops the pool before the loop ends."""
+        try:
+            seed = await _seed()
+            return seed, await _read(seed)
+        finally:
+            await pool.reset()
+
+    seed, before = asyncio.run(seed_and_read())
+    seeded = {"database": name, "seed": vars(seed), "before": _canon(before), "counts": _source_counts(db.connect)}
+    Path(out).write_text(json.dumps(seeded), encoding="utf-8")
+    print(f"seeded {name}: {sum(seeded['counts'].values())} rows in {len(seeded['counts'])} tables")
+
+
+if __name__ == "__main__":  # pragma: no cover -- step 1 of the module docstring, on the legacy tree
+    if len(sys.argv) != 2:
+        sys.exit("usage: python -P tests/test_move.py <seed.json>   (on the last SQL Server release's tree)")
+    _seed_source(sys.argv[1])

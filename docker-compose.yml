@@ -126,7 +126,6 @@ services:
       # Sandboxes are sibling containers on the host's Docker daemon: holding this socket is root on
       # the host. That is the boundary SELF_HOSTING.md's first paragraph describes.
       - /var/run/docker.sock:/var/run/docker.sock
-      - agent-data:/app/data # checkpoint database, run locks, heartbeats
     group_add: ["${DOCKER_GID:?run scripts/selfhost-init.sh (it detects the Docker socket group)}"]
     networks: [default, db] # 8123 is not published: only the frontend reaches it
     user: "10001:10001"
@@ -207,7 +206,6 @@ configs:
 volumes:
   postgres-data: # the database: back it up together with AIDW_CONFIG_SECRET_KEY (SELF_HOSTING.md)
   mssql-data: # a SQL Server release's database: the move reads it; keep it until you no longer roll back
-  agent-data:
 
 networks:
   default:

@@ -32,7 +32,7 @@ agent itself; a host firewall rule rejects them.
 | Your source code and generated code | Your repository and the session's sandbox | Only to your LLM provider, as context for model calls, and to GitHub when ratifyr pushes |
 | GitHub tokens, the model credential | The database, sealed with `AIDW_CONFIG_SECRET_KEY` | Only to GitHub and your LLM provider |
 | Sessions, settings, Metrics Reports, monthly seat use | The database | No |
-| Run state (checkpoints) | The agent's data volume | No |
+| Run state (checkpoints) | The database | No |
 
 ## Cost and hardware
 

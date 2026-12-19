@@ -1,5 +1,5 @@
-"""Per-session snapshot of `dbo.runtime_settings` (SQL Server, agent/db/migrations/
-0021_create_runtime_settings.sql) -- the live-editable backing store `config.py`'s __getattr__
+"""Per-session snapshot of `dbo.runtime_settings` (agent/db/migrations/
+postgres/0001_baseline.sql) -- the live-editable backing store `config.py`'s __getattr__
 shim reads through, so any of its ~100+ constants can change via the Org Settings UI without a
 redeploy.
 

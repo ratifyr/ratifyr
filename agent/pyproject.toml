@@ -8,7 +8,6 @@ requires-python = ">=3.12"
 dependencies = [
     "ag-ui-langgraph>=0.0.42",
     "aiohttp>=3.14.3",
-    "aioodbc>=0.5.0",
     "copilotkit>=0.1.94",
     "cryptography>=46.0",
     "defusedxml>=0.7.1",
@@ -20,7 +19,6 @@ dependencies = [
     # The checkpointer on PostgreSQL (src/checkpoint.py). Below 3.3: 3.3.0 adds meteorjson, a new dependency
     # that needs the owner's approval and a licence check first (renovate.json holds its updates for a person).
     "langgraph-checkpoint-postgres>=3.2.1,<3.3",
-    "langgraph-checkpoint-sqlite>=3.1.1",
     "opentelemetry-exporter-otlp-proto-http>=1.44.0",
     "opentelemetry-instrumentation-fastapi>=0.65b0",
     "opentelemetry-sdk>=1.44.0",
@@ -32,7 +30,6 @@ dependencies = [
     "psycopg[binary]>=3.3.10; sys_platform != 'linux'",
     "pydantic>=2.7",
     "pyjwt[crypto]>=2.10",
-    "pyodbc>=5.2.0",
     "python-dotenv>=1.2.2",
     "pyyaml>=6.0.2",
     # Plain uvicorn: [standard] added uvloop, httptools and watchfiles, which nothing imports (the
@@ -42,8 +39,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # The one-time move from SQL Server (src/move_from_sqlserver.py, compose's `move` service), Azure SQL's token
-# auth included (src/db/conn.py, AZURE_SQL_SERVER set). The agent Dockerfile installs it. pyodbc is also a main
-# dependency until SQL Server support leaves the agent.
+# auth included (AZURE_SQL_SERVER set). The agent Dockerfile installs it.
 move = ["pyodbc>=5.2.0", "azure-identity>=1.19.0"]
 
 [dependency-groups]
@@ -82,7 +78,7 @@ patch = ["subprocess"]
 [tool.ruff]
 target-version = "py312"
 # Intentionally broken semgrep test fixtures, the fetched ratifyr/stacks checkout (agent/templates), local run data.
-extend-exclude = ["sandbox-image/semgrep/aidw-platform", "templates", "data", "agent-work"]
+extend-exclude = ["sandbox-image/semgrep/aidw-platform", "templates", "agent-work"]
 
 [tool.ruff.lint]
 # The subset that passes today: pyflakes plus pycodestyle's error classes. It grows; the per-file list
@@ -123,7 +119,7 @@ files = ["src", "main.py", "run_headless.py"]
 # which the gates import by bare name inside the sandbox image (pipeline_layout lists them).
 [[tool.mypy.overrides]]
 module = [
-    "aioodbc", "azure.*", "defusedxml", "defusedxml.*", "pyodbc", "yaml",
+    "azure.*", "defusedxml", "defusedxml.*", "pyodbc", "yaml",
     "failure_classification", "probe_schema", "sast_parsers", "suppression_checks", "test_quality_checks",
     "text_truncate", "wireframe_linkage_checks", "write_scope_checks",
 ]
@@ -234,7 +230,7 @@ ignore_errors = true
 
 [tool.deptry]
 # The sandbox image's own scripts and fixtures, and the fetched ratifyr/stacks checkout, are not agent code.
-extend_exclude = ["sandbox-image", "templates", "data", "agent-work"]
+extend_exclude = ["sandbox-image", "templates", "agent-work"]
 # The dependency-free leaf modules the gates import by bare name inside the sandbox image.
 known_first_party = [
     "failure_classification", "probe_schema", "remediation_evaluate_checks", "sast_parsers", "suppression_checks",
@@ -246,9 +242,9 @@ azure-identity = "azure"
 
 [tool.deptry.per_rule_ignores]
 # DEP002: aiohttp is a security floor for a transitive dependency (no direct import); azure-identity is
-# the optional `move` extra, imported lazily by db/conn.py; pyjwt lost its last import when Phase 4 removed
+# the optional `move` extra, imported lazily by move_from_sqlserver.py; pyjwt lost its last import when Phase 4 removed
 # the Entra assertion check (drop it from `dependencies` at the next lock bump, then this entry).
 DEP002 = ["aiohttp", "azure-identity", "pyjwt"]
 # DEP003: imported directly but installed through a direct dependency (ag-ui-langgraph brings ag_ui and
-# ag_ui_a2ui_toolkit, fastapi brings starlette, langgraph-checkpoint-sqlite brings aiosqlite). Declare them in pyproject at the next lock bump, then drop this line.
-DEP003 = ["ag_ui", "ag_ui_a2ui_toolkit", "aiosqlite", "starlette"]
+# ag_ui_a2ui_toolkit, fastapi brings starlette). Declare them in pyproject at the next lock bump, then drop this line.
+DEP003 = ["ag_ui", "ag_ui_a2ui_toolkit", "starlette"]

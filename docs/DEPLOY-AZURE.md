@@ -82,8 +82,7 @@ references are read when a revision starts.
 
 An agent restart interrupts any run that is in the middle of a stage, and nothing resumes it
 automatically. A run paused at a human gate is safe: its approved stages live in the repository's
-`.ai-dev-workflow/` files, and the checkpoint database keeps the open gate when it sits on a
-persistent volume (`AIDW_CHECKPOINT_DB`; the compose stack's `agent-data` volume does this). The one
+`.ai-dev-workflow/` files, and the open gate's checkpoint is kept in the database. The one
 exception is a freshly drafted tech-stack waiting at its gate, which is re-detected on the next run.
 
 After a restart, mark the interrupted runs so their owners see a clear message instead of a stale
