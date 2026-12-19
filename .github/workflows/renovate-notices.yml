@@ -1,4 +1,4 @@
-# Commits what CI regenerated to a Renovate PR's branch; the hosted Renovate app runs no scripts.
+# Commits what CI regenerated to a Renovate PR's branch; Renovate (renovate.yml) runs no scripts.
 # - A lock-file update changes the generated third-party notices: CI's license job fails until both
 #   notice files are regenerated, and uploads them (artifact renovate-notices).
 # - A version bump in agent/src/sandbox/tools.lock.json leaves the old hashes: CI's tools-lock job
@@ -28,7 +28,7 @@ jobs:
     if: >-
       github.event.workflow_run.event == 'pull_request'
       && github.event.workflow_run.conclusion == 'failure'
-      && github.event.workflow_run.actor.login == 'renovate[bot]'
+      && github.event.workflow_run.actor.login == 'ratifyr-renovate[bot]'
       && github.event.workflow_run.head_repository.full_name == github.repository
       && startsWith(github.event.workflow_run.head_branch, 'renovate/')
     runs-on: ubuntu-latest
