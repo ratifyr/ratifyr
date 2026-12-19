@@ -12,18 +12,11 @@ from itertools import takewhile
 from pathlib import Path
 
 from . import db
+from .db import dialect
 
 logger = logging.getLogger(__name__)
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "db" / "migrations"
-
-_CREATE_TRACKING_TABLE = """
-IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'schema_migrations' AND schema_id = SCHEMA_ID('dbo'))
-CREATE TABLE dbo.schema_migrations (
-    filename    NVARCHAR(255) NOT NULL PRIMARY KEY,
-    applied_at  DATETIME2(0)  NOT NULL DEFAULT SYSUTCDATETIME()
-);
-"""
 
 
 # A migration that is safe to apply while the OLD agent still serves traffic -- additive only: new
@@ -55,7 +48,7 @@ def run(*, pre_deploy: bool = False) -> list[str]:
     conn.autocommit = False
     try:
         cursor = conn.cursor()
-        cursor.execute(_CREATE_TRACKING_TABLE)
+        cursor.execute(dialect.tracking_table_ddl())
         conn.commit()
 
         cursor.execute("SELECT filename FROM dbo.schema_migrations")

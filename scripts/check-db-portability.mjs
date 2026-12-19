@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 // Database portability guard (step 1, PostgreSQL): the agent's SQL must run on both engines, so a database
 // driver is imported only by agent/src/db/pool.py and db/conn.py (plus checkpoint.py and the move tool), and
-// engine-specific SQL lives only in agent/src/db/dialect.py. Scans agent/src/**/*.py, agent/main.py and
-// agent/run_headless.py:
+// engine-specific SQL lives only in agent/src/db/dialect.py. Scans agent/src/**/*.py and agent/*.py (main.py,
+// run_headless.py and the other top-level scripts):
 //   - a driver import (psycopg, pyodbc, aioodbc) outside those files;
 //   - an engine-specific SQL keyword inside a Python string literal outside them. Docstrings and comments are
 //     prose, never SQL, so they are not read; SQL keywords match as uppercase whole words.
 //
 //   node scripts/check-db-portability.mjs          # exit 1 on any finding
-//   node scripts/check-db-portability.mjs --warn   # print the findings, exit 0 (while the stores are ported)
+//   node scripts/check-db-portability.mjs --warn   # print the findings, exit 0
 //   node scripts/check-db-portability.mjs --hook   # Stop hook: skip unless agent Python changed
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { sourceFiles } from "./lib/source-files.mjs";
 
@@ -120,14 +120,14 @@ export function scanFile(rel, text) {
 function main() {
   const root = join(import.meta.dirname, "..");
   const run = (cmd, args) => execFileSync(cmd, args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  const scanned = (f) => (f.startsWith("agent/src/") && f.endsWith(".py")) || f === "agent/main.py" || f === "agent/run_headless.py";
+  const scanned = (f) => (f.startsWith("agent/src/") && f.endsWith(".py")) || /^agent\/[^/]+\.py$/.test(f);
   if (process.argv.includes("--hook")) {
     const changed = run("git", ["diff", "--name-only", "HEAD"]) + run("git", ["ls-files", "--others", "--exclude-standard", "agent"]);
     if (!changed.split("\n").some(scanned)) process.exit(0);
   }
   const files = [
     ...sourceFiles(join(root, "agent", "src"), /\.py$/, root),
-    ...["main.py", "run_headless.py"].map((n) => ({ path: join(root, "agent", n), rel: `agent/${n}` })),
+    ...readdirSync(join(root, "agent")).filter((n) => n.endsWith(".py")).map((n) => ({ path: join(root, "agent", n), rel: `agent/${n}` })),
   ];
   const hits = files.flatMap(({ path, rel }) => scanFile(rel, readFileSync(path, "utf8")));
   if (!hits.length) {

@@ -61,15 +61,13 @@ def bootstrap_statements(database: str, login: str, password: str) -> tuple[list
 
 
 def _connect_as_sa(database: str):
-    """An autocommit pyodbc connection to `database` as the SQL Server sa login (MSSQL_SA_PASSWORD), retried
-    while the server is still starting; raises once the attempts run out."""
-    import pyodbc
-
-    dsn = db.sql_login_connection_string(user="sa", password=os.environ.get("MSSQL_SA_PASSWORD", ""), database=database)
+    """An autocommit connection to `database` as the SQL Server sa login (MSSQL_SA_PASSWORD), retried while the
+    server is still starting; raises once the attempts run out."""
     for attempt in range(1, _CONNECT_ATTEMPTS + 1):
         try:
-            return pyodbc.connect(dsn, autocommit=True, timeout=5)
-        except pyodbc.Error as exc:
+            return db.connect_sql_login(user="sa", password=os.environ.get("MSSQL_SA_PASSWORD", ""), database=database,
+                                        timeout=5)
+        except pool.Error as exc:
             if attempt == _CONNECT_ATTEMPTS:
                 raise
             logger.info("mssql not accepting logins yet (%s); retrying", exc.args[0] if exc.args else exc)

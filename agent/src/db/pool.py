@@ -39,7 +39,6 @@ CONNECTIVITY_ERRORS: tuple[type[Exception], ...] = (pyodbc.OperationalError, pyo
 
 T = TypeVar("T")
 _pool: aioodbc.Pool | None = None
-_legacy: aioodbc.Pool | None = None
 _pool_lock = asyncio.Lock()
 
 
@@ -73,8 +72,8 @@ def _row(names: Sequence[str], values: Sequence[Any]) -> dict[str, Any]:
 
 def _guid(raw: bytes | None) -> uuid.UUID | None:
     """pyodbc output converter for UNIQUEIDENTIFIER (SQL_GUID): the driver's 16 bytes as a uuid.UUID. Set per
-    connection, not with the process-wide pyodbc.native_uuid, which would change the rows of every legacy
-    store that still reads GUIDs as uppercase strings."""
+    connection, not with the process-wide pyodbc.native_uuid, which would reach every other pyodbc connection
+    too."""
     return None if raw is None else uuid.UUID(bytes_le=raw)
 
 
@@ -159,7 +158,7 @@ class Tx:
         return await self._run(sql, params, _count)
 
 
-async def _get_pool() -> aioodbc.Pool:
+async def _shared_pool() -> aioodbc.Pool:
     """The pool, built on first use behind a double-checked lock (concurrent first callers would each build
     one and leak all but the last). connection_kwargs() runs off the event loop: in Azure mode it fetches a
     token over HTTP."""
@@ -170,19 +169,6 @@ async def _get_pool() -> aioodbc.Pool:
                 _pool = await aioodbc.create_pool(autocommit=False, after_created=_after_created,
                                                   **(await asyncio.to_thread(conn.connection_kwargs)))
     return _pool
-
-
-async def legacy_autocommit_pool() -> aioodbc.Pool:
-    """The autocommit aioodbc pool the not-yet-ported repo-settings stores run their own `?` SQL on (through
-    session_store._get_pool), with GUIDs read as the driver gives them; reset() drops it with the main pool."""
-    # ponytail: a bridge for the stores still on raw cursors; it goes when the last of them is ported.
-    global _legacy
-    if _legacy is None:
-        async with _pool_lock:
-            if _legacy is None:
-                _legacy = await aioodbc.create_pool(autocommit=True,
-                                                    **(await asyncio.to_thread(conn.connection_kwargs)))
-    return _legacy
 
 
 async def _after_created(connection: pyodbc.Connection) -> None:
@@ -205,7 +191,7 @@ async def acquire() -> AsyncIterator[Tx]:
     """One transaction: committed on a clean exit, rolled back on an exception, which is re-raised. When the
     commit or the rollback does not complete (it raised, or the task was cancelled), the connection is closed
     instead of going back to the pool."""
-    pool = await _get_pool()
+    pool = await _shared_pool()
     async with pool.acquire() as connection:
         settled = False
         try:
@@ -248,19 +234,17 @@ async def execute(sql: str, *params: Any) -> int:
 
 async def reset() -> None:
     """Drops the pool after a connectivity error (main.py's 503 handler): a database restart leaves every pooled
-    connection dead and the pool never validates them, so the next caller opens a fresh one. The legacy
-    autocommit pool goes with it."""
-    global _pool, _legacy
+    connection dead and the pool never validates them, so the next caller opens a fresh one."""
+    global _pool
     async with _pool_lock:
-        pools, _pool, _legacy = (_pool, _legacy), None, None
-    for pool in pools:
-        if pool is None:
-            continue
-        pool.close()
-        try:
-            await asyncio.wait_for(pool.wait_closed(), timeout=_CLOSE_SECONDS)
-        except Exception:  # noqa: BLE001 -- see _CLOSE_SECONDS
-            logger.warning("database pool did not close cleanly after a database error", exc_info=True)
+        pool, _pool = _pool, None
+    if pool is None:
+        return
+    pool.close()
+    try:
+        await asyncio.wait_for(pool.wait_closed(), timeout=_CLOSE_SECONDS)
+    except Exception:  # noqa: BLE001 -- see _CLOSE_SECONDS
+        logger.warning("database pool did not close cleanly after a database error", exc_info=True)
 
 
 def _connect(*, timeout: int | None = None) -> pyodbc.Connection:

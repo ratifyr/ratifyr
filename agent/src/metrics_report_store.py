@@ -73,32 +73,35 @@ async def delete_by_thread(thread_id: str) -> None:
 
 
 class _FakeDb:
-    """Self-check scaffolding (also used by code_health_cache._demo and run_headless._demo). patched() stands it in
-    for src.db.pool: execute/fetch_one/fetch_val record their whitespace-collapsed SQL and answer `row`. It is
-    also an aioodbc pool, connection and cursor in one (acquire/cursor/fetchone), for session_store's own pool."""
+    """Self-check scaffolding (also used by other modules' _demo()s). patched() stands it in for src.db.pool:
+    execute/fetch_one/fetch_val/fetch_all record their whitespace-collapsed SQL; the fetches answer `row` (fetch_all
+    as its only row) and execute answers `rowcount`. acquire() yields the fake itself as the transaction."""
 
     def __init__(self, row: Any = None) -> None:
         """Keeps the row the fetches return and starts with no recorded calls."""
         self.row = row
+        self.rowcount = 1
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
 
     def patched(self) -> Any:
-        """A context manager that routes src.db.pool's one-statement calls to this fake."""
+        """A context manager that routes src.db.pool's calls to this fake."""
         from unittest.mock import patch
 
-        return patch.multiple(pool, execute=self.execute, fetch_one=self.fetch_one, fetch_val=self.fetch_one)
+        return patch.multiple(pool, execute=self.execute, fetch_one=self.fetch_one, fetch_val=self.fetch_one,
+                              fetch_all=self.fetch_all, acquire=self.acquire)
 
     async def fetch_one(self, sql: str, *params: Any) -> Any:
         """Records the statement like execute; answers the configured row."""
         await self.execute(sql, *params)
         return self.row
 
-    def acquire(self) -> "_FakeDb":
-        """Returns itself as the connection."""
-        return self
+    async def fetch_all(self, sql: str, *params: Any) -> list[Any]:
+        """Records the statement like execute; answers the configured row as the only one (none for None)."""
+        await self.execute(sql, *params)
+        return [] if self.row is None else [self.row]
 
-    def cursor(self) -> "_FakeDb":
-        """Returns itself as the cursor."""
+    def acquire(self) -> "_FakeDb":
+        """Returns itself as the transaction."""
         return self
 
     async def __aenter__(self) -> "_FakeDb":
@@ -109,13 +112,10 @@ class _FakeDb:
         """Nothing to close; exceptions propagate."""
         return False
 
-    async def execute(self, sql: str, *params: Any) -> None:
-        """Records the statement, whitespace-collapsed, with its parameters."""
+    async def execute(self, sql: str, *params: Any) -> int:
+        """Records the statement, whitespace-collapsed, with its parameters; answers `rowcount`."""
         self.calls.append((" ".join(sql.split()), params))
-
-    async def fetchone(self) -> Any:
-        """The configured row."""
-        return self.row
+        return self.rowcount
 
 
 def _demo() -> None:

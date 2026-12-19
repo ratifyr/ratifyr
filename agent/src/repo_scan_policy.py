@@ -28,9 +28,10 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Self
+from typing import Any
 
 from . import config, session_store
+from .db import dialect, pool
 
 logger = logging.getLogger(__name__)
 
@@ -165,14 +166,11 @@ def normalize_policy(value: dict[str, Any]) -> dict[str, Any]:
 async def read_policy(owner: str, repo: str) -> list[dict[str, Any]]:
     """The stored scopes ([] when none). A stored document that is not valid JSON or no longer passes
     validation raises ScanPolicyUnreadable: the page says so, and the scan applies no scopes."""
-    pool = await session_store._get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("SELECT policy FROM dbo.repo_scan_policy WHERE owner = ? AND repo = ?", owner, repo)
-        row = await cur.fetchone()
-    if not row or not row[0]:
+    raw = await pool.fetch_val("SELECT policy FROM dbo.repo_scan_policy WHERE owner = %s AND repo = %s", owner, repo)
+    if not raw:
         return []
     try:
-        value = json.loads(row[0])
+        value = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ScanPolicyUnreadable(f"the stored scan policy for {owner}/{repo} is not valid JSON") from exc
     problems = policy_problems(value)
@@ -184,20 +182,10 @@ async def read_policy(owner: str, repo: str) -> list[dict[str, Any]]:
 async def set_policy(owner: str, repo: str, policy: dict[str, Any] | None, updated_by: str | None) -> None:
     """Stores the normalized document; None or no scopes clears the repo's policy."""
     text = json.dumps(normalize_policy(policy), separators=(",", ":")) if policy and policy.get("scopes") else None
-    pool = await session_store._get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            """
-            MERGE dbo.repo_scan_policy AS target
-            USING (SELECT ? AS owner, ? AS repo) AS src
-              ON target.owner = src.owner AND target.repo = src.repo
-            WHEN MATCHED THEN UPDATE SET policy = ?, updated_by = ?, updated_at = SYSUTCDATETIME()
-            WHEN NOT MATCHED THEN INSERT (owner, repo, policy, updated_by) VALUES (?, ?, ?, ?);
-            """,
-            owner, repo,
-            text, updated_by,
-            owner, repo, text, updated_by,
-        )
+    await pool.execute(
+        dialect.upsert("dbo.repo_scan_policy", ["owner", "repo"], ["policy", "updated_by"], set_now=["updated_at"]),
+        owner, repo, text, updated_by,
+    )
 
 
 async def scopes_for_repo(owner: str, repo: str) -> tuple[dict[str, Any], ...]:
@@ -267,56 +255,13 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
         assert "at most 1 scopes" in policy_problems(ok)[0], "the cap is read live"
 
     # --- storage: a corrupt or invalid stored row is unreadable for the page, nothing for the scan ---
-    class _Cur:
-        """Fake aioodbc cursor whose fetchone returns the stored policy text."""
-        def __init__(self, text: str | None) -> None:
-            """A cursor over the stored text (None = no row)."""
-            self.text = text
-
-        async def __aenter__(self) -> Self:
-            """Enters the cursor's context."""
-            return self
-
-        async def __aexit__(self, *a: object) -> None:
-            """Leaves the context; nothing to release."""
-            return None
-
-        async def execute(self, *a: Any) -> None:
-            """Accepts any query."""
-            return None
-
-        async def fetchone(self) -> Any:
-            """One row holding the stored text, or None when there is none."""
-            return (self.text,) if self.text is not None else None
-
-    class _Conn(_Cur):
-        """Fake connection that hands out cursors over the same text."""
-        def cursor(self) -> _Cur:
-            """A cursor over the stored text."""
-            return _Cur(self.text)
-
-    class _Pool:
-        """Fake pool whose connections all read the same stored text."""
-        def __init__(self, text: str | None) -> None:
-            """A pool over the stored text."""
-            self.text = text
-
-        def acquire(self) -> _Conn:
-            """A connection over the stored text."""
-            return _Conn(self.text)
-
-    def pool_of(text: str | None) -> Any:
-        """A stand-in for session_store._get_pool returning a fake pool over `text`."""
-        async def get() -> _Pool:
-            """The fake pool."""
-            return _Pool(text)
-        return get
+    from .metrics_report_store import _FakeDb
 
     for text, expect in ((None, []), (json.dumps(norm), norm["scopes"])):
-        with patch.object(session_store, "_get_pool", pool_of(text)):
+        with _FakeDb(text).patched():
             assert asyncio.run(read_policy("o", "r")) == expect, text
     for text in ("{not json", json.dumps({"version": 1, "scopes": [{"tool": "gitleaks", "rule_id": "x", "reason": "r"}]})):
-        with patch.object(session_store, "_get_pool", pool_of(text)):
+        with _FakeDb(text).patched():
             try:
                 asyncio.run(read_policy("o", "r"))
                 raise AssertionError("accepted a corrupt policy")

@@ -360,12 +360,11 @@ jobs:
       # One telemetry opt-out list (telemetry-optouts.env); every consumer (the three Dockerfiles, this
       # workflow's env) must carry every key with the same value.
       - run: node scripts/check-telemetry-env.mjs
-      # Database drivers and engine-specific SQL stay in agent/src/db/ (step 1, PostgreSQL). Warn-only until the
-      # store modules are ported; then it blocks.
+      # Database drivers and engine-specific SQL stay in agent/src/db/ (step 1, PostgreSQL).
       - name: database portability
         run: |
           node --test scripts/check-db-portability.test.mjs
-          node scripts/check-db-portability.mjs --warn
+          node scripts/check-db-portability.mjs
       # The score's scan policy (.github/scan-policy.json) must equal the one the owner approved. The
       # approval record is private (ratifyr/ops), so ops CI runs scripts/check-scan-policy.mjs against
       # this repository's main and dev.

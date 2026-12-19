@@ -24,7 +24,7 @@ from urllib.parse import parse_qsl, urlsplit
 import defusedxml.ElementTree as ET  # a repo's SVG logo is untrusted input
 import yaml
 
-from . import org_settings, session_store
+from . import org_settings
 from .db import dialect, pool
 from .gates.design_static_checks import NAMED_COLORS
 
@@ -75,13 +75,9 @@ class EffectiveDesignMd:
 
 async def get_design_md(owner: str, repo: str) -> str | None:
     """The repository's own DESIGN.md override from the database, or None when it has none."""
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package; one shared aioodbc pool
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "SELECT design_md FROM dbo.repo_design_settings WHERE owner = ? AND repo = ?", owner, repo,
-        )
-        row = await cur.fetchone()
-    return row[0] if row and row[0] else None
+    return await pool.fetch_val(
+        "SELECT design_md FROM dbo.repo_design_settings WHERE owner = %s AND repo = %s", owner, repo,
+    ) or None
 
 
 async def set_design_md(owner: str, repo: str, design_md: str | None, updated_by: str | None) -> None:
@@ -1190,7 +1186,7 @@ def _demo_linear_asset_refs() -> None:
 
 def _demo() -> None:
     """Offline self-check: no live DB in this environment (same limitation as org_settings.py's own
-    self-check), so this exercises the pure frontmatter parser only. The MERGE/SELECT SQL and the
+    self-check), so this exercises the pure frontmatter parser only. The upsert/SELECT SQL and the
     repo-vs-org fallback are verified against a real DB per this change's own verification plan."""
     with_tokens = """---
 name: Test

@@ -98,6 +98,13 @@ def sql_login_connection_string(*, user: str | None = None, password: str | None
     )
 
 
+def connect_sql_login(*, user: str, password: str, database: str, timeout: int) -> pyodbc.Connection:
+    """An autocommit connection as SQL login `user` to `database`, with a `timeout`-second login timeout (db_bootstrap
+    connects as sa)."""
+    return pyodbc.connect(sql_login_connection_string(user=user, password=password, database=database),
+                          autocommit=True, timeout=timeout)
+
+
 def _azure_access_token_struct() -> bytes:
     """An Entra access token for Azure SQL packed as the ODBC SQL_COPT_SS_ACCESS_TOKEN struct. Raises
     RuntimeError when the optional azure-identity extra is not installed."""

@@ -133,7 +133,7 @@ def test_acquire_closes_the_connection_when_commit_fails(table: str) -> None:
                 await tx.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", "cf1", "a")
                 connection = tx._conn
                 connection.commit = lost_commit
-        aio_pool = await pool._get_pool()
+        aio_pool = await pool._shared_pool()
         assert connection.closed and connection not in aio_pool._free and connection not in aio_pool._used
         assert await _leftover_rows(table, "cf1") == 0
     _run(case)

@@ -22,22 +22,20 @@ import sys  # noqa: E402
 
 import httpx  # noqa: E402
 
-from src import config, legacy_seam_scan, session_store  # noqa: E402
+from src import config, legacy_seam_scan  # noqa: E402
+from src.db import pool  # noqa: E402
 
 
 async def _repos() -> list[tuple[str, str]]:
     """Every (owner, repo) this platform has a sessions, auth-settings, test-config or test-user row for,
     sorted and de-duplicated."""
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package; one shared aioodbc pool
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "SELECT owner, repo FROM dbo.sessions "
-            "UNION SELECT owner, repo FROM dbo.repo_auth_settings "
-            "UNION SELECT owner, repo FROM dbo.repo_test_config "
-            "UNION SELECT owner, repo FROM dbo.repo_test_users"
-        )
-        rows = await cur.fetchall()
-    return sorted({(str(r[0]), str(r[1])) for r in rows})
+    rows = await pool.fetch_all(
+        "SELECT owner, repo FROM dbo.sessions "
+        "UNION SELECT owner, repo FROM dbo.repo_auth_settings "
+        "UNION SELECT owner, repo FROM dbo.repo_test_config "
+        "UNION SELECT owner, repo FROM dbo.repo_test_users"
+    )
+    return sorted({(str(r["owner"]), str(r["repo"])) for r in rows})
 
 
 async def main() -> int:
@@ -68,9 +66,7 @@ async def main() -> int:
             if ": error: " in lines[0]:
                 errors += 1
     print(f"\n{affected} repo(s) with the legacy seam in application code; {errors} repo(s) could not be scanned (see 'error' lines).")
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package; close what _repos() opened
-    pool.close()
-    await pool.wait_closed()
+    await pool.reset()  # close what _repos() opened
     return 1 if errors else 0
 
 

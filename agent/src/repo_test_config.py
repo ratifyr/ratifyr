@@ -26,7 +26,8 @@ import json
 import logging
 from typing import Any
 
-from . import config_names, sandbox_env, session_store
+from . import config_names, sandbox_env
+from .db import dialect, pool
 
 logger = logging.getLogger(__name__)
 
@@ -136,16 +137,11 @@ class ConfigUnreadable(Exception):
 async def get_config(owner: str, repo: str) -> list[dict[str, Any]]:
     """The repository's config entries, normalised; [] when it has none. Raises ConfigUnreadable when the stored
     list is corrupt, never reading it as empty."""
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package; one shared aioodbc pool
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "SELECT entries FROM dbo.repo_test_config WHERE owner = ? AND repo = ?", owner, repo,
-        )
-        row = await cur.fetchone()
-    if not row or not row[0]:
+    raw = await pool.fetch_val("SELECT entries FROM dbo.repo_test_config WHERE owner = %s AND repo = %s", owner, repo)
+    if not raw:
         return []
     try:
-        parsed = json.loads(row[0])
+        parsed = json.loads(raw)
     except json.JSONDecodeError:
         parsed = None
     if not isinstance(parsed, list):
@@ -155,21 +151,10 @@ async def get_config(owner: str, repo: str) -> list[dict[str, Any]]:
 
 async def set_config(owner: str, repo: str, entries: list[dict[str, Any]], updated_by: str | None) -> None:
     """Replaces the repository's config entries (normalised) and records who saved them."""
-    clean = normalize_entries(entries)
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            """
-            MERGE dbo.repo_test_config AS target
-            USING (SELECT ? AS owner, ? AS repo) AS src
-              ON target.owner = src.owner AND target.repo = src.repo
-            WHEN MATCHED THEN UPDATE SET entries = ?, updated_by = ?, updated_at = SYSUTCDATETIME()
-            WHEN NOT MATCHED THEN INSERT (owner, repo, entries, updated_by) VALUES (?, ?, ?, ?);
-            """,
-            owner, repo,
-            json.dumps(clean), updated_by,
-            owner, repo, json.dumps(clean), updated_by,
-        )
+    await pool.execute(
+        dialect.upsert("dbo.repo_test_config", ["owner", "repo"], ["entries", "updated_by"], set_now=["updated_at"]),
+        owner, repo, json.dumps(normalize_entries(entries)), updated_by,
+    )
 
 
 async def merge_detected(owner: str, repo: str, keys: list[str], source: str = "detected") -> None:
@@ -314,7 +299,9 @@ def _demo() -> None:
 
     import asyncio
     import sys
-    from unittest.mock import AsyncMock, patch
+    from unittest.mock import patch
+
+    from .metrics_report_store import _FakeDb
 
     # Names that differ only by case are one entry (the secrets table compares them case-insensitively):
     # the first is kept.
@@ -324,38 +311,8 @@ def _demo() -> None:
 
     # A corrupt stored row raises instead of reading as an empty list (an empty list would let a save
     # overwrite it and prepare_app_env replace its last good files with nothing).
-    class _Pool:
-        """Fake pool, connection and cursor whose one query returns the given raw stored value."""
-        def __init__(self, raw: Any) -> None:
-            """Keeps the raw value the query returns."""
-            self.raw = raw
-
-        def acquire(self) -> "_Pool":
-            """Returns itself as the connection."""
-            return self
-
-        def cursor(self) -> "_Pool":
-            """Returns itself as the cursor."""
-            return self
-
-        async def __aenter__(self) -> "_Pool":
-            """Enters as itself."""
-            return self
-
-        async def __aexit__(self, *exc: Any) -> None:
-            """Nothing to close."""
-            return None
-
-        async def execute(self, *a: Any) -> None:
-            """Accepts any statement."""
-            return None
-
-        async def fetchone(self) -> Any:
-            """One row holding the raw stored value."""
-            return (self.raw,)
-
     for raw, want in (("not json {", None), ('{"a": 1}', None), ('[{"key": "A_B", "value": "1"}]', ["A_B"]), ("", [])):
-        with patch.object(session_store, "_get_pool", AsyncMock(return_value=_Pool(raw))):
+        with _FakeDb(raw).patched():
             try:
                 got = [e["key"] for e in asyncio.run(get_config("o", "r"))]
             except ConfigUnreadable:

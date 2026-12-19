@@ -18,7 +18,8 @@ import re
 import sys
 from typing import Any
 
-from . import fake_idp, session_store  # fake_idp is stdlib-only at runtime: no import cycle
+from . import fake_idp  # stdlib-only at runtime: no import cycle
+from .db import dialect, pool
 
 logger = logging.getLogger(__name__)
 
@@ -94,14 +95,11 @@ async def users_for_run(thread_id: str, owner: str, repo: str) -> list[dict[str,
 async def get_users(owner: str, repo: str) -> list[dict[str, Any]]:
     """The repository's stored test users, normalised; [] when there is no row or its JSON is unreadable
     (logged)."""
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package; one shared aioodbc pool
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("SELECT users FROM dbo.repo_test_users WHERE owner = ? AND repo = ?", owner, repo)
-        row = await cur.fetchone()
-    if not row or not row[0]:
+    raw = await pool.fetch_val("SELECT users FROM dbo.repo_test_users WHERE owner = %s AND repo = %s", owner, repo)
+    if not raw:
         return []
     try:
-        parsed = json.loads(row[0])
+        parsed = json.loads(raw)
     except json.JSONDecodeError:
         logger.warning("repo_test_users.users for %s/%s is not JSON; ignoring", owner, repo)
         return []
@@ -109,23 +107,12 @@ async def get_users(owner: str, repo: str) -> list[dict[str, Any]]:
 
 
 async def set_users(owner: str, repo: str, users: list[dict[str, Any]], updated_by: str | None) -> None:
-    """Stores the repository's test users, normalised, replacing any previous list (MERGE on owner and
+    """Stores the repository's test users, normalised, replacing any previous list (an upsert on owner and
     repo) and recording who changed them."""
-    clean = normalize_users(users)
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            """
-            MERGE dbo.repo_test_users AS target
-            USING (SELECT ? AS owner, ? AS repo) AS src
-              ON target.owner = src.owner AND target.repo = src.repo
-            WHEN MATCHED THEN UPDATE SET users = ?, updated_by = ?, updated_at = SYSUTCDATETIME()
-            WHEN NOT MATCHED THEN INSERT (owner, repo, users, updated_by) VALUES (?, ?, ?, ?);
-            """,
-            owner, repo,
-            json.dumps(clean), updated_by,
-            owner, repo, json.dumps(clean), updated_by,
-        )
+    await pool.execute(
+        dialect.upsert("dbo.repo_test_users", ["owner", "repo"], ["users", "updated_by"], set_now=["updated_at"]),
+        owner, repo, json.dumps(normalize_users(users)), updated_by,
+    )
 
 
 _SLUG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")

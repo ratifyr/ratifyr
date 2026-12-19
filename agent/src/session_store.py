@@ -25,9 +25,6 @@ logger = logging.getLogger(__name__)
 _DEFAULT_LIST_LIMIT = 20
 _OPEN_IDS_NEEDED = 2  # _open_session_ids: at most one of them is the caller's own row
 
-# The repo-settings stores not ported to src.db yet still call session_store._get_pool() for a raw aioodbc pool.
-_get_pool = pool.legacy_autocommit_pool
-
 # create_session's columns, in its parameter order.
 _CREATE_COLUMNS = ["session_id", "owner", "repo", "user_login", "title", "source_branch", "work_branch", "provider",
                    "code_gen_mode", "status"]
@@ -39,9 +36,9 @@ def _build_failure(payload: dict[str, Any]) -> tuple[str | None, str | None, str
     a nested dict.
 
     Function-local config import (same reason close_session's own sandbox.factory import is
-    function-local, below): config.py -> runtime_settings.py -> session_store.py is the real
+    function-local, below): config.py -> runtime_settings.py -> session_store.py was the
     import chain (config.py's __getattr__
-    shim reads through runtime_settings, which uses THIS module's _get_pool()) -- a module-level
+    shim reads through runtime_settings, which used THIS module's pool before src.db) -- a module-level
     `from . import config` here would complete that cycle. Called only at runtime, long after
     every module in the chain has already finished loading, so the deferred import is a plain
     sys.modules lookup, not a real re-import -- see the Org Settings migration plan's "Truncation

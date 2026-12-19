@@ -75,9 +75,6 @@ async def main(repo, writer):
 
 asyncio.run(main(*sys.argv[1:]))
 """
-# SQL Server's unique-key violations (pyodbc SQLSTATE 23000): 2627 PRIMARY KEY/UNIQUE constraint, 2601 unique index.
-MSSQL_DUPLICATE_KEY_ERRORS = ("(2627)", "(2601)")
-POSTGRES_UNIQUE_VIOLATION = "23505"
 UTCNOW_WARNING = "ignore:datetime.datetime.utcnow:DeprecationWarning"
 
 
@@ -105,7 +102,7 @@ def _changed(before: dict[str, Any], after: dict[str, Any]) -> set[str]:
 
 
 async def _reset() -> None:
-    """Drops the store pools (src.db.pool's, which takes the unported stores' legacy pool with it)."""
+    """Drops the stores' pool (src.db.pool's)."""
     await pool.reset()
 
 
@@ -678,6 +675,23 @@ def test_detected_auth_compare_and_swap_has_one_winner(run):
             worker.communicate()
 
 
+def test_detected_auth_on_a_row_without_a_detection(run):
+    """E2/E9: set_detected_auth's update, then insert-if-absent, in one transaction. A repo row with no detection
+    (set_settings made it) takes the first one through the update; a record without a seq compares as none, so
+    the next first write replaces it; a later first write changes nothing; the row's settings stay."""
+    repo = _repo()
+
+    async def case():
+        """Settings first, then three first writes."""
+        await repo_auth_settings.set_settings("acme", repo, {"auth_mode": "none"}, BY)
+        assert await repo_auth_settings.set_detected_auth("acme", repo, {"status": "unknown"}, expected_seq=None)
+        assert await repo_auth_settings.set_detected_auth("acme", repo, {"seq": 1, "writer": "a"}, expected_seq=None)
+        assert not await repo_auth_settings.set_detected_auth("acme", repo, {"seq": 1, "writer": "b"}, expected_seq=None)
+        assert await repo_auth_settings.get_detected_auth("acme", repo) == {"seq": 1, "writer": "a"}
+        assert await repo_auth_settings.get_settings("acme", repo) == {"auth_mode": "none", "anonymous_routes": []}
+    run(case())
+
+
 def test_posture_decision_with_a_stale_seq_writes_nothing(run):
     """set_posture_decision against a detection seq that is no longer stored returns None and writes nothing;
     against the stored one it writes."""
@@ -810,44 +824,11 @@ def test_code_health_cache_first_writer_wins(run):
 
 # ---- concurrency ---------------------------------------------------------------------------------------------
 
-def _is_duplicate_key(exc: BaseException) -> bool:
-    """A unique-key violation and nothing else (NOT NULL, foreign key and CHECK violations are integrity errors
-    too): psycopg's UniqueViolation (SQLSTATE 23505), or pyodbc's IntegrityError with SQLSTATE 23000 carrying SQL
-    Server error 2627 or 2601."""
-    if getattr(exc, "sqlstate", None) == POSTGRES_UNIQUE_VIOLATION:
-        return True
-    args = getattr(exc, "args", ())
-    return (type(exc).__name__ == "IntegrityError" and len(args) > 1 and args[0] == "23000"
-            and any(code in str(args[1]) for code in MSSQL_DUPLICATE_KEY_ERRORS))
-
-
-def test_duplicate_key_check_matches_unique_violations_only():
-    """_is_duplicate_key accepts SQL Server 2627/2601 and Postgres 23505, and no other integrity error."""
-    class IntegrityError(Exception):
-        """pyodbc's and psycopg's base class name."""
-
-    class UniqueViolation(IntegrityError):
-        sqlstate = "23505"
-
-    class NotNullViolation(IntegrityError):
-        sqlstate = "23502"
-
-    def mssql(code: int) -> IntegrityError:
-        """pyodbc's shape (SQLSTATE, message), as raised by a real duplicate key."""
-        return IntegrityError("23000", f"[23000] [SQL Server]Violation of constraint. ({code}) (SQLExecDirectW)")
-
-    assert _is_duplicate_key(mssql(2627)) and _is_duplicate_key(mssql(2601)) and _is_duplicate_key(UniqueViolation())
-    others = (mssql(515), mssql(547), NotNullViolation(), ValueError("23000", "(2627)"))  # NOT NULL, FK, ...
-    assert not any(_is_duplicate_key(exc) for exc in others)
-
-
-async def _concurrently(call: Callable[[int], Awaitable[Any]], *, racy: bool = False) -> None:
-    """CONCURRENT_CALLS calls at once, none raising. `racy` (R4, today's behaviour): the upsert is a MERGE without
-    HOLDLOCK today, so concurrent first writes can lose the insert race and fail on the primary key; unique-key
-    violations are tolerated, nothing else is. A port onto dialect.upsert (HOLDLOCK on mssql, ON CONFLICT on
-    postgres) ends the race: then drop `racy` from its call. The other upserts are a MERGE WITH (HOLDLOCK)."""
+async def _concurrently(call: Callable[[int], Awaitable[Any]]) -> None:
+    """CONCURRENT_CALLS calls at once, none raising: every upsert is dialect.upsert/insert_if_absent (MERGE WITH
+    (HOLDLOCK) on mssql, ON CONFLICT on postgres), so concurrent first writes never fail on the primary key."""
     results = await asyncio.gather(*(call(i) for i in range(CONCURRENT_CALLS)), return_exceptions=True)
-    unexpected = [r for r in results if isinstance(r, BaseException) and not (racy and _is_duplicate_key(r))]
+    unexpected = [r for r in results if isinstance(r, BaseException)]
     if unexpected:
         raise unexpected[0]
 
@@ -944,14 +925,13 @@ async def _ten_health_sections() -> None:
 
 
 def _ten_repo_setting(name: str) -> Callable[[], Awaitable[None]]:
-    """The REPO_SETTINGS setter `name`: one row. repo_design_settings' is dialect.upsert (race-free); the other
-    three are a MERGE without HOLDLOCK today."""
+    """The REPO_SETTINGS setter `name` (a dialect.upsert): one row."""
     setter, getter, expected, value, _second = REPO_SETTINGS[name]
 
     async def case() -> None:
         """Ten sets of one value, one read."""
         repo = _repo()
-        await _concurrently(lambda i: setter("acme", repo, value, f"writer-{i}"), racy=name != "repo_design_settings")
+        await _concurrently(lambda i: setter("acme", repo, value, f"writer-{i}"))
         assert await getter("acme", repo) == expected(value)
     return case
 
@@ -973,8 +953,7 @@ UPSERTS: dict[str, Callable[[], Awaitable[None]]] = {
 
 @pytest.mark.parametrize("name", sorted(UPSERTS))
 def test_concurrent_upserts_leave_one_row(run, name):
-    """CONCURRENT_CALLS concurrent calls of one upsert on one key raise nothing (but today's racy upserts' key
-    violations) and leave one row."""
+    """CONCURRENT_CALLS concurrent calls of one upsert on one key raise nothing and leave one row."""
     run(UPSERTS[name]())
 
 

@@ -71,6 +71,21 @@ def now() -> str:
     return "timezone('utc', now())" if _postgres() else "SYSUTCDATETIME()"
 
 
+def tracking_table_ddl() -> str:
+    """db_migrate's tracking table dbo.schema_migrations (one row per applied migration file), created only when
+    it is missing."""
+    if _postgres():
+        return ("CREATE TABLE IF NOT EXISTS dbo.schema_migrations (filename VARCHAR(255) NOT NULL PRIMARY KEY,"
+                f" applied_at TIMESTAMP(0) NOT NULL DEFAULT {now()})")
+    return """
+IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'schema_migrations' AND schema_id = SCHEMA_ID('dbo'))
+CREATE TABLE dbo.schema_migrations (
+    filename    NVARCHAR(255) NOT NULL PRIMARY KEY,
+    applied_at  DATETIME2(0)  NOT NULL DEFAULT SYSUTCDATETIME()
+);
+"""
+
+
 def try_lock_sql(shared: bool) -> str:
     """Take a session-level lock with no wait; one parameter (lock_key's value). Yields 1 when granted, else 0.
     The lock lasts until unlock_sql or the end of the database session."""
@@ -122,6 +137,7 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
             "INSERT INTO dbo.t (a) OUTPUT INSERTED.id, INSERTED.ts VALUES (%s), (%s)"
         )
         assert now() == "SYSUTCDATETIME()"
+        assert "IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'schema_migrations'" in tracking_table_ddl()
         assert try_lock_sql(shared=True) == (
             "DECLARE @r int; EXEC @r = sp_getapplock @Resource = %s, @LockMode = 'Shared', @LockOwner = 'Session',"
             " @LockTimeout = 0; SELECT CASE WHEN @r >= 0 THEN 1 ELSE 0 END"
@@ -147,6 +163,10 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
             "INSERT INTO dbo.t (a) VALUES (%s), (%s) RETURNING id, ts"
         )
         assert now() == "timezone('utc', now())"
+        assert tracking_table_ddl() == (
+            "CREATE TABLE IF NOT EXISTS dbo.schema_migrations (filename VARCHAR(255) NOT NULL PRIMARY KEY,"
+            " applied_at TIMESTAMP(0) NOT NULL DEFAULT timezone('utc', now()))"
+        )
         assert try_lock_sql(shared=True) == "SELECT CASE WHEN pg_try_advisory_lock_shared(%s) THEN 1 ELSE 0 END"
         assert try_lock_sql(shared=False) == "SELECT CASE WHEN pg_try_advisory_lock(%s) THEN 1 ELSE 0 END"
         assert unlock_sql(shared=True) == "SELECT pg_advisory_unlock_shared(%s)"

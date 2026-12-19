@@ -6,8 +6,8 @@ among the repo's newest ACCESS_MATRIX_BASELINE_SCAN that GitHub says reached the
 an unmerged loosening never moves it and two concurrent merged sessions keep each other's rules. It
 also hands back this work branch's own unmerged rows, so a plan's prior comes from the DB alone.
 
-Same shape as metrics_report_store.py: plain async functions over session_store's shared aioodbc
-pool; GitHub is read host-side through config_inventory's client with the session's push token.
+Same shape as metrics_report_store.py: plain async functions over src.db.pool; GitHub is read
+host-side through config_inventory's client with the session's push token.
 
 Offline self-check (a fake pool and a scripted GitHub): `cd agent && uv run python -m src.access_matrix`.
 """
@@ -22,7 +22,8 @@ from urllib.parse import quote
 
 import httpx
 
-from . import access_rules, config_inventory, git_ops, session_store
+from . import access_rules, config_inventory, git_ops
+from .db import dialect, pool
 
 logger = logging.getLogger(__name__)
 
@@ -33,14 +34,13 @@ ACCESS_MATRIX_BASELINE_SCAN = 20
 MATRIX_VERSION = 1
 
 _MATRIX_KEYS = ("base_row_ids", "changed_keys", "retired_keys", "acked_keys", "rules")
-_SELECT = ("SELECT TOP (?) id, owner, repo, verified_sha, source_branch, work_branch, run_id, verified_at, matrix_json "
-           "FROM dbo.repo_access_matrices WHERE owner = ? AND repo = ?")
-_ORDER = " ORDER BY verified_at DESC, id DESC"
-_INSERT_SQL = ("INSERT INTO dbo.repo_access_matrices (owner, repo, verified_sha, source_branch, work_branch, run_id, "
-               "matrix_json) OUTPUT INSERTED.id VALUES (?, ?, ?, ?, ?, ?, ?)")
+_INSERT_COLUMNS = ("owner", "repo", "verified_sha", "source_branch", "work_branch", "run_id", "matrix_json")
+_SELECT = ("SELECT id, owner, repo, verified_sha, source_branch, work_branch, run_id, verified_at, matrix_json "
+           "FROM dbo.repo_access_matrices WHERE owner = %s AND repo = %s")
+_ORDER = " ORDER BY verified_at DESC, id DESC OFFSET 0 ROWS FETCH NEXT %s ROWS ONLY"
 _RECENT_SQL = _SELECT + _ORDER
 # A57: this work branch's own newest rows, which other sessions' rows can never push out of the window.
-_OWN_SQL = _SELECT + " AND work_branch = ?" + _ORDER
+_OWN_SQL = _SELECT + " AND work_branch = %s" + _ORDER
 # (owner, repo, row id, source branch) GitHub said is merged. Positive answers only: an unmerged row
 # can merge later. In-process; a restart clears it.
 _MERGED_MEMO: set[tuple[str, str, int, str]] = set()
@@ -121,11 +121,8 @@ async def append_row(
     problem = _shape_problem(matrix)
     if problem:
         raise ValueError(problem)
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package; one shared aioodbc pool
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(_INSERT_SQL, owner, repo, verified_sha, source_branch, work_branch, run_id, json.dumps(matrix))
-        row = await cur.fetchone()
-    return int(row[0])
+    return int(await pool.fetch_val(dialect.insert_returning("dbo.repo_access_matrices", _INSERT_COLUMNS, "id"),
+                                    owner, repo, verified_sha, source_branch, work_branch, run_id, json.dumps(matrix)))
 
 
 def _matrix_of(text: str | None) -> dict | None:
@@ -141,26 +138,22 @@ def _matrix_of(text: str | None) -> dict | None:
     return {k: matrix[k] for k in _MATRIX_KEYS}
 
 
-def _row_of(record: tuple) -> dict:
-    """One fetched record as a dict; the five matrix fields are all None when it's unreadable (A2)."""
-    row_id, owner, repo, verified_sha, source_branch, work_branch, run_id, verified_at, text = record
+def _row_of(record: dict[str, Any]) -> dict:
+    """One fetched record (_SELECT's columns) with its matrix_json parsed into the five matrix fields, all None
+    when it's unreadable (A2)."""
+    row = dict(record)
+    verified_at, text = row["verified_at"], row.pop("matrix_json")
     return {
-        "id": row_id, "owner": owner, "repo": repo, "verified_sha": verified_sha, "source_branch": source_branch,
-        "work_branch": work_branch, "run_id": run_id,
-        "verified_at": verified_at.isoformat() if verified_at is not None else None,  # DATETIME2: naive UTC
+        **row, "verified_at": verified_at.isoformat() if verified_at is not None else None,  # DATETIME2: naive UTC
         **(_matrix_of(text) or dict.fromkeys(_MATRIX_KEYS)),
     }
 
 
 async def recent_rows(owner: str, repo: str, limit: int, *, work_branch: str | None = None) -> list[dict]:
     """The repo's newest `limit` rows, newest first (A13); with `work_branch`, only that branch's (A57)."""
-    sql, params = (_RECENT_SQL, (limit, owner, repo)) if work_branch is None else (
-        _OWN_SQL, (limit, owner, repo, work_branch))
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(sql, *params)
-        records = await cur.fetchall()
-    return [_row_of(record) for record in records]
+    sql, params = (_RECENT_SQL, (owner, repo, limit)) if work_branch is None else (
+        _OWN_SQL, (owner, repo, work_branch, limit))
+    return [_row_of(record) for record in await pool.fetch_all(sql, *params)]
 
 
 class _NoSourceBranch(Exception):
@@ -325,27 +318,33 @@ def _demo_sha1_only_derives_short():
     import inspect
     from contextlib import ExitStack
     from datetime import datetime as _dt
-    from unittest.mock import AsyncMock, patch
+    from unittest.mock import patch
 
     from .metrics_report_store import _FakeDb
 
     assert all(inspect.iscoroutinefunction(f) for f in (append_row, recent_rows, baseline)), "A13"
+    columns = ("id", "owner", "repo", "verified_sha", "source_branch", "work_branch", "run_id", "verified_at", "matrix_json")
+
+    def as_row(record: tuple) -> dict[str, Any]:
+        """A DB-shaped record (rec) as pool.fetch_all answers it: a dict of _SELECT's columns."""
+        return dict(zip(columns, record))
 
     class _Db(_FakeDb):
-        """_FakeDb plus fetchall: `own` answers _OWN_SQL, `rows` any other query."""
+        """_FakeDb whose fetch_all answers `own` for _OWN_SQL and `rows` for any other query."""
 
         def __init__(self, row: Any = None, rows: Any = (), own: Any = ()) -> None:
             """A fake database answering one row, the window `rows`, and the `own` rows of a work branch."""
             super().__init__(row)
             self.rows, self.own = list(rows), list(own)
 
-        async def fetchall(self) -> list:
+        async def fetch_all(self, sql: str, *params: Any) -> list:
             """The work branch's own rows for the own-rows query, the window rows for any other."""
-            return self.own if self.calls[-1][0] == _OWN_SQL else self.rows
+            await self.execute(sql, *params)
+            return [as_row(r) for r in (self.own if sql == _OWN_SQL else self.rows)]
 
     def _with(fake: _FakeDb) -> Any:
-        """Patches session_store's pool to answer with the fake database."""
-        return patch.object(session_store, "_get_pool", AsyncMock(return_value=fake))
+        """Stands the fake database in for src.db.pool."""
+        return fake.patched()
 
     warned: list[str] = []
 
@@ -389,14 +388,14 @@ def _demo_sha1_only_derives_short():
     rules = [ar(1, K_admin)]
     good: dict[str, Any] = dict(verified_sha=S["a"], source_branch="main", work_branch="ai-dev-workflow/s1", run_id="r1",
                                 rules=rules, base_row_ids=[7], changed_keys=[K_admin], retired_keys=[], acked_keys=[])
-    fake = _Db(row=(42,))
+    fake = _Db(row=42)
     with _with(fake):
         assert asyncio.run(append_row("acme", "notes", **good)) == 42
     (sql, params), = fake.calls
-    assert sql == _INSERT_SQL and params[:6] == ("acme", "notes", S["a"], "main", "ai-dev-workflow/s1", "r1"), fake.calls
+    assert sql == dialect.insert_returning("dbo.repo_access_matrices", _INSERT_COLUMNS, "id") and params[:6] == ("acme", "notes", S["a"], "main", "ai-dev-workflow/s1", "r1"), fake.calls
     assert json.loads(params[6]) == {"version": 1, "base_row_ids": [7], "changed_keys": [K_admin], "retired_keys": [],
                                      "acked_keys": [], "rules": rules}, params[6]
-    fake = _Db(row=(43,))
+    fake = _Db(row=43)
     with _with(fake):
         assert asyncio.run(append_row("acme", "notes", **{**good, "rules": [], "retired_keys": [K_admin]})) == 43, (
             "a ticket that retired its last rule")
@@ -406,7 +405,7 @@ def _demo_sha1_only_derives_short():
         {"base_row_ids": ["7"]}, {"base_row_ids": [True]}, {"changed_keys": [["ui", "GET"]]}, {"acked_keys": "ui GET /a"},
         {"rules": [], "retired_keys": []},
     ):
-        fake = _Db(row=(42,))
+        fake = _Db(row=42)
         with _with(fake):
             try:
                 asyncio.run(append_row("acme", "notes", **{**good, **bad}))
@@ -421,7 +420,7 @@ def _demo_sha1_only_derives_short():
     fake = _Db(rows=[full, rec(5, "b", "s2", _dt(2026, 10, 13, 9, 0), "not json"), rec(6, "c", "s2", None, full[8])])
     with _with(fake):
         got = asyncio.run(recent_rows("acme", "notes", 20))
-    assert fake.calls == [(_RECENT_SQL, (20, "acme", "notes"))], fake.calls
+    assert fake.calls == [(_RECENT_SQL, ("acme", "notes", 20))], fake.calls
     assert got[0] == {
         "id": 1, "owner": "acme", "repo": "notes", "verified_sha": S["a"], "source_branch": "main", "work_branch": "s1",
         "run_id": "run-1", "verified_at": "2026-10-13T09:30:00", "base_row_ids": [7], "changed_keys": [K_admin],
@@ -435,7 +434,7 @@ def _demo_sha1_only_derives_short():
         fake = _Db(own=[full])
         with _with(fake):
             assert asyncio.run(recent_rows("acme", "notes", 20, work_branch="t"))[0]["id"] == 1
-        assert fake.calls == [(_OWN_SQL, (20, "acme", "notes", "t"))], fake.calls
+        assert fake.calls == [(_OWN_SQL, ("acme", "notes", "t", 20))], fake.calls
         v1 = json.loads(full[8])
         for text in ('{"version":1,"rules":{}}', None, json.dumps({**v1, "version": 2}),
                      json.dumps({k: v for k, v in v1.items() if k != "retired_keys"}), json.dumps({**v1, "base_row_ids": ["7"]})):
@@ -504,7 +503,7 @@ def _demo_sha1_only_derives_short():
                 """Stub for recent_rows: the scripted records (newest first), optionally only one work branch's,
             up to `limit`."""
                 recent_calls.append((limit, work_branch))
-                return [_row_of(t) for t in records if work_branch is None or t[5] == work_branch][:limit]
+                return [_row_of(as_row(t)) for t in records if work_branch is None or t[5] == work_branch][:limit]
 
             seen.clear()
             recent_calls.clear()
@@ -661,7 +660,7 @@ def _demo_squash_merge_after_row(paths, got, S, gh, run, R1, script, R3, R2, see
     assert got["own_change_sets"] == [cs(R9)] and got["row_ids"] == [1, 2], got
     def _demo_squash_merge_after_row_rest():
         """Checks the merge check against GitHub for commits and source branches it does not hold."""
-        assert db.calls == [(_RECENT_SQL, (4, "acme", "notes")), (_OWN_SQL, (4, "acme", "notes", "t"))], db.calls
+        assert db.calls == [(_RECENT_SQL, ("acme", "notes", 4)), (_OWN_SQL, ("acme", "notes", "t", 4))], db.calls
         gh["compare"][("main", "c")] = 404
         gh["pulls"]["c"] = 404
         assert run([R3, R1])["row_ids"] == [1], "GitHub doesn't hold row 3's commit: not merged, never a failure"
