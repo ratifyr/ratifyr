@@ -5,7 +5,7 @@
 # scripts/security-checks/imagescan.sh runs every release image's checks with. The scan image (codescan)
 # is no base either: its digest is .github/codescan.digest (ci.yml's dogfood job) and the scan box's
 # DEFAULT_SCAN_IMAGE (agent/src/sandbox/scan_box.py), which release.yml holds equal.
-BASE_NODE=ghcr.io/ratifyr/base-node@sha256:75cf8adb468e54d12c39b55fff2469e790a938f7ed03ddaf6f9e16def95bc189
-BASE_PYTHON=ghcr.io/ratifyr/base-python@sha256:761f94a4e4339d849109e63e5cca1e0d488c526e927bcf59768852fc804f267f
-BASE_IMAGE=ghcr.io/ratifyr/toolchain@sha256:696fa3827745f1d433e996f27b10975150fb484822a5cdb4461ea1a015c8c17b
-IMAGESCAN_IMAGE=ghcr.io/ratifyr/imagescan@sha256:5228ca7cbf91cb013bee1c6d89d2cf93232f21b0c2ad03363bbb62527208a484
+BASE_NODE=ghcr.io/ratifyr/base-node@sha256:982b93ff22a9940592ab1795d16e61fc408abf1f81df6f1b867e078393f75884
+BASE_PYTHON=ghcr.io/ratifyr/base-python@sha256:08217abbcebb19669ff891fce8d24d357b52d1838ec1e86f51f93d7a51964e42
+BASE_IMAGE=ghcr.io/ratifyr/toolchain@sha256:909d458aa9264819f2537d2b1608e849634d9c47359f0dcc4d42d2bdaeff0168
+IMAGESCAN_IMAGE=ghcr.io/ratifyr/imagescan@sha256:a761814cabbc73ed5e7d6eff557750076e840c72818d7c94603da8500345d91a
