@@ -1,0 +1,55 @@
+# Renovate, self-hosted (owner decision 2026-12-19), as in ratifyr/images and ratifyr/stacks: the hosted
+# app ran about once a night, opened two PRs per run and logged nothing we could read, so security fixes
+# waited weeks. Here every run's log sits in Actions, and a run can be started by hand (Actions > Renovate >
+# Run workflow).
+#
+# Needs the ratifyr-renovate GitHub App installed on this repository (read and write on checks, commit
+# statuses, contents, issues, pull requests and workflows; read on administration, Dependabot alerts and
+# metadata), its client ID in the RENOVATE_CLIENT_ID variable and its private key in the RENOVATE_PRIVATE_KEY
+# secret (repository or organization level). Until the variable is set the job is skipped.
+#
+# Unlike images, no UV_NO_BUILD: agent/uv.lock has psycopg-c, which ships only a source archive, and
+# --no-build refuses it even for metadata. uv reads its static PKG-INFO without running build code.
+name: Renovate
+on:
+  schedule:
+    - cron: "5 1-4 * * *" # four runs a night: branches, rebases and automerges move between them
+  workflow_dispatch: {}
+permissions: {}
+concurrency:
+  group: renovate
+  cancel-in-progress: false
+jobs:
+  renovate:
+    if: vars.RENOVATE_CLIENT_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          client-id: ${{ vars.RENOVATE_CLIENT_ID }}
+          private-key: ${{ secrets.RENOVATE_PRIVATE_KEY }}
+          # This repository only, these permissions only, whatever the App is granted later. workflows:
+          # Renovate bumps the action pins under .github/workflows. main's ruleset still keeps it off main.
+          repositories: ${{ github.event.repository.name }}
+          permission-checks: write
+          permission-statuses: write
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-workflows: write
+          permission-administration: read
+          permission-vulnerability-alerts: read
+      - uses: renovatebot/github-action@0f8f1d776438c9c3eac685549bef128e74fc332d # v48.0.2
+        with:
+          token: ${{ steps.app.outputs.token }}
+          renovate-version: 45.30.9@sha256:c629fe4df855f503a728a2c7ff8c23e4587212fb1b59707d38683aa89cc9dcf7
+        env:
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          RENOVATE_ONBOARDING: "false"
+          RENOVATE_REQUIRE_CONFIG: required
+          # Commits through the API, as the App: signed, and no git identity to keep in step.
+          RENOVATE_PLATFORM_COMMIT: enabled
+          # debug: why each update was or was not proposed (the question the hosted app could not answer).
+          LOG_LEVEL: debug
