@@ -7,7 +7,7 @@
 # approves the CI run that commit starts: the repository's approval policy holds a
 # pull_request run triggered by github-actions[bot] as an outside contributor's, and only a
 # pull_request run's checks count toward the PR's required checks (a dispatched run's do not, tried
-# 2026-12-09). renovate.json lists this bot in gitIgnoredAuthors, so Renovate keeps managing and
+# 2026-12-09). renovate.json5 lists this bot in gitIgnoredAuthors, so Renovate keeps managing and
 # automerging the branch.
 #
 # It runs from main with a write token, so it checks out nothing and executes nothing from the PR:
@@ -84,7 +84,7 @@ jobs:
             echo "The regenerated files are already on the branch: CI failed for another reason."
             exit 0
           fi
-          # The author renovate.json's gitIgnoredAuthors names.
+          # The author renovate.json5's gitIgnoredAuthors names.
           jq -n --arg tree "$tree" --arg sha "$SHA" '{message: "Commit the files CI regenerated for this update", tree: $tree, parents: [$sha],
             author: {name: "github-actions[bot]", email: "41898282+github-actions[bot]@users.noreply.github.com"}}' > commit.json
           commit=$(gh api "$repo/git/commits" --input commit.json --jq .sha)
