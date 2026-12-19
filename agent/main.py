@@ -930,74 +930,6 @@ def _demo_db_boot() -> None:
         assert module._db_ready is True
     assert calls == ["probe", "probe", "probe", "lock", "attach", "reap"], calls
     assert sleeps == [1.0, 2.0], "exponential backoff"
-    # E10 with the PostgreSQL password set: while the environment still names SQL Server, the agent reads whether a
-    # moved table holds a row. With none, it is in needs-move (logged once), writes nothing -- no running lock, no
-    # saver, no reaper -- and reads again after _DB_RETRY_MAX_SECONDS; once the move has committed it starts. With
-    # rows from the start (moved earlier, the SQL Server lines still in .env) it starts at once.
-    from unittest.mock import call
-
-    answers: list[bool] = []
-    states: list[str] = []
-
-    async def _holds_rows(sql: str) -> bool:
-        """pool.fetch_val's stand-in for the needs-move read: the next of `answers`."""
-        assert sql == move_from_sqlserver.TARGET_HOLDS_ROWS, sql
-        calls.append("check")
-        return answers.pop(0)
-
-    async def _wait(seconds: float) -> None:
-        """asyncio.sleep's stand-in: records the delay and what /healthz says meanwhile."""
-        sleeps.append(seconds)
-        states.append((await healthz())["database"])
-
-    signal = {**no_signal, "AIDW_SQL_SERVER": "mssql", "AIDW_DB_PASSWORD": "p"}
-    for rows, expected in (([False, False, True], ["probe", "check"] * 3 + ["lock", "attach", "reap"]),
-                           ([True], ["probe", "check", "lock", "attach", "reap"])):
-        for log in (calls, sleeps, states):
-            log.clear()
-        answers[:] = rows
-        with patch.dict(os.environ, signal), patch.object(module, "_db_ready", False), \
-                patch.object(module, "_needs_move", False), \
-                patch.object(pool, "probe", lambda timeout: calls.append("probe")), \
-                patch.object(pool, "fetch_val", _holds_rows), \
-                patch.object(config_secrets, "hold_running_lock", lambda: calls.append("lock")), \
-                patch.object(checkpoint, "attach_checkpointer", AsyncMock(side_effect=lambda g: calls.append("attach"))), \
-                patch.object(module, "reap_orphaned_jobs", AsyncMock(side_effect=lambda: calls.append("reap"))), \
-                patch.object(module.asyncio, "sleep", _wait), \
-                patch.object(logging.getLogger("app"), "error") as logged:
-            asyncio.run(_await_database())
-            assert module._db_ready and not module._needs_move
-        waits = rows.count(False)
-        assert calls == expected, calls
-        assert sleeps == [_DB_RETRY_MAX_SECONDS] * waits and states == ["needs-move"] * waits, (sleeps, states)
-        assert logged.call_args_list == [call(NEEDS_MOVE_TEXT)] * min(waits, 1), logged.call_args_list
-    # E11: a role the agent must not run as (pool.RoleRefused, from the probe) ends the retries at once: logged once
-    # with the fix, /healthz says "refused" and every other route answers the reason (503).
-    calls.clear()
-    sleeps.clear()
-
-    class _Retried(BaseException):
-        """Raised by a second probe: a retry the loop's `except Exception` cannot swallow."""
-
-    def _refused(timeout: float) -> None:
-        """pool.probe's stand-in: the role check refuses; a second call means the refusal was retried."""
-        calls.append("probe")
-        if len(calls) > 1:
-            raise _Retried
-        raise pool.RoleRefused("is a member of the owner: set AIDW_DB_USER to ratifyr_app")
-
-    with patch.dict(os.environ, {**no_signal, "AIDW_AGENT_SHARED_SECRET": "s"}), \
-            patch.object(module, "_db_ready", False), patch.object(module, "_db_refusal", ""), \
-            patch.object(pool, "probe", _refused), \
-            patch.object(config_secrets, "hold_running_lock", lambda: calls.append("lock")), \
-            patch.object(module.asyncio, "sleep", _no_sleep), \
-            patch.object(logging.getLogger("app"), "error") as logged:
-        asyncio.run(_await_database())
-        assert calls == ["probe"] and sleeps == [] and not module._db_ready, (calls, sleeps)
-        assert len(logged.call_args_list) == 1 and "ratifyr_app" in str(logged.call_args), logged.call_args_list
-        assert client.get("/healthz").json() == {"status": "ok", "database": "refused"}
-        refused = client.get("/sessions", headers=secret)
-        assert refused.status_code == 503 and "set AIDW_DB_USER" in refused.json()["detail"], refused.text
     # PostgreSQL's checkpoint maintenance: the first round after _CHECKPOINT_MAINTENANCE_FIRST_SECONDS, then every
     # AIDW_CHECKPOINT_MAINTENANCE_HOURS, each reading its settings then; a failed prune is logged and the sweep still
     # runs.
@@ -1058,6 +990,91 @@ def _demo_db_boot() -> None:
     assert resp.status_code == 503 and resets == ["common"], (resp.status_code, resets)
 
 
+def _demo_db_boot_waits() -> None:
+    """Boot while the data waits for its move (E10) and with a role the agent must not run as (E11)."""
+    import sys
+    from unittest.mock import AsyncMock, call, patch
+
+    from fastapi.testclient import TestClient
+
+    module = sys.modules[__name__]
+    client = TestClient(app)
+    secret = {"x-aidw-secret": "s"}
+    calls: list[str] = []
+    sleeps: list[float] = []
+    no_signal = {"AIDW_SQL_SERVER": "", "AIDW_SQL_USER": "", "MSSQL_SA_PASSWORD": ""}
+    # E10 with the PostgreSQL password set: while the environment still names SQL Server, the agent reads whether a
+    # moved table holds a row. With none, it is in needs-move (logged once), writes nothing -- no running lock, no
+    # saver, no reaper -- and reads again after _DB_RETRY_MAX_SECONDS; once the move has committed it starts. With
+    # rows from the start (moved earlier, the SQL Server lines still in .env) it starts at once.
+    answers: list[bool] = []
+    states: list[str] = []
+
+    async def _holds_rows(sql: str) -> bool:
+        """pool.fetch_val's stand-in for the needs-move read: the next of `answers`."""
+        assert sql == move_from_sqlserver.TARGET_HOLDS_ROWS, sql
+        calls.append("check")
+        return answers.pop(0)
+
+    async def _wait(seconds: float) -> None:
+        """asyncio.sleep's stand-in: records the delay and what /healthz says meanwhile."""
+        sleeps.append(seconds)
+        states.append((await healthz())["database"])
+
+    signal = {**no_signal, "AIDW_SQL_SERVER": "mssql", "AIDW_DB_PASSWORD": "p"}
+    for rows, expected in (([False, False, True], ["probe", "check"] * 3 + ["lock", "attach", "reap"]),
+                           ([True], ["probe", "check", "lock", "attach", "reap"])):
+        for log in (calls, sleeps, states):
+            log.clear()
+        answers[:] = rows
+        with patch.dict(os.environ, signal), patch.object(module, "_db_ready", False), \
+                patch.object(module, "_needs_move", False), \
+                patch.object(pool, "probe", lambda timeout: calls.append("probe")), \
+                patch.object(pool, "fetch_val", _holds_rows), \
+                patch.object(config_secrets, "hold_running_lock", lambda: calls.append("lock")), \
+                patch.object(checkpoint, "attach_checkpointer", AsyncMock(side_effect=lambda g: calls.append("attach"))), \
+                patch.object(module, "reap_orphaned_jobs", AsyncMock(side_effect=lambda: calls.append("reap"))), \
+                patch.object(module.asyncio, "sleep", _wait), \
+                patch.object(logging.getLogger("app"), "error") as logged:
+            asyncio.run(_await_database())
+            assert module._db_ready and not module._needs_move
+        waits = rows.count(False)
+        assert calls == expected, calls
+        assert sleeps == [_DB_RETRY_MAX_SECONDS] * waits and states == ["needs-move"] * waits, (sleeps, states)
+        assert logged.call_args_list == [call(NEEDS_MOVE_TEXT)] * min(waits, 1), logged.call_args_list
+    # E11: a role the agent must not run as (pool.RoleRefused, from the probe) ends the retries at once: logged once
+    # with the fix, /healthz says "refused" and every other route answers the reason (503).
+    calls.clear()
+    sleeps.clear()
+
+    async def _no_sleep(seconds: float) -> None:
+        """Stand-in for asyncio.sleep that records the requested delay without waiting."""
+        sleeps.append(seconds)
+
+    class _Retried(BaseException):
+        """Raised by a second probe: a retry the loop's `except Exception` cannot swallow."""
+
+    def _refused(timeout: float) -> None:
+        """pool.probe's stand-in: the role check refuses; a second call means the refusal was retried."""
+        calls.append("probe")
+        if len(calls) > 1:
+            raise _Retried
+        raise pool.RoleRefused("is a member of the owner: set AIDW_DB_USER to ratifyr_app")
+
+    with patch.dict(os.environ, {**no_signal, "AIDW_AGENT_SHARED_SECRET": "s"}), \
+            patch.object(module, "_db_ready", False), patch.object(module, "_db_refusal", ""), \
+            patch.object(pool, "probe", _refused), \
+            patch.object(config_secrets, "hold_running_lock", lambda: calls.append("lock")), \
+            patch.object(module.asyncio, "sleep", _no_sleep), \
+            patch.object(logging.getLogger("app"), "error") as logged:
+        asyncio.run(_await_database())
+        assert calls == ["probe"] and sleeps == [] and not module._db_ready, (calls, sleeps)
+        assert len(logged.call_args_list) == 1 and "ratifyr_app" in str(logged.call_args), logged.call_args_list
+        assert client.get("/healthz").json() == {"status": "ok", "database": "refused"}
+        refused = client.get("/sessions", headers=secret)
+        assert refused.status_code == 503 and "set AIDW_DB_USER" in refused.json()["detail"], refused.text
+
+
 def _demo() -> None:
     """R101 self-check, no pipeline graph run and no DB: `cd agent && uv run python -c "import main; main._demo()"`.
     Part 1 checks the pure sanitiser. Part 2 drives the REAL ag_ui_langgraph through
@@ -1069,6 +1086,7 @@ def _demo() -> None:
     _demo_reattach()
     _demo_lifespan()
     _demo_db_boot()
+    _demo_db_boot_waits()
     print("main self-check: ok")
 
 
