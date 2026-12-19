@@ -803,6 +803,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | langchain-protocol | 0.0.22 | MIT |
 | langgraph | 1.2.24 | MIT |
 | langgraph-checkpoint | 4.3.2 | MIT |
+| langgraph-checkpoint-postgres | 3.2.1 | MIT |
 | langgraph-checkpoint-sqlite | 3.1.3 | MIT |
 | langgraph-prebuilt | 1.1.3 | MIT |
 | langgraph-sdk | 0.4.14 | MIT |
@@ -3273,6 +3274,10 @@ available under the Apache 2.0 license (https://github.com/puppeteer/puppeteer/b
 - Copyright (c) 2024 LangChain, Inc.
 
 ### langgraph-checkpoint
+
+- Copyright (c) 2024 LangChain, Inc.
+
+### langgraph-checkpoint-postgres
 
 - Copyright (c) 2024 LangChain, Inc.
 
@@ -6042,7 +6047,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### @langchain+langgraph-sdk, langgraph, langgraph-checkpoint, langgraph-checkpoint-sqlite, langgraph-prebuilt, langgraph-sdk (sha256 d9bb52f2e354)
+### @langchain+langgraph-sdk, langgraph, langgraph-checkpoint, langgraph-checkpoint-postgres, langgraph-checkpoint-sqlite, langgraph-prebuilt, langgraph-sdk (sha256 d9bb52f2e354)
 
 ```
 MIT License

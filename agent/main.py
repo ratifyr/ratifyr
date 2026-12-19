@@ -30,6 +30,7 @@ logging.basicConfig(level=logging.INFO)
 
 from src import agent_api_guard, checkpoint, cli_agent_exec, config, config_secrets, run_activity, runtime_settings
 from src import template_loader, templates_check
+from src.db import conn as db_conn
 from src.db import pool
 from src.graph import graph
 from src.sandbox import factory as sandbox_factory
@@ -61,13 +62,16 @@ _DB_NOT_READY_DETAIL = "The database is not reachable yet; the agent keeps retry
 _DB_UNAVAILABLE_DETAIL = "The database is not reachable right now; the agent reconnects on its own. Try again shortly."
 _READINESS_EXEMPT = frozenset({("GET", "/healthz"), ("GET", "/openapi.json"), ("POST", "/admin/shutdown")})
 _RUNNING_LOCK_CHECK_SECONDS = 30  # how soon a running lock lost to a database restart is taken again
+_CHECKPOINT_MAINTENANCE_FIRST_SECONDS = 600  # the first checkpoint maintenance round, after a boot's busiest minutes
 _db_ready = False
 
 
 async def _await_database() -> None:
     """The startup work that needs the database, retried until it succeeds: the probe, the running
     lock a config-key rotation checks (config_secrets.rekey; a rekey in progress makes it raise, so
-    the agent waits it out instead of refusing to boot), and the orphaned health-report reaper. The
+    the agent waits it out instead of refusing to boot), the durable checkpointer (src/checkpoint.py:
+    on PostgreSQL it raises until its tables are reachable, and no graph runs before it is attached,
+    since every graph route is a 503 until this ends) and the orphaned health-report reaper. The
     reaper still runs before any request that could create a job -- those are 503 until this ends."""
     global _db_ready
     delay = 1.0
@@ -75,6 +79,7 @@ async def _await_database() -> None:
         try:
             await asyncio.to_thread(pool.probe, _DB_PROBE_LOGIN_TIMEOUT_SECONDS)
             await asyncio.to_thread(config_secrets.hold_running_lock)
+            await checkpoint.attach_checkpointer(graph)
             await reap_orphaned_jobs()
         except Exception as exc:  # noqa: BLE001 -- any failure here means "not ready yet"
             logging.getLogger("app").warning("database not ready (%s: %s); retrying in %.0fs", type(exc).__name__, exc, delay)
@@ -97,6 +102,26 @@ async def _keep_running_lock() -> None:
             await asyncio.to_thread(config_secrets.hold_running_lock)
         except Exception as exc:  # noqa: BLE001 -- e.g. a rekey in progress: keep serving, check next round
             logging.getLogger("app").warning("running lock not held: %s", exc)
+
+
+async def _maintain_checkpoints() -> None:
+    """PostgreSQL's checkpoint maintenance: _CHECKPOINT_MAINTENANCE_FIRST_SECONDS after boot, then every
+    AIDW_CHECKPOINT_MAINTENANCE_HOURS, prunes each thread to its newest AIDW_CHECKPOINT_KEEP checkpoints
+    and deletes the threads with no session row (E15), logging the counts. A failed round is logged and
+    the next one tries again. SQL Server's SQLite saver gets none."""
+    if db_conn.engine() != "postgres":
+        return
+    log = logging.getLogger("app")
+    await asyncio.sleep(_CHECKPOINT_MAINTENANCE_FIRST_SECONDS)
+    while True:
+        if _db_ready:
+            try:
+                pruned = await checkpoint.prune(config.AIDW_CHECKPOINT_KEEP)
+                orphans = await checkpoint.delete_orphans()
+                log.info("checkpoint maintenance: %d checkpoint(s) pruned, %d orphaned thread(s) deleted", pruned, orphans)
+            except Exception:  # noqa: BLE001 -- a database error or a concurrent change: try again next round
+                log.warning("checkpoint maintenance failed", exc_info=True)
+        await asyncio.sleep(max(1, config.AIDW_CHECKPOINT_MAINTENANCE_HOURS) * 3600)
 
 
 class _DatabaseReadiness:
@@ -127,26 +152,25 @@ def _require_templates() -> None:
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    """The app's lifespan: checks the templates checkout, attaches the durable checkpointer, starts the
-    background database and running-lock tasks, and on shutdown cancels graph runs, stops their sandbox
-    CLI turns, drains scheduled container teardowns and closes the checkpointer."""
+    """The app's lifespan: checks the templates checkout, starts the background database, running-lock
+    and checkpoint-maintenance tasks, and on shutdown cancels graph runs, stops their sandbox CLI turns,
+    drains scheduled container teardowns and closes the checkpointer."""
     _require_templates()
-    # Durable checkpointing (src/checkpoint.py): swap the compiled graph's boot-time
-    # InMemorySaver for the AsyncSqliteSaver BEFORE the first request -- open gates and
-    # in-flight thread state then survive agent restarts. Fail-soft inside; a failed attach
-    # boots on the in-memory saver with a loud warning.
-    await checkpoint.attach_sqlite_checkpointer(graph)
     # Everything that needs the database runs in the background and retries (_await_database): the
-    # rekey running lock and the orphaned health-report reaper (a report job's own registry entry
-    # never survives a restart -- see reap_orphaned_jobs' docstring). Until it ends, every route but
-    # /healthz is a 503 (_DatabaseReadiness).
+    # rekey running lock, the durable checkpointer (src/checkpoint.py: open gates and in-flight thread
+    # state then survive agent restarts) and the orphaned health-report reaper (a report job's own
+    # registry entry never survives a restart -- see reap_orphaned_jobs' docstring). Until it ends,
+    # every route but /healthz is a 503 (_DatabaseReadiness), so no graph runs on the boot-time
+    # InMemorySaver.
     db_task = asyncio.create_task(_await_database())
     lock_task = asyncio.create_task(_keep_running_lock())
+    maintenance_task = asyncio.create_task(_maintain_checkpoints())
     try:
         yield
     finally:
         db_task.cancel()
         lock_task.cancel()
+        maintenance_task.cancel()
         # Background graph tasks (_ReattachStateAgent._drive_graph) are detached from any HTTP
         # request, so uvicorn's own graceful-shutdown drain (in-flight requests only) never waits
         # for them -- cancel them explicitly before the checkpointer connection underneath them
@@ -765,9 +789,9 @@ def _demo_lifespan() -> None:
         async with _lifespan(app):
             pass
 
-    with patch.object(checkpoint, "attach_sqlite_checkpointer", AsyncMock()), \
-            patch.object(sys.modules[__name__], "_await_database", AsyncMock()), \
+    with patch.object(sys.modules[__name__], "_await_database", AsyncMock()), \
             patch.object(sys.modules[__name__], "_keep_running_lock", AsyncMock()), \
+            patch.object(sys.modules[__name__], "_maintain_checkpoints", AsyncMock()), \
             patch.object(run_activity, "cancel_all_tasks", AsyncMock(side_effect=lambda: order.append("cancel") or [])), \
             patch.object(sandbox_factory, "drain_teardowns", AsyncMock(side_effect=lambda: order.append("drain") or 0)), \
             patch.object(checkpoint, "close_checkpointer", AsyncMock(side_effect=lambda: order.append("close_checkpointer"))):
@@ -778,7 +802,7 @@ def _demo_lifespan() -> None:
     # problem, before it attaches anything.
 
     with tempfile.TemporaryDirectory() as broken, patch.object(config, "TEMPLATES_DIR", broken), \
-            patch.object(checkpoint, "attach_sqlite_checkpointer", AsyncMock()) as attach:
+            patch.object(checkpoint, "attach_checkpointer", AsyncMock()) as attach:
         Path(broken, "stacks.json").write_text('{"schema_version": 9, "stacks": []}', encoding="utf-8")
         try:
             asyncio.run(_start_and_stop())
@@ -821,12 +845,45 @@ def _demo_db_boot() -> None:
 
     with patch.object(module, "_db_ready", False), patch.object(pool, "probe", _flaky_probe), \
             patch.object(config_secrets, "hold_running_lock", lambda: calls.append("lock")), \
+            patch.object(checkpoint, "attach_checkpointer", AsyncMock(side_effect=lambda g: calls.append("attach"))), \
             patch.object(module, "reap_orphaned_jobs", AsyncMock(side_effect=lambda: calls.append("reap"))), \
             patch.object(module.asyncio, "sleep", _no_sleep):
         asyncio.run(_await_database())
         assert module._db_ready is True
-    assert calls == ["probe", "probe", "probe", "lock", "reap"], calls
+    assert calls == ["probe", "probe", "probe", "lock", "attach", "reap"], calls
     assert sleeps == [1.0, 2.0], "exponential backoff"
+    # PostgreSQL's checkpoint maintenance: the first round after _CHECKPOINT_MAINTENANCE_FIRST_SECONDS, then every
+    # AIDW_CHECKPOINT_MAINTENANCE_HOURS, each reading its settings then; a failed round is logged and the next runs.
+    rounds: list[Any] = []
+    sleeps.clear()
+
+    async def _two_rounds(seconds: float) -> None:
+        """asyncio.sleep's stand-in: records the delay, ends the loop at the third sleep."""
+        sleeps.append(seconds)
+        if len(sleeps) == 3:
+            raise asyncio.CancelledError
+
+    async def _prune(keep: int) -> int:
+        """checkpoint.prune's stand-in: records `keep`; the first round fails as a concurrent prune would."""
+        rounds.append(keep)
+        if len(rounds) == 1:
+            raise pool.Error("40001 could not serialize access")
+        return 2
+
+    with patch.dict(os.environ, {"AIDW_DB_ENGINE": "postgres", "AIDW_CHECKPOINT_KEEP": "3",
+                                 "AIDW_CHECKPOINT_MAINTENANCE_HOURS": "6"}), patch.object(module, "_db_ready", True), \
+            patch.object(checkpoint, "prune", _prune), \
+            patch.object(checkpoint, "delete_orphans", AsyncMock(side_effect=lambda: rounds.append("orphans") or 1)), \
+            patch.object(module.asyncio, "sleep", _two_rounds):
+        try:
+            asyncio.run(_maintain_checkpoints())
+        except asyncio.CancelledError:
+            pass
+    assert sleeps == [_CHECKPOINT_MAINTENANCE_FIRST_SECONDS, 6 * 3600, 6 * 3600] and rounds == [3, 3, "orphans"], (sleeps, rounds)
+    with patch.dict(os.environ, {"AIDW_DB_ENGINE": "mssql"}), patch.object(module.asyncio, "sleep", _two_rounds):
+        sleeps.clear()
+        asyncio.run(_maintain_checkpoints())
+    assert sleeps == [], "SQL Server's SQLite saver gets no maintenance"
     # After boot a connectivity error is a 503 that drops the pool (the next request reconnects). Which driver errors
     # are connectivity errors is pool.is_connectivity_error's (pool.py's self-check); here a stand-in, `lost`.
     assert app.exception_handlers[pool.Error] is _database_unavailable

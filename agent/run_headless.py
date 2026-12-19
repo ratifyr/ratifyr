@@ -239,18 +239,20 @@ def _stage_statuses(values: dict) -> dict[str, str]:
 
 
 async def run(args: argparse.Namespace) -> int:
-    """Runs one headless pipeline run under this process's heartbeat with the SQLite checkpointer attached;
+    """Runs one headless pipeline run under this process's heartbeat with the durable checkpointer attached;
     returns the process exit code, 2 when another process already drives the thread."""
     # Full canonical uuid4 string, not a truncated .hex -- session_store's `sessions.session_id`
     # column is SQL Server `uniqueidentifier`; a short hex-only string fails that conversion
     # (matches the format session_store.create_session mints for API-driven sessions).
     thread_id = args.thread or str(uuid.uuid4())
     # Same durable checkpointing the server process gets (src/checkpoint.py) -- a crashed
-    # headless run's thread can then be resumed instead of redrafting its gated stage.
+    # headless run's thread can then be resumed instead of redrafting its gated stage. On
+    # PostgreSQL a saver that can't reach its tables raises here: no run without it.
     from src import checkpoint
 
-    await checkpoint.attach_sqlite_checkpointer(graph)
-    # close_checkpointer here is load-bearing, not cosmetic: aiosqlite's Connection spawns its
+    await checkpoint.attach_checkpointer(graph)
+    # close_checkpointer here is load-bearing, not cosmetic (SQL Server's SQLite saver; on PostgreSQL it
+    # closes the saver's pool and threads): aiosqlite's Connection spawns its
     # worker thread as non-daemon (aiosqlite/core.py Connection.__init__: `Thread(target=...)`,
     # no daemon=True), so an open connection blocks process exit forever even after this
     # coroutine returns/raises -- sys.exit() only raises SystemExit in the main thread, the
@@ -964,7 +966,7 @@ def _demo() -> None:
     )
     module = sys.modules[__name__]
     with tempfile.TemporaryDirectory() as beats, patch.object(run_activity, "_HEARTBEAT_DIR", Path(beats)), \
-            patch.object(checkpoint, "attach_sqlite_checkpointer", AsyncMock()), \
+            patch.object(checkpoint, "attach_checkpointer", AsyncMock()), \
             patch.object(checkpoint, "close_checkpointer", AsyncMock()), \
             patch.object(run_activity, "driven_elsewhere", lambda thread: thread in run_activity._beating), \
             patch.object(module, "_run_pipeline", AsyncMock(side_effect=AssertionError("no row, no provision"))):
@@ -1049,7 +1051,7 @@ def _demo() -> None:
     registry.set("t-abandoned", SandboxSession("t-abandoned", "localhost", 0, ""))  # a container to tear down
     with tempfile.TemporaryDirectory() as tmp, _demo_run_start_stubs(_get), \
             patch.object(run_activity, "heartbeat", _beat), patch.object(run_activity, "driven_elsewhere", lambda _t: False), \
-            patch.object(checkpoint, "attach_sqlite_checkpointer", AsyncMock()), \
+            patch.object(checkpoint, "attach_checkpointer", AsyncMock()), \
             patch.object(checkpoint, "close_checkpointer", AsyncMock(side_effect=lambda: order.append("close_checkpointer"))), \
             _FakeDb().patched(), \
             patch.object(sandbox_factory, "schedule_teardown", _schedule), patch.object(sandbox_factory, "drain_teardowns", _drain), \

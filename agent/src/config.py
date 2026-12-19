@@ -1453,6 +1453,22 @@ _SETTINGS: dict[str, _Setting] = {
         "Higher tolerates a slower/loaded host before giving up on the liveness check (the ownership check reads a timed-out one as alive); lower fails faster. The run lock reads it before per-session settings are pinned, so there it resolves from env/default; the ownership check (agent execs, sweeps, the idle reaper) reads it inside pinned sessions, where a live override applies.",
         "positive integer, seconds",
     ),
+    # main.py's checkpoint maintenance (PostgreSQL). A background task outside any pinned session, so it resolves
+    # env/default on each round: env-only, never a dead Org Settings field.
+    "AIDW_CHECKPOINT_KEEP": _Setting(
+        "int", "AIDW_CHECKPOINT_KEEP", "1", "runtime_misc",
+        "How many of each session's newest LangGraph checkpoints the checkpoint maintenance keeps; older ones, their pending writes and the stored values only they use are deleted.",
+        "1 keeps exactly what resuming a session needs (an open gate keeps its question), and nothing in the agent reads older checkpoints; higher keeps more history at the cost of database space. Environment variable only, read at each maintenance round.",
+        "integer, 1 or more",
+        env_only=True,
+    ),
+    "AIDW_CHECKPOINT_MAINTENANCE_HOURS": _Setting(
+        "int", "AIDW_CHECKPOINT_MAINTENANCE_HOURS", "24", "runtime_misc",
+        "Hours between rounds of the checkpoint maintenance, which prunes old checkpoints and deletes the checkpoints of sessions that no longer exist. The first round runs 10 minutes after the agent starts.",
+        "Lower keeps the checkpoint tables smaller, scanning them more often; higher lets old history and deleted sessions' checkpoints stay longer. Environment variable only, read after each round.",
+        "integer, 1 or more (hours)",
+        env_only=True,
+    ),
 }
 
 

@@ -3,15 +3,17 @@
 Each case records TODAY's behaviour of a store module through its public API only, never SQL, so a later
 task can port the module and run these cases unchanged on another engine. The exceptions are `_reset()`,
 which drops the store pools between cases, as main.py's 503 handler does after a database error, the
-provenance case's portable SQL that empties and restores dbo.provenance_keys, and the seq-resync case, which
-seeds and deletes its own rows and runs SQL Server's migration 0037.
+provenance case's portable SQL that empties and restores dbo.provenance_keys, the seq-resync case, which
+seeds and deletes its own rows and runs SQL Server's migration 0037, and the checkpoint cases (PostgreSQL only:
+SQL Server keeps its SQLite saver until it goes), which count a thread's blobs in the saver's tables.
 
 Point AIDW_DB_TESTS=1 at a THROWAWAY database only (ci.yml's `db` job): `AIDW_DB_TESTS=1 uv run pytest -m db
 tests/test_db_contract.py`, with the AIDW_SQL_* connection variables set. Cases use unique ids and delete what
 they created where the module has a delete; tables with none keep their rows under unique repo names. Some
 cases act on the whole database: the running-lock case rekeys every sealed secret (and back), deploy_drain
-fails every in-progress session, the org_settings case rewrites the one org row (restoring what it can), and the
-provenance case empties dbo.provenance_keys (SQL: there is no delete) and puts its rows back.
+fails every in-progress session, the org_settings case rewrites the one org row (restoring what it can), the
+provenance case empties dbo.provenance_keys (SQL: there is no delete) and puts its rows back, and the checkpoint
+cases prune every thread's checkpoints and delete every thread with no session row.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import operator
 import os
 import subprocess
 import sys
@@ -26,14 +29,17 @@ import time
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Coroutine, Iterator
+from types import SimpleNamespace
+from typing import Annotated, Any, Awaitable, Callable, Coroutine, Iterator, TypedDict
 
 import pytest
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 
 from src import (
-    access_matrix, code_health_cache, config_secrets, deploy_drain, health_report_store, metrics_report_store,
-    org_settings, repo_auth_settings, repo_design_settings, repo_scan_policy, repo_test_config, repo_test_users,
-    run_event_store, runtime_settings, seats, secret_store, session_store, verify_check_store,
+    access_matrix, checkpoint, code_health_cache, config_secrets, deploy_drain, health_report_store,
+    metrics_report_store, org_settings, repo_auth_settings, repo_design_settings, repo_scan_policy, repo_test_config,
+    repo_test_users, run_event_store, runtime_settings, seats, secret_store, session_store, verify_check_store,
 )
 from src.db import dialect, pool
 from src.run_events import RunEvent, RunEventType
@@ -1105,3 +1111,153 @@ def test_deploy_drain_returns_promptly(run):
         finally:
             await session_store.delete_session(sid)
     run(case())
+
+
+# ---- checkpoint (PostgreSQL's saver; SQL Server keeps SQLite until it goes) ---------------------------------
+
+postgres_saver = pytest.mark.skipif(os.environ.get("AIDW_DB_ENGINE") != "postgres",
+                                    reason="the Postgres saver; SQL Server's SQLite saver is not in the database")
+# The blobs of a thread that no checkpoint of it references (the prune deletes them).
+UNREFERENCED_BLOBS = """
+SELECT COUNT(*) FROM checkpoint_blobs b WHERE b.thread_id = %s AND NOT EXISTS (
+    SELECT 1 FROM checkpoints c WHERE c.thread_id = b.thread_id AND c.checkpoint_ns = b.checkpoint_ns
+    AND c.checkpoint -> 'channel_versions' ->> b.channel = b.version)
+"""
+
+
+class _GateState(TypedDict, total=False):
+    topic: str
+    notes: Annotated[list[str], operator.add]
+    answer: str
+
+
+def _gated_graph() -> Any:
+    """START -> draft -> gate, where gate interrupts as a human gate does. One run saves three checkpoints (the
+    input, then after each of the two steps) and leaves the interrupt as a pending write on the latest. `notes`, a
+    list, is saved as a blob per version."""
+    def draft(state: _GateState) -> _GateState:
+        return {"notes": [f"draft of {state['topic']}"]}
+
+    def gate(state: _GateState) -> _GateState:
+        return {"answer": interrupt("approve?"), "notes": ["gated"]}
+    return (StateGraph(_GateState).add_node(draft).add_node(gate)
+            .add_edge(START, "draft").add_edge("draft", "gate").add_edge("gate", END).compile())
+
+
+def _thread(thread_id: str) -> dict[str, Any]:
+    """A graph config for `thread_id`."""
+    return {"configurable": {"thread_id": thread_id}}
+
+
+@postgres_saver
+@pytest.mark.parametrize("keep", [1, 2])
+def test_checkpoint_prune_keeps_the_latest_with_its_interrupt(run, keep):
+    """prune(keep) deletes all but a thread's newest `keep` checkpoints and returns how many it deleted. The latest
+    keeps its pending write (the open gate's interrupt) and every channel value (E4), the blobs only deleted
+    checkpoints used go, and the gate still resumes."""
+    graph, thread = _gated_graph(), str(uuid.uuid4())
+    count_blobs = "SELECT COUNT(*) FROM checkpoint_blobs WHERE thread_id = %s"
+
+    async def case():
+        """One gated run, one prune, one resume."""
+        await checkpoint.attach_checkpointer(graph)
+        try:
+            await checkpoint.prune(keep)  # what earlier runs left, out of the count below
+            await graph.ainvoke({"topic": "x", "notes": ["asked"]}, _thread(thread))
+            saver = graph.checkpointer
+            history = [t.checkpoint["id"] async for t in saver.alist(_thread(thread))]
+            latest, blobs = await saver.aget_tuple(_thread(thread)), await pool.fetch_val(count_blobs, thread)
+            assert len(history) == 3 and latest.checkpoint["id"] == history[0], history
+            assert [w[1] for w in latest.pending_writes] == ["__interrupt__"], latest.pending_writes
+            assert await checkpoint.prune(keep) == 3 - keep
+            assert [t.checkpoint["id"] async for t in saver.alist(_thread(thread))] == history[:keep]
+            after = await saver.aget_tuple(_thread(thread))
+            assert after.checkpoint == latest.checkpoint and after.pending_writes == latest.pending_writes
+            assert await pool.fetch_val(UNREFERENCED_BLOBS, thread) == 0
+            assert await pool.fetch_val(count_blobs, thread) < blobs
+            assert await graph.ainvoke(Command(resume="yes"), _thread(thread)) == {
+                "topic": "x", "notes": ["asked", "draft of x", "gated"], "answer": "yes"}
+        finally:
+            await checkpoint.delete_thread_checkpoints(thread)
+            await checkpoint.close_checkpointer()
+    run(case())
+
+
+@postgres_saver
+def test_checkpoint_orphans_are_threads_without_a_session(run):
+    """delete_orphans() deletes the checkpoints of a thread with no dbo.sessions row and keeps a session's (E15)."""
+    graph, orphan, args = _gated_graph(), str(uuid.uuid4()), _session()
+    kept = args["session_id"]
+
+    async def case():
+        """Two gated runs, one of them a session's; one sweep."""
+        await checkpoint.attach_checkpointer(graph)
+        try:
+            await checkpoint.delete_orphans()  # what earlier runs left, out of the count below
+            await session_store.create_session(**args)
+            for thread in (orphan, kept):
+                await graph.ainvoke({"topic": thread, "notes": []}, _thread(thread))
+            assert await checkpoint.delete_orphans() == 1
+            assert await graph.checkpointer.aget_tuple(_thread(orphan)) is None
+            assert (await graph.checkpointer.aget_tuple(_thread(kept))).pending_writes
+        finally:
+            await checkpoint.delete_thread_checkpoints(orphan)
+            await checkpoint.delete_thread_checkpoints(kept)
+            await session_store.delete_session(kept)
+            await checkpoint.close_checkpointer()
+    run(case())
+
+
+@postgres_saver
+@pytest.mark.parametrize("variable", ["AIDW_DB_PASSWORD", "AIDW_DB_NAME"])
+def test_checkpoint_attach_fails_loud(run, monkeypatch, variable):
+    """attach_checkpointer raises when the database refuses the agent's login (a wrong password; a database that does
+    not exist, which a server that trusts the connection refuses too, as the postgres image trusts its own
+    localhost), and leaves the graph's own saver in place: no fallback to the in-memory saver."""
+    graph = SimpleNamespace(checkpointer="the graph's boot saver")
+    monkeypatch.setenv(variable, f"wrong_{uuid.uuid4().hex}")
+    try:
+        with pytest.raises(pool.Error):
+            run(checkpoint.attach_checkpointer(graph))
+    finally:
+        run(checkpoint.close_checkpointer())  # a saver attached anyway must not leak into the next case
+    assert graph.checkpointer == "the graph's boot saver"
+
+
+@postgres_saver
+def test_checkpoint_attach_refuses_tables_behind_the_saver(run, monkeypatch):
+    """A saver with a migration its tables lack (an update deployed without `db_bootstrap --apply`) is not
+    attached: the agent never runs setup() itself."""
+    monkeypatch.setattr(checkpoint._Saver, "MIGRATIONS", [*checkpoint._Saver.MIGRATIONS, "SELECT 1"])
+    graph = SimpleNamespace(checkpointer="the graph's boot saver")
+    try:
+        with pytest.raises(RuntimeError, match="db_bootstrap --apply"):
+            run(checkpoint.attach_checkpointer(graph))
+    finally:
+        run(checkpoint.close_checkpointer())
+    assert graph.checkpointer == "the graph's boot saver"
+
+
+@postgres_saver
+def test_checkpoint_saver_runs_on_the_default_event_loop(run):
+    """A gated run, a list, a read and a delete through the saver on asyncio's default loop. On Windows that is a
+    ProactorEventLoop (the agent's asyncio subprocesses need it), which psycopg's async mode refuses; the saver runs
+    psycopg's sync driver in its own threads, so it works there too."""
+    graph, thread = _gated_graph(), str(uuid.uuid4())
+
+    async def case() -> tuple[str, int, Any, Any]:
+        """Attach, run, read, delete, close."""
+        await checkpoint.attach_checkpointer(graph)
+        try:
+            await asyncio.wait_for(graph.ainvoke({"topic": "loop", "notes": []}, _thread(thread)), 20)
+            listed = [t async for t in graph.checkpointer.alist(_thread(thread))]
+            latest = await graph.checkpointer.aget_tuple(_thread(thread))
+            await checkpoint.delete_thread_checkpoints(thread)
+            gone = await graph.checkpointer.aget_tuple(_thread(thread))
+        finally:
+            await checkpoint.close_checkpointer()
+        return type(asyncio.get_running_loop()).__name__, len(listed), latest, gone
+    loop, listed, latest, gone = run(case())
+    if sys.platform == "win32":
+        assert loop == "ProactorEventLoop", loop
+    assert listed == 3 and latest.checkpoint["channel_values"]["notes"] == ["draft of loop"] and gone is None

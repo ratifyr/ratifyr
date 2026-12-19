@@ -19,7 +19,10 @@ variable) it creates the owner role (AIDW_DB_OWNER_USER, default ratifyr_owner) 
 database owned by the owner role if missing; then, as the owner, it adds the citext extension and the dbo schema
 and grants the agent's role row access to every table, present and future (dialect.bootstrap_sql). Migrations run
 as the owner, so the agent's role owns nothing and the agent refuses to boot as anything else (pool, E11). The
-running lock and the migrations follow, as above.
+running lock and the migrations follow, as above, and then the LangGraph saver's own setup (checkpoint.setup_postgres:
+its tables in schema public, which those default privileges reach), whether or not an agent runs: its migrations
+so far only add (Renovate holds the saver's updates for a person), and an agent refuses to attach to tables behind
+the saver it runs.
 
 Run: `cd agent && uv run python -m src.db_bootstrap --apply`. Without `--apply` it runs its offline
 self-check.
@@ -34,7 +37,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from . import config_secrets, db, db_migrate
+from . import checkpoint, config_secrets, db, db_migrate
 from .db import conn, dialect, pool
 
 logger = logging.getLogger(__name__)
@@ -143,7 +146,11 @@ def run() -> list[str]:
         if guard is None:
             logger.warning("an agent is running: applying only the additive (pre-deploy) migrations. Stop the "
                            "agent and run migrate again for the rest (SELF_HOSTING.md, Upgrade).")
-        return db_migrate.run(pre_deploy=guard is None)
+        applied = db_migrate.run(pre_deploy=guard is None)
+        if db.engine() == "postgres":
+            checkpoint.setup_postgres()
+            logger.info("checkpoint tables ready")
+        return applied
     finally:
         if guard is not None:
             guard.release()
