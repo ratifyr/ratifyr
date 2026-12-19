@@ -10,7 +10,7 @@ import { useRunActivity } from "@/lib/run-activity-context";
 import { useSandboxStatus } from "@/lib/sandbox-status-context";
 import { useWorkflowThread } from "@/lib/workflow-thread-context";
 import { usePipeline } from "@/lib/pipeline";
-import type { CannedTechStack, TechStackCatalogResponse, WorkflowState } from "@/lib/workflow-types";
+import type { CannedTechStack, PresenceList, TechStackCatalogResponse, WorkflowState } from "@/lib/workflow-types";
 import { typo } from "@/lib/typography";
 
 /**
@@ -384,8 +384,8 @@ function PosturePanel({ posture }: { posture: ReviewPosture }) {
 function ConfirmedTechStackSummary({ content, threadId }: { content: unknown; threadId: string }) {
   const c = (content ?? {}) as {
     summary?: string;
-    languages?: string[];
-    frameworks?: string[];
+    languages?: PresenceList | string[];
+    frameworks?: PresenceList | string[];
     // B2 (tech-stack startability pivot): brownfield-only, set once by the boot probe
     // (preflight_nodes.probe_tech_stack_startability) that runs alongside tech-stack approval.
     // Absent (undefined) on a greenfield repo or one onboarded before this field existed -- treated
@@ -448,9 +448,16 @@ function ConfirmedTechStackSummary({ content, threadId }: { content: unknown; th
   );
 }
 
+/** A TechStack list field's values: a PresenceList (agent/src/schemas.py, since 2026-09-02), or the
+ * plain list an older approval stored -- the same two shapes tech_stack_signals.presence_values reads. */
+function presenceValues(field: PresenceList | string[] | null | undefined): string[] {
+  if (Array.isArray(field)) return field;
+  return Array.isArray(field?.values) ? field.values : [];
+}
+
 /** The confirmed stack's languages and frameworks on one line; nothing when it lists neither. */
-function StackTechnologies({ languages, frameworks }: { languages?: string[] | null; frameworks?: string[] | null }) {
-  const all = [...(languages ?? []), ...(frameworks ?? [])];
+function StackTechnologies({ languages, frameworks }: { languages?: PresenceList | string[] | null; frameworks?: PresenceList | string[] | null }) {
+  const all = [...presenceValues(languages), ...presenceValues(frameworks)];
   if (all.length === 0) return null;
   return <p className={`${typo.meta} text-muted-foreground`}>{all.join(" · ")}</p>;
 }

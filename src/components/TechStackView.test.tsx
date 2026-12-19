@@ -178,6 +178,14 @@ describe("TechStackView confirmed stack", () => {
     expect(screen.queryByRole("button", { name: "Recheck" })).toBeNull();
   });
 
+  it("summarises a stack whose lists are PresenceLists, the shape the agent stores", () => {
+    renderView(CLOSED, approved({
+      languages: { status: "present", values: ["TypeScript", "C#"], reason: "" },
+      frameworks: { status: "absent", values: [], reason: "none found" },
+    }));
+    expect(screen.getByText("TypeScript · C#")).toBeTruthy();
+  });
+
   it("warns that the app did not start, and a passing recheck clears the warning", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ startable: true, not_startable_reason: null })));
     vi.stubGlobal("fetch", fetchMock);

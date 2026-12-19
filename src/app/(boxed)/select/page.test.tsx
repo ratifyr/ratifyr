@@ -147,7 +147,7 @@ describe("SelectPage branch section", () => {
     expect(fn.mock.calls.map(([u]) => String(u))).toContain("/api/github/branches?owner=octo-org&repo=octo-repo");
     expect(screen.getByRole<HTMLSelectElement>("combobox").value).toBe("main");
     expect(screen.getByTestId("session-history").textContent).toBe("octo-org/octo-repo@main");
-    expect(screen.getByText("Open Tickets").getAttribute("href")).toBe("/tickets/octo-org/octo-repo");
+    expect(screen.queryByText("Open Tickets")).toBeNull();
     expect(screen.getByText("octo-org/octo-repo").closest('[role="option"]')?.getAttribute("aria-selected")).toBe("true");
 
     fireEvent.change(screen.getByRole("combobox"), { target: { value: "feature/x" } });

@@ -57,7 +57,9 @@ trivy=/opt/ratifyr/tools/trivy/bin/trivy osv=/opt/ratifyr/tools/osv-scanner/bin/
 [ -x "$osv" ] || osv=osv-scanner
 rm -rf "$stage" /tmp/osv-seed
 mkdir -p "$stage/trivy-cache" "$stage/osv-db" /tmp/osv-seed
-"$trivy" image --download-db-only --cache-dir "$stage/trivy-cache"
+# The scan image sets TRIVY_SKIP_DB_UPDATE / TRIVY_SKIP_JAVA_DB_UPDATE for its offline scans; trivy
+# refuses --download-db-only beside them, so this one download runs without them.
+( unset TRIVY_SKIP_DB_UPDATE TRIVY_SKIP_JAVA_DB_UPDATE; "$trivy" image --download-db-only --cache-dir "$stage/trivy-cache" )
 printf '%s' '{"name":"seed","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"seed","version":"1.0.0","dependencies":{"lodash":"4.17.20"}},"node_modules/lodash":{"version":"4.17.20","resolved":"https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz"}}}' \
     > /tmp/osv-seed/package-lock.json
 printf '%s' '{"version":1,"dependencies":{".NETCoreApp,Version=v8.0":{"Newtonsoft.Json":{"type":"Direct","requested":"[13.0.1, )","resolved":"13.0.1","contentHash":"seed"}}}}' \
@@ -239,6 +241,7 @@ def _demo_refresh() -> None:
     run(str(time.time() - 3 * 86400), helper_exit="1")
     assert not [a for a in sent if a[:2] == ("volume", "rm")], "a failed refresh prunes nothing"
     assert '"$trivy" image --download-db-only' in _REFRESH and "trivy=/opt/ratifyr/tools/trivy/bin/trivy" in _REFRESH
+    assert "unset TRIVY_SKIP_DB_UPDATE TRIVY_SKIP_JAVA_DB_UPDATE;" in _REFRESH, "the scan image's skip vars block the download"
 
 
 def _demo_image() -> None:
