@@ -379,8 +379,11 @@ async def execute(sql: str, *params: Any) -> int:
 
 async def reset() -> None:
     """Drops the pool after a connectivity error (main.py's 503 handler): a database restart leaves every pooled
-    connection dead and the pool never validates them, so the next caller opens a fresh one. A PostgreSQL pool's executor
-    is shut down with it: a transaction still running on the old pool fails at its next call. The pool, _gate and
+    connection dead and the pool never validates them, so the next caller opens a fresh one. Work already holding the
+    old pool keeps it: a transaction on a checked-out connection runs to its end there (psycopg_pool's close leaves
+    checked-out connections open; putconn closes them), and a task waiting on the old _gate gets the closed pool's
+    PoolClosed, a connectivity error. So the old PostgreSQL executor is not shut down: each transaction holds the one
+    its connection came with (_checkout), and its idle threads exit once nothing references it. The pool, _gate and
     _pool_lock belong to the event loop that used them (a contended asyncio lock binds to its loop), so the lock is
     replaced too: a process that runs several loops one after another (the tests) resets between them."""
     global _pool, _gate, _threads, _pool_lock
@@ -397,9 +400,6 @@ async def reset() -> None:
             await asyncio.wait_for(pool.wait_closed(), timeout=_CLOSE_SECONDS)
     except Exception:  # noqa: BLE001 -- see _CLOSE_SECONDS
         logger.warning("database pool did not close cleanly after a database error", exc_info=True)
-    finally:
-        if threads is not None:
-            threads.shutdown(wait=False)
 
 
 def _connect(*, timeout: int | None = None, as_owner: bool = False) -> Any:

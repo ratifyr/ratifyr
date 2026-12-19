@@ -250,6 +250,53 @@ def test_row_lock_waits_never_starve_the_lock_holders_commit(table: str) -> None
     assert _run(case) in {str(i) for i in range(pool._PG_POOL_MAX)}
 
 
+@pytest.mark.timeout(60)  # a transaction left open keeps its lock, and the table's teardown waits on it
+def test_reset_lets_the_transactions_in_flight_finish(table: str) -> None:
+    """reset() mid-flight (main.py's 503 handler, after one connection was lost): every transaction holding a pooled
+    connection, paused between two statements, still finishes on it and commits, and its connection is closed when
+    given back to the closed pool; the transactions waiting for a connection (_gate) fail with a pool.Error (the
+    closed pool's PoolClosed). None is left open on the server. PostgreSQL only: aioodbc's reset is unchanged."""
+    if db.engine() != "postgres":
+        pytest.skip("PostgreSQL only")
+    in_flight, waiting = pool._PG_POOL_MAX, 3
+
+    async def case() -> tuple[list[Any], list[Any]]:
+        resume = asyncio.Event()
+        held: list[Any] = []
+
+        async def body(i: int) -> Any:
+            async with pool.acquire() as tx:
+                await tx.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", f"rs{i}", "a")
+                held.append(tx._conn)
+                await resume.wait()
+                return await tx.fetch_val("SELECT COUNT(*) FROM dbo.pool_test WHERE k = %s", f"rs{i}")
+
+        tasks = [asyncio.create_task(body(i)) for i in range(in_flight + waiting)]
+        while len(held) < in_flight:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)  # the other `waiting` tasks are queued on _gate
+        await pool.reset()
+        resume.set()
+        return list(await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 20)), held
+
+    results, held = _run(case)
+    assert not [r for r in results if not (r == 1 or isinstance(r, pool.Error))], results
+    assert results.count(1) == in_flight, results
+    assert all(pool.is_connectivity_error(r) for r in results if r != 1), results
+    assert len(held) == in_flight and all(connection.closed for connection in held)
+    open_states = ("SELECT COUNT(*) AS n FROM pg_stat_activity WHERE usename = current_user AND pid <> pg_backend_pid()"
+                   " AND state IN ('idle in transaction', 'idle in transaction (aborted)')")
+    deadline = time.monotonic() + LEFTOVER_WAIT  # a closed connection's backend exits a moment later
+    while True:
+        with pool.sync_tx() as tx:
+            left_open, committed = tx.fetch_val(open_states), tx.fetch_val(
+                "SELECT COUNT(*) FROM dbo.pool_test WHERE k = ANY(%s)", [f"rs{i}" for i in range(in_flight)])
+        if left_open == 0 or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    assert (left_open, committed) == (0, in_flight)
+
+
 def test_sync_tx_commits_and_rolls_back(table: str) -> None:
     """A clean sync block commits; one that raises leaves nothing."""
     with pool.sync_tx() as tx:
