@@ -8,9 +8,20 @@ const PUBLIC_PATHS = new Set(["/", "/third-party-notices.txt"]);
 // which should stay dependency-free. Same conjunctive guard -- E2E mode can never be production.
 const E2E_MODE = process.env.AIDW_E2E_MODE === "1" && process.env.NODE_ENV !== "production";
 
+// The frozen hosted site (set per deploy target): everything but the page itself, Next's assets, public
+// files (anything with an extension) and the health probe shows /coming-soon. Read per request so a
+// test can flip it; before the E2E bypass and the sign-in check, so a session changes nothing.
+const comingSoonOnly = (pathname: string) =>
+  process.env.AIDW_COMING_SOON === "1" &&
+  pathname !== "/coming-soon" &&
+  pathname !== "/api/health" &&
+  !pathname.startsWith("/_next/") &&
+  !pathname.includes(".");
+
 export default auth((req) => {
-  if (E2E_MODE) return;
   const { pathname } = req.nextUrl;
+  if (comingSoonOnly(pathname)) return NextResponse.rewrite(new URL("/coming-soon", req.nextUrl));
+  if (E2E_MODE) return;
   if (PUBLIC_PATHS.has(pathname) || pathname.startsWith("/api/auth")) return;
 
   if (!req.auth) {
