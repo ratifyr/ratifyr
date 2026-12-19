@@ -128,23 +128,23 @@ async def set_org_credential(value: str, *, set_by: str | None = None) -> str:
 
 async def provenance_key() -> tuple[str, bytes]:
     """(kid, mac key): the newest row, generated on first use (inserted only while the table is empty, so
-    a row already there wins), then read back in the same transaction."""
-    # ponytail: two replicas' first boots at the same instant can each insert a key (the empty check
-    # takes no range lock, portably). Both keys stay valid: lines verify under their own kid and every
-    # later call signs with the newest. Take a table lock first if exactly one key ever matters.
+    a row already there wins), then read back. The insert commits before the read, in its own transaction:
+    two first uses each holding a new row while reading the table would deadlock."""
+    # ponytail: concurrent first uses (two runs, or two replicas) can each insert a key: the empty check
+    # takes no range lock, portably. Both keys stay valid: lines verify under their own kid, and every
+    # call after both commits signs with the newest. Take a table lock first if exactly one key ever matters.
     key = os.urandom(_MAC_KEY_BYTES)
     kid = hashlib.sha256(key).hexdigest()[:16]
-    async with pool.acquire() as tx:
-        await tx.execute(
-            "INSERT INTO dbo.provenance_keys (kid, mac_key) SELECT %s, %s"
-            " WHERE NOT EXISTS (SELECT 1 FROM dbo.provenance_keys)",
-            kid, key,
-        )
-        (row,) = await tx.fetch_all(  # the insert above leaves at least one row
-            "SELECT kid, mac_key FROM dbo.provenance_keys ORDER BY created_at DESC, kid"
-            " OFFSET 0 ROWS FETCH NEXT %s ROWS ONLY",
-            1,
-        )
+    await pool.execute(
+        "INSERT INTO dbo.provenance_keys (kid, mac_key) SELECT %s, %s"
+        " WHERE NOT EXISTS (SELECT 1 FROM dbo.provenance_keys)",
+        kid, key,
+    )
+    (row,) = await pool.fetch_all(  # the insert above leaves at least one row (keys are never deleted)
+        "SELECT kid, mac_key FROM dbo.provenance_keys ORDER BY created_at DESC, kid"
+        " OFFSET 0 ROWS FETCH NEXT %s ROWS ONLY",
+        1,
+    )
     return row["kid"], bytes(row["mac_key"])
 
 
@@ -158,8 +158,6 @@ def _demo() -> None:
     """`cd agent && uv run python -m src.secret_store`: a fake pool, real crypto."""
     import asyncio
     import base64
-    import contextlib
-    from collections.abc import AsyncIterator
     from unittest.mock import patch
 
     put_sql = dialect.upsert("dbo.platform_secrets", ["scope", "name"], ["ciphertext", "key_id", "set_by"],
@@ -176,13 +174,8 @@ def _demo() -> None:
 
         def patched(self) -> Any:
             """A context manager that stands this fake in for src.db.pool."""
-            return patch.multiple(pool, acquire=self.acquire, execute=self.execute, fetch_one=self.fetch_one,
-                                  fetch_val=self.fetch_val, fetch_all=self.fetch_all)
-
-        @contextlib.asynccontextmanager
-        async def acquire(self) -> AsyncIterator[_Db]:
-            """One transaction: the fake itself."""
-            yield self
+            return patch.multiple(pool, execute=self.execute, fetch_one=self.fetch_one, fetch_val=self.fetch_val,
+                                  fetch_all=self.fetch_all)
 
         async def execute(self, sql: str, *a: Any) -> int:
             """Applies the secret upsert, the provenance-key insert or a delete."""

@@ -1,14 +1,16 @@
 """Characterization of the database store modules on a live database (step 1 safety net, E5).
 
 Each case records TODAY's behaviour of a store module through its public API only, never SQL, so a later
-task can port the module and run these cases unchanged on another engine. The one exception is `_reset()`,
-which drops the store pools between cases, as main.py's 503 handler does after a database error.
+task can port the module and run these cases unchanged on another engine. The exceptions are `_reset()`,
+which drops the store pools between cases, as main.py's 503 handler does after a database error, and the
+provenance case's portable SQL that empties and restores dbo.provenance_keys.
 
 Point AIDW_DB_TESTS=1 at a THROWAWAY database only (ci.yml's `db` job): `AIDW_DB_TESTS=1 uv run pytest -m db
 tests/test_db_contract.py`, with the AIDW_SQL_* connection variables set. Cases use unique ids and delete what
 they created where the module has a delete; tables with none keep their rows under unique repo names. Some
 cases act on the whole database: the running-lock case rekeys every sealed secret (and back), deploy_drain
-fails every in-progress session, and the org_settings case rewrites the one org row (restoring what it can).
+fails every in-progress session, the org_settings case rewrites the one org row (restoring what it can), and the
+provenance case empties dbo.provenance_keys (SQL: there is no delete) and puts its rows back.
 """
 
 from __future__ import annotations
@@ -53,6 +55,9 @@ BY = "contract-tester"
 HOLD_LOCK = "from src import config_secrets; config_secrets.hold_running_lock(); print('held', flush=True); " \
             "import time; time.sleep(600)"
 CAS_TRIALS = 10
+# Concurrent first uses of provenance_key on an empty table: one-transaction insert+read deadlocked (40001) in about
+# 1 trial in 8 on SQL Server, so this many trials miss it less than 1 time in 50.
+PROVENANCE_TRIALS = 30
 # A subprocess (argv: repo, writer) that opens its own pool, says "ready", then for each stdin line [seq, expected]
 # calls set_detected_auth on acme/<repo> as <writer> and prints whether it wrote.
 CAS_WORKER = """
@@ -572,6 +577,34 @@ def test_provenance_key_is_generated_once(run):
         assert await secret_store.provenance_key() == (kid, key)
         assert (await secret_store.provenance_keyring())[kid] == key
     run(case())
+
+
+def test_provenance_key_concurrent_first_use(run):
+    """Concurrent first uses on an empty dbo.provenance_keys all complete (no deadlock) and each returns a key the
+    keyring holds (two may each insert one: both stay valid). Acts on the whole table: secret_store has no delete,
+    so the case empties dbo.provenance_keys with SQL and puts its rows back after."""
+
+    async def case():
+        """PROVENANCE_TRIALS times: an empty table, then CONCURRENT_CALLS first uses at once."""
+        for _ in range(PROVENANCE_TRIALS):
+            await pool.execute("DELETE FROM dbo.provenance_keys")
+            keys = await asyncio.gather(*(secret_store.provenance_key() for _ in range(CONCURRENT_CALLS)))
+            keyring = await secret_store.provenance_keyring()
+            assert all(keyring.get(kid) == key for kid, key in keys), (keys, keyring)
+
+    async def restore(rows: list[dict[str, Any]]) -> None:
+        """The saved rows back, the case's keys gone."""
+        async with pool.acquire() as tx:
+            await tx.execute("DELETE FROM dbo.provenance_keys")
+            for row in rows:
+                await tx.execute("INSERT INTO dbo.provenance_keys (kid, mac_key, created_at) VALUES (%s, %s, %s)",
+                                 row["kid"], bytes(row["mac_key"]), row["created_at"])
+
+    saved = run(pool.fetch_all("SELECT kid, mac_key, created_at FROM dbo.provenance_keys"))
+    try:
+        run(case())
+    finally:
+        run(restore(saved))
 
 
 def test_config_secret_names_ignore_case(run):
