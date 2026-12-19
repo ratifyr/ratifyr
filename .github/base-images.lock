@@ -4,9 +4,9 @@
 # (Renovate moves them afterwards). CODESCAN_IMAGE must equal .github/codescan.digest (ci.yml's
 # dogfood job); release.yml checks that. IMAGESCAN_IMAGE is no build-arg: it is the image
 # scripts/security-checks/imagescan.sh runs every release image's checks with.
-BASE_NODE=ghcr.io/ratifyr/base-node@sha256:75cf8adb468e54d12c39b55fff2469e790a938f7ed03ddaf6f9e16def95bc189
-BASE_PYTHON=ghcr.io/ratifyr/base-python@sha256:761f94a4e4339d849109e63e5cca1e0d488c526e927bcf59768852fc804f267f
-BASE_IMAGE=ghcr.io/ratifyr/toolchain@sha256:454e4ca29318b46148eda75aef1ca5bd5df9baff2d48fbbe274a2ca0b123966a
-SCANBASE_IMAGE=ghcr.io/ratifyr/scanbase@sha256:b0294fd4f31d03082900c437b0a25f809691ae7c83fa70c9ac614b1e6c33b842
-CODESCAN_IMAGE=ghcr.io/ratifyr/codescan@sha256:ba7d121efed3046f8618b536234e03b6cce69b199901abf286445166ed41dc96
-IMAGESCAN_IMAGE=ghcr.io/ratifyr/imagescan@sha256:7a24ac4abc5f38a31eda2bb89f422c6c21c9e8399296977910460b29e8a16354
+BASE_NODE=ghcr.io/ratifyr/base-node@sha256:b1609c9597c2080b49a589bdf41cc207551b8ed8a207ce308293dac1f2f400a2
+BASE_PYTHON=ghcr.io/ratifyr/base-python@sha256:6d59de41e727eeabc7a0c2f099b081748007d8eed24fdd050fd090088fc5074f
+BASE_IMAGE=ghcr.io/ratifyr/toolchain@sha256:a52a9d24de7930806a914b190fa01f00b50a015926e6d5dcfa454c9d3b3069c6
+SCANBASE_IMAGE=ghcr.io/ratifyr/scanbase@sha256:6a2813b1008b7c85d9306ee381d41808802f4eb1b877af9f4edd267c40030f19
+CODESCAN_IMAGE=ghcr.io/ratifyr/codescan@sha256:6cb490523262abd99d358a64a89ef822d7f3d288c10ebd326298a4836e6cf0a1
+IMAGESCAN_IMAGE=ghcr.io/ratifyr/imagescan@sha256:3bc4c5bec35d3a0a62c9b67ee01eecca53dae8bd02c825826e1daa386ad3b04b
