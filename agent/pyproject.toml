@@ -22,7 +22,11 @@ dependencies = [
     "opentelemetry-instrumentation-fastapi>=0.65b0",
     "opentelemetry-sdk>=1.44.0",
     "psycopg-pool>=3.3.4",
-    "psycopg[binary]>=3.3.10",
+    # Linux (the agent image, CI) builds psycopg's C module from source against the system libpq
+    # (libpq-dev: pg_config, a C compiler): the image then ships libpq as Ubuntu packages scanners see,
+    # where [binary] vendored 14 libraries no scanner did. Windows and macOS take the prebuilt wheel.
+    "psycopg[c]>=3.3.10; sys_platform == 'linux'",
+    "psycopg[binary]>=3.3.10; sys_platform != 'linux'",
     "pydantic>=2.7",
     "pyjwt[crypto]>=2.10",
     "pyodbc>=5.2.0",

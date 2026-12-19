@@ -1031,7 +1031,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | proxy-addr | 2.0.8 | MIT |
 | proxy-from-env | 2.1.0 | MIT |
 | psycopg | 3.3.10 | LGPL-3.0-only |
-| psycopg-binary | 3.3.10 | LGPL-3.0-only |
+| psycopg-c | 3.3.10 | LGPL-3.0-only |
 | psycopg-pool | 3.3.4 | LGPL-3.0-only |
 | pump | 3.0.4 | MIT |
 | punycode | UNKNOWN | MIT |
@@ -3940,7 +3940,7 @@ NOTICE:
 
 - Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
 
-### psycopg-binary
+### psycopg-c
 
 - Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
 
@@ -19481,7 +19481,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### psycopg, psycopg-binary, psycopg-pool (sha256 e3a994d82e64)
+### psycopg, psycopg-c, psycopg-pool (sha256 e3a994d82e64)
 
 ```
                    GNU LESSER GENERAL PUBLIC LICENSE
