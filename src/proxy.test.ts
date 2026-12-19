@@ -15,14 +15,16 @@ describe("AIDW_COMING_SOON", () => {
 
   it("rewrites every route to /coming-soon, signed in or not", () => {
     vi.stubEnv("AIDW_COMING_SOON", "1");
-    for (const path of ["/select", "/", "/api/sessions", "/tickets/a/b", "/tickets/org/my.repo", "/api/x.json"]) {
+    // A dot first or last in a top-level name is no extension: "/.env" and "/robots." are routes, not files.
+    for (const path of ["/select", "/", "/api/sessions", "/tickets/a/b", "/tickets/org/my.repo", "/api/x.json", "/.env", "/robots."]) {
       expect(rewriteTarget(run(path, { user: {} }))).toBe("http://localhost/coming-soon");
     }
   });
 
   it("leaves /coming-soon, Next assets, public files and /api/health alone", () => {
     vi.stubEnv("AIDW_COMING_SOON", "1");
-    for (const path of ["/coming-soon", "/_next/static/a.js", "/favicon.ico", "/third-party-notices.txt", "/fonts/OFL.txt", "/brand/logo.svg", "/api/health"]) {
+    // Several dots (the first one decides), and a name that starts with a dot but has another one later.
+    for (const path of ["/coming-soon", "/_next/static/a.js", "/favicon.ico", "/third-party-notices.txt", "/fonts/OFL.txt", "/brand/logo.svg", "/api/health", "/site.v2.webmanifest", "/.well.known"]) {
       expect(rewriteTarget(run(path))).toBeNull();
     }
   });

@@ -313,7 +313,7 @@ def _main() -> int:
     return 0
 
 
-def _demo() -> None:  # pragma: no cover -- by import: `python -c "from src import move_from_sqlserver as m; m._demo()"`
+def _demo() -> None:  # pragma: no cover -- run by import (tests/test_demos.py, CI's agent-demo-checks): `-m` moves
     """Offline self-check of mode selection and every connection string; never connects, needs no pyodbc."""
     from unittest.mock import patch
 

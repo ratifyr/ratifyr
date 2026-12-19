@@ -8,14 +8,14 @@ module creates dbo.pool_test (dropping any left by an aborted run) and drops it 
 from __future__ import annotations
 
 import asyncio
+import multiprocessing
 import os
-import subprocess
 import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from pathlib import Path
+from multiprocessing.connection import Connection
 from typing import Any, Awaitable, Callable, Iterator
 
 import pytest
@@ -27,12 +27,12 @@ pytestmark = [
     pytest.mark.skipif(os.environ.get("AIDW_DB_TESTS") != "1", reason="needs a live database (AIDW_DB_TESTS=1)"),
 ]
 
-AGENT = Path(__file__).resolve().parents[1]
 LOCK_WAIT = 0.6  # seconds a refused hold_lock waits before it answers None
 CANCEL_AFTER = 0.2  # seconds into the body (or into its one-second statement) the task is cancelled
 LEFTOVER_WAIT = 5  # a read that waits longer is blocked by a transaction left open
-# A subprocess (argv: lock name) that tries the exclusive lock once and prints whether it got it.
-TRY_EXCLUSIVE = "import sys; from src.db import pool; print(pool.hold_lock(sys.argv[1], shared=False, wait_seconds=0) is not None)"
+# _other_process_gets_exclusive's worker is spawned (a fresh interpreter, which imports this module), never forked: a
+# fork would copy this process's open pool and its threads.
+SPAWN = multiprocessing.get_context("spawn")
 
 
 def _run(case: Callable[[], Awaitable[Any]]) -> Any:
@@ -295,11 +295,25 @@ def test_sync_tx_commits_and_rolls_back(table: str) -> None:
         assert tx.fetch_val("SELECT v FROM dbo.pool_test WHERE k = %s", "s2") is None
 
 
+def _try_exclusive(name: str, channel: Connection) -> None:
+    """A worker process: tries the exclusive lock `name` once, sends whether it got it, then lets it go."""
+    lock = pool.hold_lock(name, shared=False, wait_seconds=0)
+    channel.send(lock is not None)
+    if lock is not None:
+        lock.release()
+
+
 def _other_process_gets_exclusive(name: str) -> bool:
-    """Whether a separate process (its own sessions) is granted the exclusive lock right now."""
-    out = subprocess.run([sys.executable, "-c", TRY_EXCLUSIVE, name], cwd=AGENT, capture_output=True, text=True,
-                         check=True).stdout.split()
-    return out[-1] == "True"
+    """Whether a separate process (its own sessions) is granted the exclusive lock right now. Only the worker holds
+    its end of the channel, so a worker that dies ends recv() with EOFError instead of a wait forever."""
+    mine, theirs = SPAWN.Pipe()
+    worker = SPAWN.Process(target=_try_exclusive, args=(name, theirs))
+    worker.start()
+    theirs.close()
+    try:
+        return mine.recv()
+    finally:
+        worker.join()
 
 
 def test_hold_lock_shared_exclusive_and_timeout() -> None:

@@ -10,7 +10,9 @@ const E2E_MODE = process.env.AIDW_E2E_MODE === "1" && process.env.NODE_ENV !== "
 
 // A file served from public/ or an app file-convention image: a top-level name with an extension, or
 // under the two public/ folders. Dotted route segments (/tickets/org/my.repo, /api/x.json) are not files.
-const STATIC_FILE = /^(\/[^/]+\.[^/]+|\/(brand|fonts)\/.+)$/;
+// "An extension" = a dot after the name's first character with something after it; matched as the first such dot
+// ([^/.]* cannot overlap \.), so the match is linear in the path's length.
+const STATIC_FILE = /^(?:\/[^/][^/.]*\.[^/]+|\/(?:brand|fonts)\/.+)$/;
 
 // The frozen hosted site (set per deploy target): everything but the page itself, Next's assets, public
 // files and the health probe shows /coming-soon. Read per request so a

@@ -19,16 +19,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
+import multiprocessing
 import operator
 import os
-import subprocess
 import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from pathlib import Path
+from multiprocessing.connection import Connection
+from multiprocessing.process import BaseProcess
 from types import SimpleNamespace
 from typing import Annotated, Any, Awaitable, Callable, Coroutine, Iterator, TypedDict
 
@@ -50,7 +50,6 @@ pytestmark = [
     pytest.mark.skipif(os.environ.get("AIDW_DB_TESTS") != "1", reason="needs a live database (AIDW_DB_TESTS=1)"),
 ]
 
-AGENT = Path(__file__).resolve().parents[1]
 CONCURRENT_CALLS = 10
 ROW_SECONDS = 1.1  # DATETIME2(0) keeps whole seconds: rows ordered by time are created this far apart
 CLOCK_SKEW = timedelta(minutes=5)  # a "naive UTC" value read back is this close to utcnow()
@@ -59,31 +58,52 @@ DRAIN_SECONDS = 5
 LOCK_RELEASE_SECONDS = 15  # a killed holder's lock goes when the server notices its connection is gone
 SHA = "0123456789abcdef" * 2 + "01234567"
 BY = "contract-tester"
-# A subprocess that takes the agents' shared running lock, says so, and sleeps until it is killed.
-HOLD_LOCK = "from src import config_secrets; config_secrets.hold_running_lock(); print('held', flush=True); " \
-            "import time; time.sleep(600)"
+SEALED_VALUE = "contract-value"  # the plain value the sealed-secret cases store
+HOLDER_SECONDS = 600  # a running-lock holder sleeps this long, unless it is killed first
 CAS_TRIALS = 10
 # Concurrent first uses of provenance_key on an empty table: one-transaction insert+read deadlocked (40001) in about
 # 1 trial in 8 on SQL Server, so this many trials miss it less than 1 time in 50.
 PROVENANCE_TRIALS = 30
-# A subprocess (argv: repo, writer) that opens its own pool, says "ready", then for each stdin line [seq, expected]
-# calls set_detected_auth on acme/<repo> as <writer> and prints whether it wrote.
-CAS_WORKER = """
-import asyncio, json, sys
-from src import repo_auth_settings
-
-async def main(repo, writer):
-    await repo_auth_settings.get_detected_auth("acme", repo)
-    print("ready", flush=True)
-    while line := sys.stdin.readline():
-        seq, expected = json.loads(line)
-        wrote = await repo_auth_settings.set_detected_auth(
-            "acme", repo, {"seq": seq, "writer": writer}, expected_seq=expected)
-        print(json.dumps(wrote), flush=True)
-
-asyncio.run(main(*sys.argv[1:]))
-"""
+# Worker processes are spawned (a fresh interpreter, which imports this module), never forked: a fork would copy this
+# process's open pools and their threads.
+SPAWN = multiprocessing.get_context("spawn")
 UTCNOW_WARNING = "ignore:datetime.datetime.utcnow:DeprecationWarning"
+
+
+def _start(target: Callable[..., None], *args: Any) -> tuple[BaseProcess, Connection]:
+    """A worker process running target(*args, channel), and this process's end of that channel. Only the worker holds
+    its own end, so a worker that dies ends recv() here with EOFError instead of a wait forever."""
+    mine, theirs = SPAWN.Pipe()
+    worker = SPAWN.Process(target=target, args=(*args, theirs), daemon=True)
+    worker.start()
+    theirs.close()
+    return worker, mine
+
+
+def _kill(worker: BaseProcess) -> None:
+    """Kills a worker process and reaps it."""
+    worker.kill()
+    worker.join()
+
+
+def _running_lock_holder(channel: Connection) -> None:
+    """A worker process: takes the agents' shared running lock, says "held", and sleeps until it is killed."""
+    config_secrets.hold_running_lock()
+    channel.send("held")
+    time.sleep(HOLDER_SECONDS)
+
+
+def _cas_worker(repo: str, writer: str, channel: Connection) -> None:
+    """A worker process with its own pool: says "ready", then for each [seq, expected] it receives calls
+    set_detected_auth on acme/<repo> as <writer> and sends back whether it wrote, until it receives None."""
+    async def main() -> None:
+        await repo_auth_settings.get_detected_auth("acme", repo)
+        channel.send("ready")
+        while (job := channel.recv()) is not None:
+            seq, expected = job
+            channel.send(await repo_auth_settings.set_detected_auth(
+                "acme", repo, {"seq": seq, "writer": writer}, expected_seq=expected))
+    asyncio.run(main())
 
 
 def _key(n: int) -> str:
@@ -375,7 +395,7 @@ def test_verify_check_history(run):
             assert (cites["runs"], cites["fails"], cites["infra"], cites["fail_rate"]) == (2, 1, 0, 0.5), cites
             assert cites["last_failed"].tzinfo is None, cites
             assert (lint["runs"], lint["fails"], lint["fail_rate"], lint["last_failed"]) == (2, 0, 0.0, None), lint
-            assert stats["stages"] == [{"stage": "specification", "avg_attempts_to_pass": 2.0, "sessions": 1}], stats
+            assert stats["stages"] == [dict(stage="specification", avg_attempts_to_pass=2.0, sessions=1)], stats
 
             await verify_check_store.delete_by_session(sid)
             assert await verify_check_store.list_attempts(sid) == []
@@ -561,8 +581,8 @@ def test_secret_store_put_get_delete(run):
         """One secret's life."""
         try:
             assert await secret_store.get(scope, name) is None
-            await secret_store.put(scope, name, "contract-value", set_by=BY)
-            assert await secret_store.get(scope, name) == "contract-value"
+            await secret_store.put(scope, name, SEALED_VALUE, set_by=BY)
+            assert await secret_store.get(scope, name) == SEALED_VALUE
             assert (await secret_store.saved_at(scope, name)).tzinfo is None
             await secret_store.delete(scope, name)
             assert await secret_store.get(scope, name) is None and await secret_store.saved_at(scope, name) is None
@@ -619,16 +639,16 @@ def test_config_secret_names_ignore_case(run):
     async def case():
         """Set in one case, read in others, re-set in another env-name case, clear."""
         try:
-            await config_secrets.set_secret("Acme", repo, "API_TOKEN", "contract-value", set_by=BY)
+            await config_secrets.set_secret("Acme", repo, "API_TOKEN", SEALED_VALUE, set_by=BY)
             assert await config_secrets.secret_names_set("acme", repo.lower()) == {"API_TOKEN"}
             times = await config_secrets.secret_set_times("acme", repo.lower())
             assert set(times) == {"API_TOKEN"} and isinstance(times["API_TOKEN"], str), times
             assert datetime.fromisoformat(times["API_TOKEN"]).tzinfo is None, times
             loaded = await config_secrets.load_secrets("ACME", repo.upper(), thread_id=str(uuid.uuid4()))
-            assert loaded == {"API_TOKEN": "contract-value"}, loaded
-            await config_secrets.set_secret("acme", repo, "api_token", "contract-value-2", set_by=BY)
+            assert loaded == {"API_TOKEN": SEALED_VALUE}, loaded
+            await config_secrets.set_secret("acme", repo, "api_token", SEALED_VALUE + "-2", set_by=BY)
             loaded = await config_secrets.load_secrets("acme", repo, thread_id=str(uuid.uuid4()))
-            assert loaded == {"api_token": "contract-value-2"}, loaded
+            assert loaded == {"api_token": SEALED_VALUE + "-2"}, loaded
             await config_secrets.clear_secret("acme", repo.lower(), "API_TOKEN", set_by=BY)
             assert await config_secrets.secret_names_set("Acme", repo) == set()
         finally:
@@ -660,27 +680,22 @@ def test_detected_auth_compare_and_swap_has_one_winner(run):
     """E9: two processes call set_detected_auth with the same expected seq at the same moment, CAS_TRIALS times
     (the first detection with expected None, then each next seq): exactly one writes every time, and the stored
     detection is the winner's. Processes, not threads: the store's pool is per process and bound to one event
-    loop. Each worker opens its pool first; one stdin line to each releases them together."""
+    loop. Each worker opens its pool first; one message to each releases them together."""
     repo = _repo()
-    workers = {name: subprocess.Popen([sys.executable, "-c", CAS_WORKER, repo, name], cwd=AGENT, stdin=subprocess.PIPE,
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for name in "ab"}
+    workers = {name: _start(_cas_worker, repo, name) for name in "ab"}
     try:
-        for name, worker in workers.items():
-            assert worker.stdout.readline().strip() == "ready", (name, worker.poll() is not None and worker.stderr.read())
+        for name, (worker, channel) in workers.items():
+            assert channel.recv() == "ready", (name, worker.exitcode)
         for seq in range(1, CAS_TRIALS + 1):
-            line = json.dumps([seq, seq - 1 or None]) + "\n"
-            for worker in workers.values():
-                worker.stdin.write(line)
-            for worker in workers.values():
-                worker.stdin.flush()
-            wrote = {name: json.loads(worker.stdout.readline()) for name, worker in workers.items()}
+            for _worker, channel in workers.values():
+                channel.send([seq, seq - 1 or None])
+            wrote = {name: channel.recv() for name, (_worker, channel) in workers.items()}
             assert sorted(wrote.values()) == [False, True], (seq, wrote)
             winner = next(name for name, ok in wrote.items() if ok)
             assert run(repo_auth_settings.get_detected_auth("acme", repo)) == {"seq": seq, "writer": winner}
     finally:
-        for worker in workers.values():
-            worker.kill()
-            worker.communicate()
+        for worker, _channel in workers.values():
+            _kill(worker)
 
 
 def test_detected_auth_on_a_row_without_a_detection(run):
@@ -895,8 +910,8 @@ async def _ten_platform_secrets() -> None:
     """secret_store.put: one secret."""
     scope, name = "contract-test", str(uuid.uuid4())
     try:
-        await _concurrently(lambda _i: secret_store.put(scope, name, "contract-value", set_by=BY))
-        assert await secret_store.get(scope, name) == "contract-value"
+        await _concurrently(lambda _i: secret_store.put(scope, name, SEALED_VALUE, set_by=BY))
+        assert await secret_store.get(scope, name) == SEALED_VALUE
     finally:
         await secret_store.delete(scope, name)
 
@@ -905,7 +920,7 @@ async def _ten_config_secrets() -> None:
     """set_secret: one secret."""
     repo = _repo()
     try:
-        await _concurrently(lambda _i: config_secrets.set_secret("acme", repo, "API_TOKEN", "contract-value", set_by=BY))
+        await _concurrently(lambda _i: config_secrets.set_secret("acme", repo, "API_TOKEN", SEALED_VALUE, set_by=BY))
         assert await config_secrets.secret_names_set("acme", repo) == {"API_TOKEN"}
     finally:
         await config_secrets.clear_secret("acme", repo, "API_TOKEN", set_by=BY)
@@ -975,7 +990,7 @@ def test_rekey_rolls_back_every_row_when_one_cannot_open(run, capsys, monkeypatc
 
     async def seed():
         """A config secret under key 1 and a platform secret under key 3."""
-        await config_secrets.set_secret("acme", repo, "API_TOKEN", "contract-value", set_by=BY)
+        await config_secrets.set_secret("acme", repo, "API_TOKEN", SEALED_VALUE, set_by=BY)
         monkeypatch.setenv("AIDW_CONFIG_SECRET_KEY", _key(3))
         await secret_store.put(scope, name, "stray-value", set_by=BY)
         monkeypatch.setenv("AIDW_CONFIG_SECRET_KEY", _key(1))
@@ -985,26 +1000,23 @@ def test_rekey_rolls_back_every_row_when_one_cannot_open(run, capsys, monkeypatc
         assert config_secrets.rekey(_key(1), _key(2)) == 2
         assert "a row of dbo.platform_secrets is sealed under neither key" in capsys.readouterr().err
         loaded = run(config_secrets.load_secrets("acme", repo, thread_id=str(uuid.uuid4())))
-        assert loaded == {"API_TOKEN": "contract-value"}, "the re-seal before the abort was rolled back"
+        assert loaded == {"API_TOKEN": SEALED_VALUE}, "the re-seal before the abort was rolled back"
     finally:
         run(secret_store.delete(scope, name))
         run(config_secrets.clear_secret("acme", repo, "API_TOKEN", set_by=BY))
 
 
-def _hold_running_lock() -> subprocess.Popen[str]:
-    """A subprocess holding the agents' running lock (it said so)."""
-    holder = subprocess.Popen([sys.executable, "-c", HOLD_LOCK], cwd=AGENT, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True)
-    if holder.stdout.readline().strip() != "held":
-        holder.kill()
-        pytest.fail(f"the lock holder never took the lock: {holder.communicate()[1][-2000:]}")
+def _hold_running_lock() -> BaseProcess:
+    """A worker process holding the agents' running lock (it said so)."""
+    holder, channel = _start(_running_lock_holder)
+    try:
+        held = channel.recv() == "held"
+    except EOFError:  # it died first; its traceback is on stderr
+        held = False
+    if not held:
+        _kill(holder)
+        pytest.fail(f"the lock holder never took the lock (exit code {holder.exitcode})")
     return holder
-
-
-def _kill(process: subprocess.Popen[str]) -> None:
-    """Kills a subprocess and reaps it."""
-    process.kill()
-    process.communicate()
 
 
 def test_running_lock_is_shared_and_blocks_rekey(run, capsys):
@@ -1035,10 +1047,10 @@ def test_running_lock_is_shared_and_blocks_rekey(run, capsys):
         """A rekey now is refused and changes nothing."""
         assert rekey(new) == 2
         assert "an agent or run_headless process is running" in capsys.readouterr().err
-        assert run(secret_store.get(scope, name)) == "contract-value", "a refused rekey changes nothing"
+        assert run(secret_store.get(scope, name)) == SEALED_VALUE, "a refused rekey changes nothing"
 
-    run(secret_store.put(scope, name, "contract-value", set_by=BY))
-    holders: list[subprocess.Popen[str]] = []
+    run(secret_store.put(scope, name, SEALED_VALUE, set_by=BY))
+    holders: list[BaseProcess] = []
     try:
         holders.append(_hold_running_lock())
         holders.append(_hold_running_lock())  # Shared: it takes the lock beside the first
@@ -1048,7 +1060,7 @@ def test_running_lock_is_shared_and_blocks_rekey(run, capsys):
         _kill(holders.pop())
         assert rekey_when_free(new) == 0, capsys.readouterr().err
         assert rekey(old) == 0, capsys.readouterr().err
-        assert run(secret_store.get(scope, name)) == "contract-value"
+        assert run(secret_store.get(scope, name)) == SEALED_VALUE
     finally:
         for holder in holders:
             _kill(holder)
