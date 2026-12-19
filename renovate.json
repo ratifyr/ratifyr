@@ -1,7 +1,8 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Renovate is the only dependency updater here (no dependabot.yml; Dependabot alerts stay on). It runs from .github/workflows/renovate.yml (four runs a night, or by hand); that workflow's cron is the schedule. Latest stable only, with a 7-day cool-off. Patch and minor updates merge themselves once the required checks (docs/superpowers/measurements/2026-11-21-phase8-rulesets.md) are green; majors, SDKs and anything whose checksum must be updated by hand wait for a person (label needs-human).",
+  "description": "Renovate is the only dependency updater here (no dependabot.yml; Dependabot alerts stay on). It runs from .github/workflows/renovate.yml (four runs a night, or by hand); that workflow's cron is the schedule. No hourly PR limit (owner decision 2026-12-19): the first self-hosted run found 55 updates ready behind config:recommended's two PRs an hour; the cap of 10 open PRs stays. Latest stable only, with a 7-day cool-off. Patch and minor updates merge themselves once the required checks (docs/superpowers/measurements/2026-11-21-phase8-rulesets.md) are green; majors, SDKs and anything whose checksum must be updated by hand wait for a person (label needs-human).",
   "extends": ["config:recommended", ":disableDependencyDashboard"],
+  "prHourlyLimit": 0,
   "ignoreUnstable": true,
   "minimumReleaseAge": "7 days",
   "internalChecksFilter": "strict",
