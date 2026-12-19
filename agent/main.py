@@ -31,6 +31,7 @@ logging.basicConfig(level=logging.INFO)
 
 from src import agent_api_guard, checkpoint, cli_agent_exec, config, config_secrets, health_report_store, run_activity, runtime_settings, session_store
 from src import template_loader, templates_check
+from src.db import pool
 from src.graph import graph
 from src.sandbox import factory as sandbox_factory
 from src.sandbox import get_sandbox_provider
@@ -64,14 +65,6 @@ _RUNNING_LOCK_CHECK_SECONDS = 30  # how soon a running lock lost to a database r
 _db_ready = False
 
 
-def _probe_database() -> None:
-    """Opens and closes one database connection with the short probe login timeout. Raises when the
-    database cannot be reached."""
-    from src import db
-
-    db.connect(timeout=_DB_PROBE_LOGIN_TIMEOUT_SECONDS).close()
-
-
 async def _await_database() -> None:
     """The startup work that needs the database, retried until it succeeds: the probe, the running
     lock a config-key rotation checks (config_secrets.rekey; a rekey in progress makes it raise, so
@@ -81,7 +74,7 @@ async def _await_database() -> None:
     delay = 1.0
     while True:
         try:
-            await asyncio.to_thread(_probe_database)
+            await asyncio.to_thread(pool.probe, _DB_PROBE_LOGIN_TIMEOUT_SECONDS)
             await asyncio.to_thread(config_secrets.hold_running_lock)
             await reap_orphaned_jobs()
         except Exception as exc:  # noqa: BLE001 -- any failure here means "not ready yet"
@@ -207,12 +200,13 @@ def _is_connectivity_error(exc: BaseException | None) -> bool:
 
 
 async def _database_unavailable(request: Request, exc: Exception) -> JSONResponse:
-    """A connectivity error after boot (the database restarted or is down): a 503, and both pools are
+    """A connectivity error after boot (the database restarted or is down): a 503, and the pools are
     dropped so the next request reconnects instead of reusing dead connections. Any other pyodbc error
     (a real SQL bug) is re-raised: a 500 with its traceback, as before."""
     if not _is_connectivity_error(exc):
         raise exc
     logging.getLogger("app").warning("database unavailable on %s: %s", request.url.path, exc)
+    await pool.reset()
     await session_store.reset_pool()
     await health_report_store.reset_pool()
     return JSONResponse(status_code=503, content={"detail": _DB_UNAVAILABLE_DETAIL}, headers={"Retry-After": "5"})
@@ -816,8 +810,9 @@ def _demo_db_boot() -> None:
     calls: list[str] = []
     sleeps: list[float] = []
 
-    def _flaky_probe() -> None:
-        """Database probe stand-in that fails with a login timeout on its first two calls."""
+    def _flaky_probe(timeout: float) -> None:
+        """pool.probe's stand-in: fails with a login timeout on its first two calls."""
+        assert timeout == _DB_PROBE_LOGIN_TIMEOUT_SECONDS, timeout
         calls.append("probe")
         if calls.count("probe") < 3:
             raise pyodbc.OperationalError("HYT00", "Login timeout expired")
@@ -826,7 +821,7 @@ def _demo_db_boot() -> None:
         """Stand-in for asyncio.sleep that records the requested delay without waiting."""
         sleeps.append(seconds)
 
-    with patch.object(module, "_db_ready", False), patch.object(module, "_probe_database", _flaky_probe), \
+    with patch.object(module, "_db_ready", False), patch.object(pool, "probe", _flaky_probe), \
             patch.object(config_secrets, "hold_running_lock", lambda: calls.append("lock")), \
             patch.object(module, "reap_orphaned_jobs", AsyncMock(side_effect=lambda: calls.append("reap"))), \
             patch.object(module.asyncio, "sleep", _no_sleep):
@@ -852,13 +847,14 @@ def _demo_db_boot() -> None:
         pass
     assert any(m.cls is _DatabaseReadiness for m in app.user_middleware)
     resets: list[str] = []
-    with patch.object(session_store, "reset_pool", AsyncMock(side_effect=lambda: resets.append("session"))), \
+    with patch.object(pool, "reset", AsyncMock(side_effect=lambda: resets.append("common"))), \
+            patch.object(session_store, "reset_pool", AsyncMock(side_effect=lambda: resets.append("session"))), \
             patch.object(health_report_store, "reset_pool", AsyncMock(side_effect=lambda: resets.append("health"))):
         from starlette.requests import Request as _Request
 
         resp = asyncio.run(_database_unavailable(_Request({"type": "http", "path": "/sessions", "headers": []}),
                                                  pyodbc.OperationalError("08S01", "Communication link failure")))
-    assert resp.status_code == 503 and resets == ["session", "health"], (resp.status_code, resets)
+    assert resp.status_code == 503 and resets == ["common", "session", "health"], (resp.status_code, resets)
 
 
 def _demo() -> None:

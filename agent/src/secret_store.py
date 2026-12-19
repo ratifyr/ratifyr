@@ -13,7 +13,7 @@ response. What lives here:
   user id, saved by that user on My settings (personal_settings.py); handed to a session's sandbox
   whenever that user opens or acts on it (sessions_api._hand_claude_token).
 - provenance_key(): the provenance record's MAC key, a PLAIN row in dbo.provenance_keys (D9) --
-  generated once with MERGE WITH (HOLDLOCK), independent of the config key.
+  generated on first use, independent of the config key.
 
 A read never blanks on trouble: a missing key, a row sealed under another key, or a row that fails
 authentication raises SecretStoreError naming the fix (`python -m src.config_secrets rekey`). A row
@@ -33,7 +33,8 @@ from typing import Any
 
 from cryptography.exceptions import InvalidTag
 
-from . import config_secrets, session_store
+from . import config_secrets
+from .db import dialect, pool
 
 logger = logging.getLogger(__name__)
 
@@ -57,19 +58,17 @@ def _aad(scope: str, name: str) -> str:
 async def get(scope: str, name: str) -> str | None:
     """The decrypted value of a stored secret, or None when no row exists. Raises SecretStoreError when the key
     is missing, the row is sealed under another key, or it fails authentication."""
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package; one shared aioodbc pool
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("SELECT ciphertext, key_id FROM dbo.platform_secrets WHERE scope = ? AND name = ?", scope, name)
-        row = await cur.fetchone()
+    row = await pool.fetch_one("SELECT ciphertext, key_id FROM dbo.platform_secrets WHERE scope = %s AND name = %s",
+                               scope, name)
     if row is None:
         return None
     try:
-        if (row[1] or "").strip() != config_secrets.key_id():
+        if (row["key_id"] or "").strip() != config_secrets.key_id():
             raise SecretStoreError(
                 f"{scope}/{name} is sealed under a different key -- stop the agent and run "
                 "`python -m src.config_secrets rekey OLD NEW`, or restore the previous AIDW_CONFIG_SECRET_KEY"
             )
-        return config_secrets.decrypt(row[0], aad=_aad(scope, name))
+        return config_secrets.decrypt(row["ciphertext"], aad=_aad(scope, name))
     except config_secrets.ConfigSecretsUnavailable as exc:
         raise SecretStoreError(str(exc)) from None
     except (InvalidTag, ValueError):
@@ -77,39 +76,26 @@ async def get(scope: str, name: str) -> str | None:
 
 
 async def put(scope: str, name: str, value: str, *, set_by: str | None) -> None:
-    """Encrypts and stores a secret under the current key, inserting or replacing the row atomically (MERGE WITH
-    HOLDLOCK) and recording who set it. Raises SecretStoreError when no key is configured."""
+    """Encrypts and stores a secret under the current key, inserting or replacing the row atomically (a race-free
+    dialect.upsert) and recording who set it. Raises SecretStoreError when no key is configured."""
     try:
         blob, kid = config_secrets.encrypt(value, aad=_aad(scope, name)), config_secrets.key_id()
     except config_secrets.ConfigSecretsUnavailable as exc:
         raise SecretStoreError(str(exc)) from None
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            """
-            MERGE dbo.platform_secrets WITH (HOLDLOCK) AS target
-            USING (SELECT ? AS scope, ? AS name) AS src ON target.scope = src.scope AND target.name = src.name
-            WHEN MATCHED THEN UPDATE SET ciphertext = ?, key_id = ?, set_by = ?, set_at = SYSUTCDATETIME()
-            WHEN NOT MATCHED THEN INSERT (scope, name, ciphertext, key_id, set_by) VALUES (?, ?, ?, ?, ?);
-            """,
-            scope, name, blob, kid, set_by, scope, name, blob, kid, set_by,
-        )
+    await pool.execute(
+        dialect.upsert("dbo.platform_secrets", ["scope", "name"], ["ciphertext", "key_id", "set_by"], set_now=["set_at"]),
+        scope, name, blob, kid, set_by,
+    )
 
 
 async def saved_at(scope: str, name: str) -> datetime | None:
     """When a secret was last set (UTC), or None when no row exists. Reads no ciphertext, so it needs no key."""
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("SELECT set_at FROM dbo.platform_secrets WHERE scope = ? AND name = ?", scope, name)
-        row = await cur.fetchone()
-    return row[0] if row else None
+    return await pool.fetch_val("SELECT set_at FROM dbo.platform_secrets WHERE scope = %s AND name = %s", scope, name)
 
 
 async def delete(scope: str, name: str) -> None:
     """Removes a stored secret; a missing row is not an error."""
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("DELETE FROM dbo.platform_secrets WHERE scope = ? AND name = ?", scope, name)
+    await pool.execute("DELETE FROM dbo.platform_secrets WHERE scope = %s AND name = %s", scope, name)
 
 
 async def get_json(scope: str, name: str) -> dict[str, Any] | None:
@@ -141,111 +127,94 @@ async def set_org_credential(value: str, *, set_by: str | None = None) -> str:
 
 
 async def provenance_key() -> tuple[str, bytes]:
-    """(kid, mac key): the newest row, generated on first use. MERGE WITH (HOLDLOCK) makes the
-    first boot of two replicas insert exactly one key (a row already there matches and nothing is
-    inserted); both then read the same row."""
+    """(kid, mac key): the newest row, generated on first use (inserted only while the table is empty, so
+    a row already there wins), then read back in the same transaction."""
+    # ponytail: two replicas' first boots at the same instant can each insert a key (the empty check
+    # takes no range lock, portably). Both keys stay valid: lines verify under their own kid and every
+    # later call signs with the newest. Take a table lock first if exactly one key ever matters.
     key = os.urandom(_MAC_KEY_BYTES)
     kid = hashlib.sha256(key).hexdigest()[:16]
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            """
-            MERGE dbo.provenance_keys WITH (HOLDLOCK) AS target
-            USING (SELECT ? AS kid, ? AS mac_key) AS src ON 1 = 1
-            WHEN NOT MATCHED THEN INSERT (kid, mac_key) VALUES (src.kid, src.mac_key);
-            """,
+    async with pool.acquire() as tx:
+        await tx.execute(
+            "INSERT INTO dbo.provenance_keys (kid, mac_key) SELECT %s, %s"
+            " WHERE NOT EXISTS (SELECT 1 FROM dbo.provenance_keys)",
             kid, key,
         )
-        await cur.execute("SELECT TOP 1 kid, mac_key FROM dbo.provenance_keys ORDER BY created_at DESC, kid")
-        row = await cur.fetchone()
-    return row[0], bytes(row[1])
+        (row,) = await tx.fetch_all(  # the insert above leaves at least one row
+            "SELECT kid, mac_key FROM dbo.provenance_keys ORDER BY created_at DESC, kid"
+            " OFFSET 0 ROWS FETCH NEXT %s ROWS ONLY",
+            1,
+        )
+    return row["kid"], bytes(row["mac_key"])
 
 
 async def provenance_keyring() -> dict[str, bytes]:
     """Every provenance key by kid: lines written before a rotation verify under their own kid."""
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("SELECT kid, mac_key FROM dbo.provenance_keys")
-        rows = await cur.fetchall()
-    return {row[0]: bytes(row[1]) for row in rows}
+    rows = await pool.fetch_all("SELECT kid, mac_key FROM dbo.provenance_keys")
+    return {row["kid"]: bytes(row["mac_key"]) for row in rows}
 
 
 def _demo() -> None:
     """`cd agent && uv run python -m src.secret_store`: a fake pool, real crypto."""
     import asyncio
     import base64
-    from unittest.mock import AsyncMock, patch
+    import contextlib
+    from collections.abc import AsyncIterator
+    from unittest.mock import patch
+
+    put_sql = dialect.upsert("dbo.platform_secrets", ["scope", "name"], ["ciphertext", "key_id", "set_by"],
+                             set_now=["set_at"])
 
     class _Db:
-        """Fake aioodbc pool and connection holding secrets and provenance keys in memory and recording every
-        statement."""
+        """Fake src.db.pool holding secrets and provenance keys in memory, interpreting the store's statements and
+        recording every one."""
         def __init__(self) -> None:
             """Starts with no secrets, no provenance keys and no statements."""
             self.secrets: dict[tuple[str, str], tuple[bytes, str, Any, datetime]] = {}
             self.keys: list[tuple[str, bytes]] = []
             self.sql: list[str] = []
 
-        def acquire(self) -> _Db:
-            """Returns itself as the connection."""
-            return self
+        def patched(self) -> Any:
+            """A context manager that stands this fake in for src.db.pool."""
+            return patch.multiple(pool, acquire=self.acquire, execute=self.execute, fetch_one=self.fetch_one,
+                                  fetch_val=self.fetch_val, fetch_all=self.fetch_all)
 
-        async def __aenter__(self) -> _Db:
-            """Enters as the connection itself."""
-            return self
+        @contextlib.asynccontextmanager
+        async def acquire(self) -> AsyncIterator[_Db]:
+            """One transaction: the fake itself."""
+            yield self
 
-        async def __aexit__(self, *exc: object) -> None:
-            """Nothing to close."""
-            return None
-
-        def cursor(self) -> _Cur:
-            """A cursor over this fake database."""
-            return _Cur(self)
-
-    class _Cur:
-        """Fake cursor that interprets the store's statements against the fake database."""
-        def __init__(self, db: _Db) -> None:
-            """Binds to the fake database with no result rows."""
-            self.db = db
-            self.rows: list[Any] = []
-
-        async def __aenter__(self) -> _Cur:
-            """Enters as the cursor itself."""
-            return self
-
-        async def __aexit__(self, *exc: object) -> None:
-            """Nothing to close."""
-            return None
-
-        async def execute(self, sql: str, *a: Any) -> None:
-            """Applies a secret upsert, provenance-key insert or delete, or loads the rows a select would
-            return, recording the normalised statement."""
-            db, sql = self.db, " ".join(sql.split())
-            db.sql.append(sql)
-            if sql.startswith("MERGE dbo.platform_secrets"):
-                db.secrets[(a[0], a[1])] = (a[2], a[3], a[4], datetime(2026, 12, 5, 12, 0))
-            elif sql.startswith("SELECT set_at"):
-                hit = db.secrets.get((a[0], a[1]))
-                self.rows = [(hit[3],)] if hit else []
-            elif sql.startswith("MERGE dbo.provenance_keys"):
-                if not db.keys:
-                    db.keys.append((a[0], a[1]))
-            elif sql.startswith("DELETE"):
-                db.secrets.pop((a[0], a[1]), None)
-            elif sql.startswith("SELECT TOP 1") and "FROM dbo.provenance_keys" in sql:
-                self.rows = db.keys[-1:]
-            elif "FROM dbo.provenance_keys" in sql:
-                self.rows = list(db.keys)
+        async def execute(self, sql: str, *a: Any) -> int:
+            """Applies the secret upsert, the provenance-key insert or a delete."""
+            self.sql.append(sql)
+            if sql == put_sql:
+                self.secrets[(a[0], a[1])] = (a[2], a[3], a[4], datetime(2026, 12, 5, 12, 0))
+            elif sql.startswith("INSERT INTO dbo.provenance_keys") and "WHERE NOT EXISTS" in sql:
+                if not self.keys:
+                    self.keys.append((a[0], a[1]))
+            elif sql.startswith("DELETE FROM dbo.platform_secrets"):
+                self.secrets.pop((a[0], a[1]), None)
             else:
-                hit = db.secrets.get((a[0], a[1]))
-                self.rows = [hit[:2]] if hit else []
+                raise AssertionError(f"unexpected statement: {sql}")
+            return 1
 
-        async def fetchone(self) -> Any:
-            """The first result row, or None."""
-            return self.rows[0] if self.rows else None
+        async def fetch_one(self, sql: str, *a: Any) -> dict[str, Any] | None:
+            """A secret's sealed value and key id (get)."""
+            self.sql.append(sql)
+            hit = self.secrets.get((a[0], a[1]))
+            return {"ciphertext": hit[0], "key_id": hit[1]} if hit else None
 
-        async def fetchall(self) -> list[Any]:
-            """Every result row."""
-            return list(self.rows)
+        async def fetch_val(self, sql: str, *a: Any) -> Any:
+            """A secret's set_at (saved_at)."""
+            self.sql.append(sql)
+            hit = self.secrets.get((a[0], a[1]))
+            return hit[3] if hit else None
+
+        async def fetch_all(self, sql: str, *a: Any) -> list[dict[str, Any]]:
+            """The newest provenance key (FETCH NEXT 1), or every one."""
+            self.sql.append(sql)
+            keys = self.keys[-a[0]:] if "FETCH NEXT %s ROWS ONLY" in sql else self.keys
+            return [{"kid": kid, "mac_key": mac} for kid, mac in keys]
 
     def _key(b: int) -> str:
         """A valid 32-byte config key made of one repeated byte, base64url-encoded."""
@@ -260,13 +229,13 @@ def _demo() -> None:
         raise AssertionError("expected SecretStoreError")
 
     db = _Db()
-    with patch.object(session_store, "_get_pool", AsyncMock(return_value=db)):
+    with db.patched():
         with patch.dict(os.environ, {"AIDW_CONFIG_SECRET_KEY": _key(1)}):
-            # Round trip; the stored bytes never contain the value; the upsert holds its range lock.
+            # Round trip; the stored bytes never contain the value; the write is the race-free upsert.
             asyncio.run(put("org", "n1", "sk-ant-api-value", set_by="ada"))
             assert b"sk-ant-api-value" not in db.secrets[("org", "n1")][0]
             assert asyncio.run(get("org", "n1")) == "sk-ant-api-value"
-            assert all("WITH (HOLDLOCK)" in s for s in db.sql if s.startswith("MERGE"))
+            assert put_sql in db.sql, db.sql
             assert asyncio.run(get("org", "missing")) is None
             # The org credential: saved under the fixed name, "" (not an error) when absent.
             assert asyncio.run(set_org_credential("sk-ant-key", set_by="ada")) == ORG_CREDENTIAL_NAME
@@ -296,7 +265,6 @@ def _demo() -> None:
             kid, key = asyncio.run(provenance_key())
             assert len(key) == _MAC_KEY_BYTES and kid == hashlib.sha256(key).hexdigest()[:16]
             assert asyncio.run(provenance_key()) == (kid, key) and len(db.keys) == 1
-            assert any(s.startswith("MERGE dbo.provenance_keys WITH (HOLDLOCK)") for s in db.sql)
             # A rotation adds a row: the newest signs, the keyring keeps every kid.
             db.keys.append(("rotated", b"\x07" * _MAC_KEY_BYTES))
             assert asyncio.run(provenance_key()) == ("rotated", b"\x07" * _MAC_KEY_BYTES)

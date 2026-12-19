@@ -563,13 +563,25 @@ def test_secret_store_put_get_delete(run):
     run(case())
 
 
+def test_provenance_key_is_generated_once(run):
+    """provenance_key generates the key on first use and returns the same newest row after; the keyring holds it
+    under its kid. (No delete: the key stays, as in a deployment.)"""
+    async def case():
+        """Two calls, one keyring."""
+        kid, key = await secret_store.provenance_key()
+        assert await secret_store.provenance_key() == (kid, key)
+        assert (await secret_store.provenance_keyring())[kid] == key
+    run(case())
+
+
 def test_config_secret_names_ignore_case(run):
     """set_secret("Acme", "Repo-x...") is listed by secret_names_set("acme", "repo-x...") (E1) and opens under
-    any case; secret_set_times' values are naive (R4: as text, str(datetime), not datetimes)."""
+    any case; secret_set_times' values are naive (R4: as text, str(datetime), not datetimes). A re-set under
+    another env-name case reaches the same row and stores that spelling, the one its value is sealed under."""
     repo = f"Repo-x-{uuid.uuid4().hex[:8]}"
 
     async def case():
-        """Set in one case, read in others, clear."""
+        """Set in one case, read in others, re-set in another env-name case, clear."""
         try:
             await config_secrets.set_secret("Acme", repo, "API_TOKEN", "contract-value", set_by=BY)
             assert await config_secrets.secret_names_set("acme", repo.lower()) == {"API_TOKEN"}
@@ -578,6 +590,9 @@ def test_config_secret_names_ignore_case(run):
             assert datetime.fromisoformat(times["API_TOKEN"]).tzinfo is None, times
             loaded = await config_secrets.load_secrets("ACME", repo.upper(), thread_id=str(uuid.uuid4()))
             assert loaded == {"API_TOKEN": "contract-value"}, loaded
+            await config_secrets.set_secret("acme", repo, "api_token", "contract-value-2", set_by=BY)
+            loaded = await config_secrets.load_secrets("acme", repo, thread_id=str(uuid.uuid4()))
+            assert loaded == {"api_token": "contract-value-2"}, loaded
             await config_secrets.clear_secret("acme", repo.lower(), "API_TOKEN", set_by=BY)
             assert await config_secrets.secret_names_set("Acme", repo) == set()
         finally:
@@ -831,7 +846,7 @@ async def _ten_org_settings() -> None:
     """set_org_settings: the one row."""
     before = await org_settings.get_org_settings()
     try:
-        await _concurrently(lambda _i: org_settings.set_org_settings("claude", "contract-credential", BY), racy=True)
+        await _concurrently(lambda _i: org_settings.set_org_settings("claude", "contract-credential", BY))
         got = await org_settings.get_org_settings()
         assert (got.provider, got.credential_secret_name) == ("claude", "contract-credential"), got
     finally:
@@ -842,7 +857,7 @@ async def _ten_runtime_settings() -> None:
     """set_value: one override."""
     key = f"CONTRACT_TEST_{uuid.uuid4().hex[:8].upper()}"
     try:
-        await _concurrently(lambda i: runtime_settings.set_value(key, "1", f"writer-{i}"), racy=True)
+        await _concurrently(lambda i: runtime_settings.set_value(key, "1", f"writer-{i}"))
         overrides = await _overrides_like(key)
         assert list(overrides) == [key], overrides
     finally:
@@ -898,13 +913,14 @@ async def _ten_health_sections() -> None:
 
 
 def _ten_repo_setting(name: str) -> Callable[[], Awaitable[None]]:
-    """The REPO_SETTINGS setter `name`: one row. All four are a MERGE without HOLDLOCK today."""
+    """The REPO_SETTINGS setter `name`: one row. repo_design_settings' is dialect.upsert (race-free); the other
+    three are a MERGE without HOLDLOCK today."""
     setter, getter, expected, value, _second = REPO_SETTINGS[name]
 
     async def case() -> None:
         """Ten sets of one value, one read."""
         repo = _repo()
-        await _concurrently(lambda i: setter("acme", repo, value, f"writer-{i}"), racy=True)
+        await _concurrently(lambda i: setter("acme", repo, value, f"writer-{i}"), racy=name != "repo_design_settings")
         assert await getter("acme", repo) == expected(value)
     return case
 
@@ -931,7 +947,31 @@ def test_concurrent_upserts_leave_one_row(run, name):
     run(UPSERTS[name]())
 
 
-# ---- the running lock (E3) -----------------------------------------------------------------------------------
+# ---- rekey's one transaction (E2) and the running lock (E3) --------------------------------------------------
+
+def test_rekey_rolls_back_every_row_when_one_cannot_open(run, capsys, monkeypatch):
+    """E2: rekey re-seals every row in one transaction. A platform secret sealed under a third key aborts it after
+    every repo config secret (read first) was re-sealed, and the abort rolls them back: the config secret still
+    opens under the old key."""
+    repo, scope, name = _repo(), "contract-test", str(uuid.uuid4())
+
+    async def seed():
+        """A config secret under key 1 and a platform secret under key 3."""
+        await config_secrets.set_secret("acme", repo, "API_TOKEN", "contract-value", set_by=BY)
+        monkeypatch.setenv("AIDW_CONFIG_SECRET_KEY", _key(3))
+        await secret_store.put(scope, name, "stray-value", set_by=BY)
+        monkeypatch.setenv("AIDW_CONFIG_SECRET_KEY", _key(1))
+
+    try:
+        run(seed())
+        assert config_secrets.rekey(_key(1), _key(2)) == 2
+        assert "a row of dbo.platform_secrets is sealed under neither key" in capsys.readouterr().err
+        loaded = run(config_secrets.load_secrets("acme", repo, thread_id=str(uuid.uuid4())))
+        assert loaded == {"API_TOKEN": "contract-value"}, "the re-seal before the abort was rolled back"
+    finally:
+        run(secret_store.delete(scope, name))
+        run(config_secrets.clear_secret("acme", repo, "API_TOKEN", set_by=BY))
+
 
 def _hold_running_lock() -> subprocess.Popen[str]:
     """A subprocess holding the agents' running lock (it said so)."""

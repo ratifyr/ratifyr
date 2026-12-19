@@ -71,7 +71,6 @@ ignore = ["E741"]
 # f-strings without placeholders (F541), unused or shadowing names (F841, F402, F811), a lambda
 # assignment (E731), `not x is y` (E714), and e2e_nodes' imports after its module constants (E402).
 "src/app_discovery.py" = ["E731", "F401"]
-"src/code_health_cache.py" = ["F401"]
 "src/e2e_nodes.py" = ["E402", "F401"]
 "src/fake_idp.py" = ["F401"]
 "src/gate_view.py" = ["E714"]
@@ -128,7 +127,6 @@ module = [
     "src.config_inventory",
     "src.copilot_chat_model",
     "src.custom_agent_loader",
-    "src.db_bootstrap",
     "src.deploy_drain",
     "src.e2e_nodes",
     "src.exit_criteria",
@@ -163,7 +161,6 @@ module = [
     "src.health_report_store",
     "src.metrics_nodes",
     "src.metrics_report",
-    "src.metrics_report_store",
     "src.model_config",
     "src.pipeline_layout",
     "src.preflight_nodes",

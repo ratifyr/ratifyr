@@ -19,7 +19,8 @@ from typing import Any
 
 import httpx
 
-from . import config, license, session_store
+from . import config, license
+from .db import dialect, pool
 
 logger = logging.getLogger(__name__)
 
@@ -37,17 +38,8 @@ async def record_use(user_id: str) -> None:
     if not str(user_id or "").strip():
         return
     try:
-        pool = await session_store._get_pool()  # noqa: SLF001 -- same package; one shared aioodbc pool
-        async with pool.acquire() as conn, conn.cursor() as cur:
-            await cur.execute(
-                """
-                MERGE dbo.seat_usage WITH (HOLDLOCK) AS target
-                USING (SELECT ? AS month, ? AS user_id) AS src ON target.month = src.month AND target.user_id = src.user_id
-                WHEN MATCHED THEN UPDATE SET last_seen_at = SYSUTCDATETIME()
-                WHEN NOT MATCHED THEN INSERT (month, user_id) VALUES (src.month, src.user_id);
-                """,
-                current_month(), str(user_id).strip(),
-            )
+        await pool.execute(dialect.upsert("dbo.seat_usage", ["month", "user_id"], [], set_now=["last_seen_at"]),
+                           current_month(), str(user_id).strip())
     except Exception:  # noqa: BLE001 -- see docstring
         logger.warning("could not record seat use", exc_info=True)
 
@@ -69,11 +61,8 @@ async def record_token_user(github_token: str) -> None:
 
 async def monthly_counts() -> list[dict[str, Any]]:
     """[{month, seats_used}], oldest month first."""
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("SELECT month, COUNT(*) FROM dbo.seat_usage GROUP BY month ORDER BY month")
-        rows = await cur.fetchall()
-    return [{"month": str(row[0]), "seats_used": int(row[1])} for row in rows]
+    rows = await pool.fetch_all("SELECT month, COUNT(*) AS seats_used FROM dbo.seat_usage GROUP BY month ORDER BY month")
+    return [{"month": str(row["month"]), "seats_used": int(row["seats_used"])} for row in rows]
 
 
 async def used_this_month() -> int:
@@ -156,7 +145,7 @@ async def current_view() -> dict[str, Any]:
 
 def _demo() -> None:
     """Self-check: `cd agent && uv run python -m src.seats`. Covers the seat line, the over-seat test, the
-    license view and record_use's MERGE, including that it skips an empty id and survives a database
+    license view and record_use's upsert, including that it skips an empty id and survives a database
     failure."""
     import asyncio
     from unittest.mock import AsyncMock, patch
@@ -202,46 +191,15 @@ def _demo() -> None:
     else:
         raise AssertionError("an unknown format must raise")
 
-    # record_use: one MERGE per (month, user), a blank id is not a seat, a DB failure never raises.
-    seen: list[tuple[str, tuple[Any, ...]]] = []
-
-    class _Cur:
-        """Database cursor stand-in that records each executed statement and its parameters."""
-        async def __aenter__(self) -> _Cur:
-            """Enters the cursor's async context."""
-            return self
-
-        async def __aexit__(self, *exc: object) -> None:
-            """Leaves the cursor's async context without suppressing errors."""
-            return None
-
-        async def execute(self, sql: str, *a: Any) -> None:
-            """Records the statement, whitespace-collapsed, and its parameters."""
-            seen.append((" ".join(sql.split()), a))
-
-    class _Db:
-        """Connection-pool stand-in whose acquired connection hands out the recording cursor."""
-        def acquire(self) -> _Db:
-            """The pool's connection: this same object."""
-            return self
-
-        async def __aenter__(self) -> _Db:
-            """Enters the connection's async context."""
-            return self
-
-        async def __aexit__(self, *exc: object) -> None:
-            """Leaves the connection's async context without suppressing errors."""
-            return None
-
-        def cursor(self) -> _Cur:
-            """A fresh recording cursor."""
-            return _Cur()
-
-    with patch.object(session_store, "_get_pool", AsyncMock(return_value=_Db())):
+    # record_use: one race-free upsert per (month, user) that stamps last_seen_at, a blank id is not a seat, a DB
+    # failure never raises.
+    with patch.object(pool, "execute", AsyncMock()) as execute:
         asyncio.run(record_use("4242"))
         asyncio.run(record_use(""))
-    assert len(seen) == 1 and seen[0][0].startswith("MERGE dbo.seat_usage WITH (HOLDLOCK)") and seen[0][1] == (current_month(), "4242")
-    with patch.object(session_store, "_get_pool", AsyncMock(side_effect=RuntimeError("db down"))):
+    (sql, *params), = (c.args for c in execute.call_args_list)
+    assert sql == dialect.upsert("dbo.seat_usage", ["month", "user_id"], [], set_now=["last_seen_at"]), sql
+    assert params == [current_month(), "4242"], params
+    with patch.object(pool, "execute", AsyncMock(side_effect=RuntimeError("db down"))):
         asyncio.run(record_use("4242"))  # logged, never raised
     print("seats self-check: ok")
 

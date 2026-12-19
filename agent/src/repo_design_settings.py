@@ -24,7 +24,8 @@ from urllib.parse import parse_qsl, urlsplit
 import defusedxml.ElementTree as ET  # a repo's SVG logo is untrusted input
 import yaml
 
-from . import org_settings, session_store, sql_exec
+from . import org_settings, session_store
+from .db import dialect, pool
 from .gates.design_static_checks import NAMED_COLORS
 
 # The DESIGN.md format spec's frontmatter is a leading `---\n...\n---` YAML block (impeccable's
@@ -87,16 +88,8 @@ async def set_design_md(owner: str, repo: str, design_md: str | None, updated_by
     """None/blank clears the repo override, falling back to the org default again -- same
     "None or blank clears the setting" convention as org_settings.set_support_repo."""
     value = (design_md or "").strip() or None
-    await sql_exec.execute(
-        """
-        MERGE dbo.repo_design_settings AS target
-        USING (SELECT ? AS owner, ? AS repo) AS src
-          ON target.owner = src.owner AND target.repo = src.repo
-        WHEN MATCHED THEN UPDATE SET design_md = ?, updated_by = ?, updated_at = SYSUTCDATETIME()
-        WHEN NOT MATCHED THEN INSERT (owner, repo, design_md, updated_by) VALUES (?, ?, ?, ?);
-        """,
-        owner, repo,
-        value, updated_by,
+    await pool.execute(
+        dialect.upsert("dbo.repo_design_settings", ["owner", "repo"], ["design_md", "updated_by"], set_now=["updated_at"]),
         owner, repo, value, updated_by,
     )
 

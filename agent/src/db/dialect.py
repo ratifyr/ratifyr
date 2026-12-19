@@ -26,12 +26,15 @@ def _merge_head(table: str, cols: Sequence[str], key_cols: Sequence[str]) -> str
     return f"MERGE {table} WITH (HOLDLOCK) AS t USING (SELECT {select}) AS s ON {on}"
 
 
-def upsert(table: str, key_cols: Sequence[str], set_cols: Sequence[str], *, set_now: Sequence[str] = ()) -> str:
+def upsert(table: str, key_cols: Sequence[str], set_cols: Sequence[str], *, set_now: Sequence[str] = (),
+           insert_only: Sequence[str] = ()) -> str:
     """Insert a row, or update `set_cols` when its `key_cols` exist; `set_now` columns get the current UTC time
-    on both paths. Parameters: `key_cols`, then `set_cols`."""
+    on both paths, and `insert_only` columns are written by the insert alone. A key column also named in
+    `set_cols` is rewritten on a match (its stored spelling, where keys match case-insensitively). Parameters:
+    `key_cols`, the other `set_cols`, then `insert_only`."""
     if not set_cols and not set_now:
         raise ValueError("an upsert with nothing to update is insert_if_absent")
-    cols, stamp = [*key_cols, *set_cols], now()
+    cols, stamp = list(dict.fromkeys([*key_cols, *set_cols, *insert_only])), now()
     if _postgres():
         values = ", ".join(["%s"] * len(cols) + [stamp] * len(set_now))
         updates = ", ".join([f"{c} = EXCLUDED.{c}" for c in set_cols] + [f"{c} = {stamp}" for c in set_now])
@@ -101,6 +104,11 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
             " WHEN MATCHED THEN UPDATE SET c = s.c, updated_at = SYSUTCDATETIME()"
             " WHEN NOT MATCHED THEN INSERT (a, b, c, updated_at) VALUES (s.a, s.b, s.c, SYSUTCDATETIME());"
         ), upsert("dbo.t", ["a", "b"], ["c"], set_now=["updated_at"])
+        assert upsert("dbo.t", ["a"], ["a", "c"], insert_only=["d"]) == (
+            "MERGE dbo.t WITH (HOLDLOCK) AS t USING (SELECT %s AS a, %s AS c, %s AS d) AS s ON t.a = s.a"
+            " WHEN MATCHED THEN UPDATE SET a = s.a, c = s.c"
+            " WHEN NOT MATCHED THEN INSERT (a, c, d) VALUES (s.a, s.c, s.d);"
+        )
         assert insert_if_absent("dbo.t", ["a", "b", "c"], ["a", "b"]) == (
             "MERGE dbo.t WITH (HOLDLOCK) AS t USING (SELECT %s AS a, %s AS b, %s AS c) AS s"
             " ON t.a = s.a AND t.b = s.b"
@@ -121,6 +129,9 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
         assert upsert("dbo.t", ["a", "b"], ["c"], set_now=["updated_at"]) == (
             "INSERT INTO dbo.t (a, b, c, updated_at) VALUES (%s, %s, %s, timezone('utc', now()))"
             " ON CONFLICT (a, b) DO UPDATE SET c = EXCLUDED.c, updated_at = timezone('utc', now())"
+        )
+        assert upsert("dbo.t", ["a"], ["a", "c"], insert_only=["d"]) == (
+            "INSERT INTO dbo.t (a, c, d) VALUES (%s, %s, %s) ON CONFLICT (a) DO UPDATE SET a = EXCLUDED.a, c = EXCLUDED.c"
         )
         assert insert_if_absent("dbo.t", ["a", "b", "c"], ["a", "b"]) == (
             "INSERT INTO dbo.t (a, b, c) VALUES (%s, %s, %s) ON CONFLICT (a, b) DO NOTHING"

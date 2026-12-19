@@ -6,7 +6,7 @@ One row per (thread_id, run_id), upserted at finalize. The report model is store
 not served: the Report tab renders only from this table, and the repo copies (EXIT-REPORT.md,
 history/*) are display copies an agent can edit.
 
-Same shape as repo_auth_settings.py: plain async functions over session_store's shared aioodbc pool.
+Plain async functions over the common database layer (src/db).
 
 Offline self-check (a fake pool stands in for SQL): `cd agent && uv run python -m src.metrics_report_store`.
 """
@@ -18,9 +18,11 @@ import json
 import logging
 from typing import Any
 
-from . import session_store
+from .db import dialect, pool
 
 logger = logging.getLogger(__name__)
+
+_REPORT_COLS = ["owner", "repo", "sha", "report_json", "report_sha256"]
 
 
 def canonical_json(report: dict[str, Any]) -> str:
@@ -39,60 +41,57 @@ async def put_run_report(*, thread_id: str, run_id: str, owner: str, repo: str, 
     replaces the row and refreshes created_at, so "latest" always means the latest write."""
     text = canonical_json(report)
     digest = _sha256(text)
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package; one shared aioodbc pool
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            """
-            MERGE dbo.metrics_reports WITH (HOLDLOCK) AS target
-            USING (SELECT ? AS thread_id, ? AS run_id) AS src
-              ON target.thread_id = src.thread_id AND target.run_id = src.run_id
-            WHEN MATCHED THEN UPDATE SET owner = ?, repo = ?, sha = ?, report_json = ?, report_sha256 = ?,
-              created_at = SYSUTCDATETIME()
-            WHEN NOT MATCHED THEN INSERT (thread_id, run_id, owner, repo, sha, report_json, report_sha256)
-              VALUES (?, ?, ?, ?, ?, ?, ?);
-            """,
-            thread_id, run_id, owner, repo, sha, text, digest,
-            thread_id, run_id, owner, repo, sha, text, digest,
-        )
+    await pool.execute(
+        dialect.upsert("dbo.metrics_reports", ["thread_id", "run_id"], _REPORT_COLS, set_now=["created_at"]),
+        thread_id, run_id, owner, repo, sha, text, digest,
+    )
     return digest
 
 
 async def get_run_report(thread_id: str, run_id: str | None = None) -> dict | None:
     """This run's report, or the thread's latest when `run_id` is None; None when there is no row,
     or when the stored JSON no longer matches its sha256 (logged)."""
-    sql = "SELECT TOP (1) run_id, report_json, report_sha256 FROM dbo.metrics_reports WHERE thread_id = ?"
+    sql = "SELECT run_id, report_json, report_sha256 FROM dbo.metrics_reports WHERE thread_id = %s"
     params: list[Any] = [thread_id]
     if run_id is not None:
-        sql += " AND run_id = ?"
+        sql += " AND run_id = %s"
         params.append(run_id)
-    sql += " ORDER BY created_at DESC, run_id DESC"
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(sql, *params)
-        row = await cur.fetchone()
+    sql += " ORDER BY created_at DESC, run_id DESC OFFSET 0 ROWS FETCH NEXT %s ROWS ONLY"
+    row = await pool.fetch_one(sql, *params, 1)
     if not row:
         return None
-    found_run_id, text, stored_digest = row
-    if _sha256(text) != str(stored_digest).strip():
-        logger.error("metrics_reports %s/%s failed its sha256 check -- not served", thread_id, found_run_id)
+    text = row["report_json"]
+    if _sha256(text) != str(row["report_sha256"]).strip():
+        logger.error("metrics_reports %s/%s failed its sha256 check -- not served", thread_id, row["run_id"])
         return None
     return json.loads(text)
 
 
 async def delete_by_thread(thread_id: str) -> None:
     """sessions_api.delete_session_full's purge: a deleted session leaves no report behind."""
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("DELETE FROM dbo.metrics_reports WHERE thread_id = ?", thread_id)
+    await pool.execute("DELETE FROM dbo.metrics_reports WHERE thread_id = %s", thread_id)
 
 
 class _FakeDb:
-    """Self-check scaffolding (also used by code_health_cache._demo): pool, connection and cursor
-    in one. Records every execute with whitespace-collapsed SQL, answers fetchone with `row`."""
+    """Self-check scaffolding (also used by code_health_cache._demo and run_headless._demo). patched() stands it in
+    for src.db.pool: execute/fetch_one/fetch_val record their whitespace-collapsed SQL and answer `row`. It is
+    also an aioodbc pool, connection and cursor in one (acquire/cursor/fetchone), for session_store's own pool."""
 
     def __init__(self, row: Any = None) -> None:
-        """Keeps the row fetchone returns and starts with no recorded calls."""
-        self.row, self.calls = row, []
+        """Keeps the row the fetches return and starts with no recorded calls."""
+        self.row = row
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    def patched(self) -> Any:
+        """A context manager that routes src.db.pool's one-statement calls to this fake."""
+        from unittest.mock import patch
+
+        return patch.multiple(pool, execute=self.execute, fetch_one=self.fetch_one, fetch_val=self.fetch_one)
+
+    async def fetch_one(self, sql: str, *params: Any) -> Any:
+        """Records the statement like execute; answers the configured row."""
+        await self.execute(sql, *params)
+        return self.row
 
     def acquire(self) -> "_FakeDb":
         """Returns itself as the connection."""
@@ -123,37 +122,41 @@ def _demo() -> None:
     """Self-check: canonical JSON, the put upsert and its hash, latest and per-run reads with tamper refusal and
     CHAR padding, NaN refusal, and delete by thread."""
     import asyncio
-    from unittest.mock import AsyncMock, patch
 
-    def _with(fake: _FakeDb):
-        """Patches session_store's pool getter to return the given fake."""
-        return patch.object(session_store, "_get_pool", AsyncMock(return_value=fake))
+    def _with(fake: _FakeDb) -> Any:
+        """Stands the given fake in for src.db.pool."""
+        return fake.patched()
 
-    report = {"schema_version": 1, "scores": [{"key": "code_health", "score": 82}], "a": "x"}
+    report ={"schema_version": 1, "scores": [{"key": "code_health", "score": 82}], "a": "x"}
     canonical = '{"a":"x","schema_version":1,"scores":[{"key":"code_health","score":82}]}'
     assert canonical_json(report) == canonical
     assert canonical_json(dict(reversed(list(report.items())))) == canonical, "key order never matters"
 
-    # put: one MERGE upsert, both halves get the same canonical text and hash.
+    # put: one upsert (a re-finalize replaces the row and refreshes created_at), with the canonical text and hash.
     fake = _FakeDb()
     with _with(fake):
         digest = asyncio.run(put_run_report(thread_id="t1", run_id="r1", owner="o", repo="r", sha="abc", report=report))
     assert digest == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     (sql, params), = fake.calls
-    assert sql.startswith("MERGE dbo.metrics_reports WITH (HOLDLOCK)") and "created_at = SYSUTCDATETIME()" in sql, sql
-    assert params == ("t1", "r1", "o", "r", "abc", canonical, digest) * 2, params
+    assert sql == dialect.upsert("dbo.metrics_reports", ["thread_id", "run_id"], _REPORT_COLS, set_now=["created_at"]), sql
+    assert params == ("t1", "r1", "o", "r", "abc", canonical, digest), params
 
     # get: latest by default, a specific run on request, verified against its hash.
-    fake = _FakeDb(row=("r1", canonical, digest))
+    def _row(text: str, stored: str) -> dict[str, str]:
+        """A metrics_reports row as pool.fetch_one returns it."""
+        return {"run_id": "r1", "report_json": text, "report_sha256": stored}
+
+    fake = _FakeDb(row=_row(canonical, digest))
     with _with(fake):
         assert asyncio.run(get_run_report("t1")) == report
         assert asyncio.run(get_run_report("t1", "r1")) == report
     (latest_sql, latest_params), (run_sql, run_params) = fake.calls
-    assert latest_sql.endswith("WHERE thread_id = ? ORDER BY created_at DESC, run_id DESC") and latest_params == ("t1",)
-    assert "AND run_id = ?" in run_sql and run_params == ("t1", "r1")
-    with _with(_FakeDb(row=("r1", canonical.replace('"x"', '"y"'), digest))):
+    assert latest_sql.endswith("WHERE thread_id = %s ORDER BY created_at DESC, run_id DESC OFFSET 0 ROWS FETCH NEXT %s ROWS ONLY")
+    assert latest_params == ("t1", 1), latest_params
+    assert "AND run_id = %s" in run_sql and run_params == ("t1", "r1", 1)
+    with _with(_FakeDb(row=_row(canonical.replace('"x"', '"y"'), digest))):
         assert asyncio.run(get_run_report("t1")) is None, "an edited row is never served"
-    with _with(_FakeDb(row=("r1", canonical, digest + "  "))):
+    with _with(_FakeDb(row=_row(canonical, digest + "  "))):
         assert asyncio.run(get_run_report("t1")) == report, "CHAR padding is not tampering"
     with _with(_FakeDb(row=None)):
         assert asyncio.run(get_run_report("t1")) is None
@@ -172,7 +175,7 @@ def _demo() -> None:
     fake = _FakeDb()
     with _with(fake):
         asyncio.run(delete_by_thread("t1"))
-    assert fake.calls == [("DELETE FROM dbo.metrics_reports WHERE thread_id = ?", ("t1",))]
+    assert fake.calls == [("DELETE FROM dbo.metrics_reports WHERE thread_id = %s", ("t1",))]
     print("metrics_report_store self-check: ok")
 
 

@@ -168,8 +168,8 @@ def test_acquire_closes_the_connection_when_cancelled(table: str, during: str) -
     _run(case)
 
 def test_dialect_statements_run(table: str) -> None:
-    """upsert inserts then updates (stamping updated_at both times), insert_if_absent keeps the first row, and
-    insert_returning returns the new identity."""
+    """upsert inserts then updates (stamping updated_at both times) and leaves its insert_only columns alone on a
+    match, insert_if_absent keeps the first row, and insert_returning returns the new identity."""
     async def case() -> None:
         upsert = dialect.upsert(table, ["k"], ["v"], set_now=["updated_at"])
         await pool.execute(upsert, "u1", "first")
@@ -178,6 +178,11 @@ def test_dialect_statements_run(table: str) -> None:
         second = await pool.fetch_one("SELECT v, updated_at FROM dbo.pool_test WHERE k = %s", "u1")
         assert first and second and first["v"] == "first" and second["v"] == "second"
         assert isinstance(first["updated_at"], datetime) and second["updated_at"] >= first["updated_at"]
+        # A key column in set_cols is rewritten on a match; an insert_only column keeps the inserted value.
+        keep_v = dialect.upsert(table, ["k"], ["k"], set_now=["updated_at"], insert_only=["v"])
+        await pool.execute(keep_v, "o1", "first")
+        await pool.execute(keep_v, "o1", "second")
+        assert await pool.fetch_val("SELECT v FROM dbo.pool_test WHERE k = %s", "o1") == "first"
         absent = dialect.insert_if_absent(table, ["k", "v"], ["k"])
         await pool.execute(absent, "i1", "first")
         await pool.execute(absent, "i1", "second")

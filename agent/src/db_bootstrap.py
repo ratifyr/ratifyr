@@ -25,6 +25,7 @@ import re
 import time
 
 from . import config_secrets, db, db_migrate
+from .db import pool
 
 logger = logging.getLogger(__name__)
 
@@ -96,18 +97,16 @@ def run() -> list[str]:
     finally:
         conn.close()
     logger.info("database %s and login %s ready", database, login)
-    guard = db.connect()  # as the agent's login: the lock lives in the agent's database
-    guard.autocommit = True
+    # As the agent's login: the lock lives in the agent's database.
+    guard = pool.hold_lock(config_secrets.RUNNING_LOCK, shared=False, wait_seconds=0)
     try:
-        status = guard.cursor().execute(
-            config_secrets._APPLOCK_SQL, config_secrets.RUNNING_LOCK, "Exclusive", 0).fetchone()[0]
-        agent_running = status < 0
-        if agent_running:
+        if guard is None:
             logger.warning("an agent is running: applying only the additive (pre-deploy) migrations. Stop the "
                            "agent and run migrate again for the rest (SELF_HOSTING.md, Upgrade).")
-        return db_migrate.run(pre_deploy=agent_running)
+        return db_migrate.run(pre_deploy=guard is None)
     finally:
-        guard.close()  # releases the exclusive lock
+        if guard is not None:
+            guard.release()
 
 
 def _demo() -> None:  # pragma: no cover -- offline, never connects
