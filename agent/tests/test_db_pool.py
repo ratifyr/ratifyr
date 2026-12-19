@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator
@@ -219,6 +220,34 @@ def test_a_busy_pool_waits_for_a_connection() -> None:
     async def case() -> list[int]:
         return await asyncio.wait_for(asyncio.gather(*(hold() for _ in range(4 * pool._PG_POOL_MAX))), 20)
     assert _run(case) == [1] * 4 * pool._PG_POOL_MAX
+
+
+@pytest.mark.timeout(60)  # a deadlock never ends: wait_for's cancellation waits on the stuck threads too
+def test_row_lock_waits_never_starve_the_lock_holders_commit(table: str) -> None:
+    """As many transactions as the pool has connections update one row on a warm pool (every connection open), with
+    asyncio's default executor at 8 threads, as on a 4-vCPU host. The ones waiting for the row lock each hold a worker
+    thread; the lock holder's commit and putconn still find one (the pool's own executor), so all of them finish.
+    PostgreSQL only: aioodbc runs on the default executor (deferred, gone with the SQL Server backend)."""
+    if db.engine() != "postgres":
+        pytest.skip("PostgreSQL only")
+
+    async def hold() -> None:
+        async with pool.acquire() as tx:
+            await tx.fetch_val("SELECT 1")
+            await asyncio.sleep(0.3)
+
+    async def write(value: str) -> None:
+        async with pool.acquire() as tx:
+            await tx.execute("UPDATE dbo.pool_test SET v = %s WHERE k = %s", value, "rowlock")
+            await asyncio.sleep(0.05)  # the row lock stays held while the others queue on it
+
+    async def case() -> Any:
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(8))
+        await pool.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", "rowlock", "start")
+        await asyncio.gather(*(hold() for _ in range(pool._PG_POOL_MAX)))  # warm: the pool opens every connection
+        await asyncio.wait_for(asyncio.gather(*(write(str(i)) for i in range(pool._PG_POOL_MAX))), 20)
+        return await pool.fetch_val("SELECT v FROM dbo.pool_test WHERE k = %s", "rowlock")
+    assert _run(case) in {str(i) for i in range(pool._PG_POOL_MAX)}
 
 
 def test_sync_tx_commits_and_rolls_back(table: str) -> None:

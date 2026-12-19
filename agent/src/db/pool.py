@@ -10,7 +10,8 @@ the rest. Rows come back as dicts with lowercase keys, and UUID values as lowerc
 Two backends, picked by conn.engine(): SQL Server (aioodbc/pyodbc) and PostgreSQL (psycopg's sync driver and
 psycopg_pool.ConnectionPool; str parameters lose any NUL character there, which PostgreSQL text cannot hold).
 Both run every driver call in a worker thread, aioodbc's own model: psycopg's async mode refuses Windows' default
-Proactor event loop, which the agent's asyncio subprocesses need. Offline self-check:
+Proactor event loop, which the agent's asyncio subprocesses need. PostgreSQL's threads are the pool's own
+(_PG_THREADS). Offline self-check:
 `cd agent && uv run python -m src.db.pool`; the live behaviour is pinned by tests/test_db_pool.py.
 """
 
@@ -22,6 +23,7 @@ import logging
 import math
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from typing import Any, TypeVar
 
@@ -38,6 +40,11 @@ logger = logging.getLogger(__name__)
 _CLOSE_SECONDS = 5  # reset(): a dead pool may never close; it is unreferenced either way
 _LOCK_RETRY_SECONDS = 0.25  # hold_lock: the pause between try-locks while it waits
 _PG_POOL_MAX = 10  # aioodbc's default size; psycopg_pool's maximum would be its minimum, 4
+# PostgreSQL's worker threads, the pool's own executor rather than asyncio's default one (which other work shares,
+# 8 threads on a 4-vCPU host): with a running call and a cancel for each of the pool's connections, plus the pool's
+# opening, closing and an undo, every call finds a thread. Statements waiting on another transaction's row lock
+# then never queue that transaction's commit, or the cancel that would end their wait, behind themselves.
+_PG_THREADS = 2 * _PG_POOL_MAX + 4
 
 # The driver's errors, for main.py's 503 handler: Error is any database error, CONNECTIVITY_ERRORS the ones that
 # mean the server could not be reached or a pooled connection died. Chosen once at import: main.py loads the
@@ -58,6 +65,7 @@ _PRIVILEGED = ("SELECT (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE roln
 T = TypeVar("T")
 _pool: Any = None  # aioodbc.Pool or psycopg_pool.ConnectionPool
 _gate: asyncio.Semaphore | None = None  # PostgreSQL: one slot per pooled connection, set and cleared with _pool
+_threads: ThreadPoolExecutor | None = None  # PostgreSQL: the pool's executor (_PG_THREADS), set and cleared with _pool
 _pool_lock = asyncio.Lock()
 
 
@@ -116,13 +124,13 @@ def _guid(raw: bytes | None) -> uuid.UUID | None:
 
 
 async def _settle(work: Awaitable[T], *, on_cancel: Callable[[], Any] | None = None,
-                  undo: Callable[[T], Any] | None = None) -> T:
+                  undo: Callable[[T], Awaitable[Any]] | None = None) -> T:
     """Awaits `work` to its end even if the task is cancelled meanwhile, then re-raises the cancellation. A driver
     call cannot be stopped once its worker thread runs it, and touching the same connection from another thread
     before it returns can crash the driver (measured on pyodbc: an access violation from a cursor closed
-    mid-statement). When the cancellation arrives, `on_cancel()` (thread-safe; psycopg's connection.cancel) runs in
-    another worker thread to cut the wait short; when `work` succeeded anyway, `undo(result)` runs in a worker thread
-    to its end before the cancellation goes on (a connection taken from the pool goes back). The event loop never
+    mid-statement). When the cancellation arrives, `on_cancel()` starts cutting the wait short (psycopg's thread-safe
+    connection.cancel, in another worker thread, never awaited); when `work` succeeded anyway, `undo(result)` runs to
+    its end before the cancellation goes on (a connection taken from the pool goes back). The event loop never
     blocks."""
     inner = asyncio.ensure_future(work)
     cancelled = False
@@ -131,15 +139,20 @@ async def _settle(work: Awaitable[T], *, on_cancel: Callable[[], Any] | None = N
             await asyncio.shield(inner)
         except asyncio.CancelledError:
             if on_cancel is not None and not cancelled:
-                asyncio.get_running_loop().run_in_executor(None, _quietly, on_cancel)
+                on_cancel()
             cancelled = True
         except Exception:  # noqa: BLE001 -- inner finished with its own error: inner.result() below raises it
             break
     if cancelled:
         if not inner.cancelled() and inner.exception() is None and undo is not None:
-            await _settle(asyncio.to_thread(undo, inner.result()))
+            await _settle(undo(inner.result()))
         raise asyncio.CancelledError
     return inner.result()
+
+
+def _thread(threads: ThreadPoolExecutor, call: Callable[..., T], *args: Any) -> asyncio.Future[T]:
+    """call(*args) in one of the PostgreSQL pool's own worker threads (_PG_THREADS)."""
+    return asyncio.get_running_loop().run_in_executor(threads, call, *args)
 
 
 def _quietly(call: Callable[[], Any]) -> None:
@@ -175,25 +188,28 @@ def _run_sync(connection: Any, args: tuple[Any, ...], read: str) -> Any:
         cur.close()
 
 
-def _call(method: Callable[..., Any], *args: Any) -> Awaitable[Any]:
-    """A connection or pool method as an awaitable: psycopg's (synchronous) in a worker thread, aioodbc's as the
-    coroutine it already is."""
-    return asyncio.to_thread(method, *args) if _postgres() else method(*args)
+def _call(threads: ThreadPoolExecutor | None, method: Callable[..., Any], *args: Any) -> Awaitable[Any]:
+    """A connection method as an awaitable: psycopg's (synchronous) in one of the pool's `threads`, aioodbc's
+    (`threads` None) as the coroutine it already is."""
+    return _thread(threads, method, *args) if threads is not None else method(*args)
 
 
 class Tx:
-    """One transaction on a pooled connection (acquire())."""
+    """One transaction on a pooled connection (acquire()); `threads` is the PostgreSQL pool's executor, None for
+    SQL Server."""
 
-    def __init__(self, connection: Any) -> None:
-        self._conn = connection
+    def __init__(self, connection: Any, threads: ThreadPoolExecutor | None = None) -> None:
+        self._conn, self._threads = connection, threads
 
     async def _run(self, sql: str, params: tuple[Any, ...], read: str) -> Any:
         """Runs `sql` on its own cursor and returns its result (_result). The call, the cursor's close included, runs
         to its end even if the task is cancelled (_settle), so acquire() never touches a connection that is still
         busy; on PostgreSQL a cancellation also cancels the statement on the server."""
         args = _args(sql, params)
-        if _postgres():
-            return await _settle(asyncio.to_thread(_run_sync, self._conn, args, read), on_cancel=self._conn.cancel)
+        threads = self._threads
+        if threads is not None:
+            return await _settle(_thread(threads, _run_sync, self._conn, args, read),
+                                 on_cancel=lambda: _thread(threads, _quietly, self._conn.cancel))
 
         async def call() -> Any:
             cur = await self._conn.cursor()
@@ -226,15 +242,20 @@ async def _shared_pool() -> Any:
     """The pool, built on first use behind a double-checked lock (concurrent first callers would each build
     one and leak all but the last). connection_kwargs() and the PostgreSQL pool's opening run off the event loop:
     in Azure mode the first fetches a token over HTTP. A PostgreSQL pool opened for a task cancelled meanwhile is
-    closed again (_settle's undo)."""
-    global _pool, _gate
+    closed again (_settle's undo), and its executor shut down."""
+    global _pool, _gate, _threads
     if _pool is None:
         async with _pool_lock:
             if _pool is None:
                 if _postgres():
-                    _pool = await _settle(asyncio.to_thread(_open_postgres_pool),
-                                          undo=lambda opened: opened.close(timeout=_CLOSE_SECONDS))
-                    _gate = asyncio.Semaphore(_PG_POOL_MAX)
+                    threads = ThreadPoolExecutor(_PG_THREADS, thread_name_prefix="db")
+                    try:
+                        _pool = await _settle(_thread(threads, _open_postgres_pool),
+                                              undo=lambda opened: _thread(threads, opened.close, _CLOSE_SECONDS))
+                    except BaseException:
+                        threads.shutdown(wait=False)
+                        raise
+                    _gate, _threads = asyncio.Semaphore(_PG_POOL_MAX), threads
                 else:
                     _pool = await aioodbc.create_pool(autocommit=False, after_created=_after_created,
                                                       **(await asyncio.to_thread(conn.connection_kwargs)))
@@ -243,7 +264,7 @@ async def _shared_pool() -> Any:
 
 def _open_postgres_pool() -> psycopg_pool.ConnectionPool[Any]:
     """The PostgreSQL pool, opened, once its role is known to be neither a superuser nor a table owner (E11):
-    raises RuntimeError otherwise, so the agent refuses to boot. Synchronous: _shared_pool runs it in a thread."""
+    raises RuntimeError otherwise, so the agent refuses to boot. Synchronous: _shared_pool runs it in a pool thread."""
     opened: psycopg_pool.ConnectionPool[Any] = psycopg_pool.ConnectionPool(
         conn.pg_conninfo(), kwargs={"row_factory": dict_row}, max_size=_PG_POOL_MAX, open=False)
     try:
@@ -265,36 +286,38 @@ async def _after_created(connection: pyodbc.Connection) -> None:
     connection.add_output_converter(pyodbc.SQL_GUID, _guid)
 
 
-async def _discard(connection: Any) -> None:
+async def _discard(connection: Any, threads: ThreadPoolExecutor | None) -> None:
     """Closes a connection whose transaction did not end cleanly, so the pool drops it rather than hand an open
     transaction to the next caller (both drivers roll back on close). The close runs to its end even through a
     cancellation (_settle): a half-closed connection would go back to the pool."""
     try:
-        await _settle(_call(connection.close))
+        await _settle(_call(threads, connection.close))
     except Exception:  # noqa: BLE001 -- the close failed; nothing more can be done for this connection
         logger.warning("could not close a database connection after a failed transaction", exc_info=True)
 
 
 @contextlib.asynccontextmanager
-async def _checkout() -> AsyncIterator[Any]:
-    """A pooled connection, given back on exit (a closed one is dropped by either pool). On PostgreSQL a task first
-    waits, as long as it takes, for one of _gate's slots (as aioodbc's acquire() waits, with no limit and no
-    thread), so the pool's own getconn finds a connection at once: a busy pool is not an outage (no PoolTimeout),
-    and no worker thread sits blocked in getconn while the threads that would free a connection wait for one. Both
-    getconn and putconn run in worker threads to their end (_settle)."""
+async def _checkout() -> AsyncIterator[tuple[Any, ThreadPoolExecutor | None]]:
+    """A pooled connection and the executor its calls run in (PostgreSQL; None for SQL Server), given back on exit (a
+    closed one is dropped by either pool). On PostgreSQL a task first waits, as long as it takes, for one of _gate's
+    slots (as aioodbc's acquire() waits, with no limit and no thread), so the pool's own getconn finds a connection
+    at once: a busy pool is not an outage (no PoolTimeout), and no worker thread sits blocked in getconn while the
+    threads that would free a connection wait for one. Both getconn and putconn run in pool threads to their end
+    (_settle)."""
     pool = await _shared_pool()
     if not _postgres():
         async with pool.acquire() as connection:
-            yield connection
+            yield connection, None
         return
-    gate = _gate
-    assert gate is not None, "_shared_pool sets _gate with a PostgreSQL pool"
+    gate, threads = _gate, _threads
+    assert gate is not None and threads is not None, "_shared_pool sets both with a PostgreSQL pool"
     async with gate:
-        connection = await _settle(asyncio.to_thread(pool.getconn), undo=pool.putconn)
+        connection = await _settle(_thread(threads, pool.getconn),
+                                   undo=lambda taken: _thread(threads, pool.putconn, taken))
         try:
-            yield connection
+            yield connection, threads
         finally:
-            await _settle(asyncio.to_thread(pool.putconn, connection))
+            await _settle(_thread(threads, pool.putconn, connection))
 
 
 @contextlib.asynccontextmanager
@@ -302,20 +325,20 @@ async def acquire() -> AsyncIterator[Tx]:
     """One transaction: committed on a clean exit, rolled back on an exception, which is re-raised. When the
     commit or the rollback does not complete (it raised, or the task was cancelled), the connection is closed
     instead of going back to the pool."""
-    async with _checkout() as connection:
+    async with _checkout() as (connection, threads):
         settled = False
         try:
             try:
-                yield Tx(connection)
+                yield Tx(connection, threads)
             except Exception:
-                await _settle(_call(connection.rollback))
+                await _settle(_call(threads, connection.rollback))
                 settled = True
                 raise
-            await _settle(_call(connection.commit))
+            await _settle(_call(threads, connection.commit))
             settled = True
         finally:
             if not settled:
-                await _discard(connection)
+                await _discard(connection, threads)
 
 
 async def fetch_one(sql: str, *params: Any) -> dict[str, Any] | None:
@@ -344,23 +367,27 @@ async def execute(sql: str, *params: Any) -> int:
 
 async def reset() -> None:
     """Drops the pool after a connectivity error (main.py's 503 handler): a database restart leaves every pooled
-    connection dead and the pool never validates them, so the next caller opens a fresh one. The pool, _gate and
+    connection dead and the pool never validates them, so the next caller opens a fresh one. A PostgreSQL pool's executor
+    is shut down with it: a transaction still running on the old pool fails at its next call. The pool, _gate and
     _pool_lock belong to the event loop that used them (a contended asyncio lock binds to its loop), so the lock is
     replaced too: a process that runs several loops one after another (the tests) resets between them."""
-    global _pool, _gate, _pool_lock
+    global _pool, _gate, _threads, _pool_lock
     async with _pool_lock:
-        pool, _pool, _gate = _pool, None, None
+        pool, threads, _pool, _gate, _threads = _pool, _threads, None, None, None
     _pool_lock = asyncio.Lock()
     if pool is None:
         return
     try:
-        if isinstance(pool, psycopg_pool.ConnectionPool):
-            await asyncio.to_thread(pool.close, _CLOSE_SECONDS)
+        if threads is not None:
+            await _thread(threads, pool.close, _CLOSE_SECONDS)
         else:
             pool.close()
             await asyncio.wait_for(pool.wait_closed(), timeout=_CLOSE_SECONDS)
     except Exception:  # noqa: BLE001 -- see _CLOSE_SECONDS
         logger.warning("database pool did not close cleanly after a database error", exc_info=True)
+    finally:
+        if threads is not None:
+            threads.shutdown(wait=False)
 
 
 def _connect(*, timeout: int | None = None, as_owner: bool = False) -> Any:
