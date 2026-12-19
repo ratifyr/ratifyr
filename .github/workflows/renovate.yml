@@ -7,9 +7,6 @@
 # statuses, contents, issues, pull requests and workflows; read on administration, Dependabot alerts and
 # metadata), its client ID in the RENOVATE_CLIENT_ID variable and its private key in the RENOVATE_PRIVATE_KEY
 # secret (repository or organization level). Until the variable is set the job is skipped.
-#
-# Unlike images, no UV_NO_BUILD: agent/uv.lock has psycopg-c, which ships only a source archive, and
-# --no-build refuses it even for metadata. uv reads its static PKG-INFO without running build code.
 name: Renovate
 on:
   schedule:
@@ -51,5 +48,9 @@ jobs:
           RENOVATE_REQUIRE_CONFIG: required
           # Commits through the API, as the App: signed, and no git identity to keep in step.
           RENOVATE_PLATFORM_COMMIT: enabled
+          # agent/uv.lock's update (uv lock) runs with the write token in reach: wheels only, so no package's
+          # build code runs here. psycopg-c is the one exception: it ships only a source archive (the agent
+          # image builds it), and without it uv cannot resolve agent/pyproject.toml.
+          RENOVATE_CUSTOM_ENV_VARIABLES: '{"UV_NO_BUILD": "1", "UV_NO_BINARY_PACKAGE": "psycopg-c"}'
           # debug: why each update was or was not proposed (the question the hosted app could not answer).
           LOG_LEVEL: debug
