@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import contextlib
 import hashlib
 import logging
 import os
@@ -30,7 +29,8 @@ import sys
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from . import redaction, repo_auth_settings, session_store
+from . import redaction, repo_auth_settings
+from .db import dialect, pool
 
 logger = logging.getLogger(__name__)
 
@@ -82,15 +82,12 @@ def decrypt(blob: bytes, *, aad: str, key: bytes | None = None) -> str:
     return AESGCM(key or _key()).decrypt(blob[:_NONCE_BYTES], blob[_NONCE_BYTES:], aad.encode("utf-8")).decode("utf-8")
 
 
-# The application lock every agent / run_headless process holds SHARED for its lifetime, and rekey
-# takes EXCLUSIVE with no wait: an SQL Server sp_getapplock on a dedicated session, so it spans hosts
-# and replicas that share the database. Not a setting: a protocol name.
+# The session lock every agent / run_headless process holds SHARED for its lifetime, and rekey takes
+# EXCLUSIVE with no wait (pool.hold_lock, on a dedicated database session), so it spans hosts and
+# replicas that share the database. Not settings: a protocol name and the spec's wait.
 RUNNING_LOCK = "aidw-agent-running"
-_running_conn = None  # the dedicated connection holding the shared lock; never closed (process lifetime)
-_APPLOCK_SQL = (
-    "DECLARE @r int; EXEC @r = sp_getapplock @Resource = ?, @LockMode = ?, @LockOwner = 'Session', "
-    "@LockTimeout = ?; SELECT @r"
-)
+_RUNNING_LOCK_WAIT_SECONDS = 10  # an agent starting during a rekey waits this long for it to end
+_running_lock: pool.Lock | None = None  # this process's shared hold; never released (process lifetime)
 
 
 def hold_running_lock() -> None:
@@ -100,46 +97,37 @@ def hold_running_lock() -> None:
     lifespan tolerates a not-ready DB), and a rekey meanwhile cannot see it: documented ceiling.
     Called again periodically (main.py's _keep_running_lock): a held lock whose session died with a
     database restart is taken again, so a rekey cannot slip in beside a running agent."""
-    global _running_conn
-    if _running_conn is not None:
-        try:
-            _running_conn.cursor().execute("SELECT 1").fetchone()
+    global _running_lock
+    if _running_lock is not None:
+        if _running_lock.alive():
             return
-        except Exception:  # noqa: BLE001 -- its session died, and the lock with it
-            logger.warning("the %s lock's database session died; taking the lock again", RUNNING_LOCK)
-            with contextlib.suppress(Exception):
-                _running_conn.close()
-            _running_conn = None
-    from . import db
-
+        logger.warning("the %s lock's database session died; taking the lock again", RUNNING_LOCK)
+        _running_lock.release()
+        _running_lock = None
     try:
-        conn = db.connect()
-        conn.autocommit = True
-        status = conn.cursor().execute(_APPLOCK_SQL, RUNNING_LOCK, "Shared", 10000).fetchone()[0]
+        lock = pool.hold_lock(RUNNING_LOCK, shared=True, wait_seconds=_RUNNING_LOCK_WAIT_SECONDS)
     except Exception:  # noqa: BLE001 -- DB not up yet: start anyway, see docstring
         logger.warning("could not take the %s lock (database unreachable?); a rekey cannot see this process", RUNNING_LOCK, exc_info=True)
         return
-    if status < 0:
-        conn.close()
+    if lock is None:
         raise RuntimeError("a config secret key rotation (rekey) is in progress; start the agent after it finishes")
-    _running_conn = conn
+    _running_lock = lock
 
 
-def _rekey_rows(conn, old: bytes, new: bytes) -> dict[str, int]:
-    """Re-seal every row of dbo.repo_config_secrets and dbo.platform_secrets from `old` to `new` on
-    `conn` (one transaction, the caller commits). Rows already under `new` are left alone; a row
-    under neither key, or one `old` cannot open, aborts the whole run (nothing is half-rotated)."""
+def _rekey_rows(tx: pool.SyncTx, old: bytes, new: bytes) -> dict[str, int]:
+    """Re-seal every row of dbo.repo_config_secrets and dbo.platform_secrets from `old` to `new` in
+    `tx` (one transaction). Rows already under `new` are left alone; a row under neither key, or one
+    `old` cannot open, raises RuntimeError, which rolls the whole run back (nothing is half-rotated)."""
     old_kid, new_kid = key_id(old), key_id(new)
     counts = {"resealed": 0, "already_new": 0}
     tables = (
         ("dbo.repo_config_secrets", ("owner", "repo", "env_name"), lambda r: f"{r[0].lower()}/{r[1].lower()}/{r[2]}"),
         ("dbo.platform_secrets", ("scope", "name"), lambda r: f"{r[0]}/{r[1]}"),
     )
-    cur = conn.cursor()
     for table, cols, aad_of in tables:
-        rows = cur.execute(f"SELECT {', '.join(cols)}, ciphertext, key_id FROM {table}").fetchall()  # noqa: S608 -- constant identifiers
+        rows = tx.fetch_all(f"SELECT {', '.join(cols)}, ciphertext, key_id FROM {table}")  # noqa: S608 -- constant identifiers
         for row in rows:
-            keys, blob, kid = tuple(row[:len(cols)]), row[len(cols)], (row[len(cols) + 1] or "").strip()
+            keys, blob, kid = tuple(row[c] for c in cols), row["ciphertext"], (row["key_id"] or "").strip()
             if kid == new_kid:
                 counts["already_new"] += 1
                 continue
@@ -149,9 +137,9 @@ def _rekey_rows(conn, old: bytes, new: bytes) -> dict[str, int]:
                 plain = decrypt(blob, aad=aad_of(keys), key=old)
             except (InvalidTag, ValueError):
                 raise RuntimeError(f"a row of {table} does not open with the old key; nothing was changed") from None
-            where = " AND ".join(f"{c} = ?" for c in cols)
-            cur.execute(f"UPDATE {table} SET ciphertext = ?, key_id = ? WHERE {where}",  # noqa: S608 -- constant identifiers
-                        encrypt(plain, aad=aad_of(keys), key=new), new_kid, *keys)
+            where = " AND ".join(f"{c} = %s" for c in cols)
+            tx.execute(f"UPDATE {table} SET ciphertext = %s, key_id = %s WHERE {where}",  # noqa: S608 -- constant identifiers
+                       encrypt(plain, aad=aad_of(keys), key=new), new_kid, *keys)
             counts["resealed"] += 1
     return counts
 
@@ -159,28 +147,21 @@ def _rekey_rows(conn, old: bytes, new: bytes) -> dict[str, int]:
 def rekey(old_raw: str, new_raw: str) -> int:
     """`python -m src.config_secrets rekey OLD NEW`: 0 on success, 2 when refused. Stop the agent
     first; afterwards set AIDW_CONFIG_SECRET_KEY to NEW everywhere and start it again."""
-    from . import db
-
     old, new = _parse_key(old_raw), _parse_key(new_raw)
-    conn = db.connect()
-    conn.autocommit = True
+    lock = pool.hold_lock(RUNNING_LOCK, shared=False, wait_seconds=0)
+    if lock is None:
+        print("rekey refused: an agent or run_headless process is running -- stop it first", file=sys.stderr)
+        return 2
     try:
-        status = conn.cursor().execute(_APPLOCK_SQL, RUNNING_LOCK, "Exclusive", 0).fetchone()[0]
-        if status < 0:
-            print("rekey refused: an agent or run_headless process is running -- stop it first", file=sys.stderr)
-            return 2
-        conn.autocommit = False
-        try:
-            counts = _rekey_rows(conn, old, new)
-        except RuntimeError as exc:
-            conn.rollback()
-            print(f"rekey refused: {exc}", file=sys.stderr)
-            return 2
-        conn.commit()
-        print(f"rekey done: {counts['resealed']} row(s) resealed, {counts['already_new']} already under the new key")
-        return 0
+        with pool.sync_tx() as tx:
+            counts = _rekey_rows(tx, old, new)
+    except RuntimeError as exc:
+        print(f"rekey refused: {exc}", file=sys.stderr)
+        return 2
     finally:
-        conn.close()  # releases the session-owned application lock
+        lock.release()
+    print(f"rekey done: {counts['resealed']} row(s) resealed, {counts['already_new']} already under the new key")
+    return 0
 
 
 def _aad(owner: str, repo: str, env_name: str) -> str:
@@ -192,52 +173,40 @@ def _aad(owner: str, repo: str, env_name: str) -> str:
 
 async def secret_names_set(owner: str, repo: str) -> set[str]:
     """Which secrets have a stored row. Never decrypts, so it works without the key."""
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package; one shared aioodbc pool
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("SELECT env_name FROM dbo.repo_config_secrets WHERE owner = ? AND repo = ?", owner, repo)
-        return {r[0] for r in await cur.fetchall()}
+    rows = await pool.fetch_all("SELECT env_name FROM dbo.repo_config_secrets WHERE owner = %s AND repo = %s", owner, repo)
+    return {r["env_name"] for r in rows}
 
 
 async def secret_set_times(owner: str, repo: str) -> dict[str, str]:
     """{env_name: when it was last set} for each stored secret -- a secret's stored state, never its
     value (app_config.config_fingerprint). Never decrypts."""
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("SELECT env_name, set_at FROM dbo.repo_config_secrets WHERE owner = ? AND repo = ?", owner, repo)
-        return {r[0]: str(r[1]) for r in await cur.fetchall()}
+    rows = await pool.fetch_all(
+        "SELECT env_name, set_at FROM dbo.repo_config_secrets WHERE owner = %s AND repo = %s", owner, repo)
+    return {r["env_name"]: str(r["set_at"]) for r in rows}
 
 
 async def _is_set(owner: str, repo: str, env_name: str) -> bool:
     """Whether a secret row exists for this repo and env name."""
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "SELECT 1 FROM dbo.repo_config_secrets WHERE owner = ? AND repo = ? AND env_name = ?",
-            owner, repo, env_name,
-        )
-        return await cur.fetchone() is not None
+    return await pool.fetch_val(
+        "SELECT 1 FROM dbo.repo_config_secrets WHERE owner = %s AND repo = %s AND env_name = %s",
+        owner, repo, env_name,
+    ) is not None
 
 
 async def set_secret(owner: str, repo: str, env_name: str, value: str, *, set_by: str) -> None:
     """Encrypts and stores (inserts or replaces) one repo config secret, then appends a history row; raises
-    ConfigSecretsUnavailable before any write when the key is not configured."""
+    ConfigSecretsUnavailable before any write when the key is not configured. The history row is its own
+    write on repo_auth_settings' connection: a failed history write leaves the secret stored."""
     blob = encrypt(value, aad=_aad(owner, repo, env_name))  # raises ConfigSecretsUnavailable before any write
     kid = key_id()
     was_set = await _is_set(owner, repo, env_name)
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        # env_name is set on a match too: the key matches it case-insensitively, and load_secrets
-        # rebuilds the AAD from the stored name, which must be the one this blob was sealed under.
-        await cur.execute(
-            """
-            MERGE dbo.repo_config_secrets WITH (HOLDLOCK) AS target
-            USING (SELECT ? AS owner, ? AS repo, ? AS env_name) AS src
-              ON target.owner = src.owner AND target.repo = src.repo AND target.env_name = src.env_name
-            WHEN MATCHED THEN UPDATE SET env_name = ?, ciphertext = ?, key_id = ?, set_by = ?, set_at = SYSUTCDATETIME()
-            WHEN NOT MATCHED THEN INSERT (owner, repo, env_name, ciphertext, key_id, set_by) VALUES (?, ?, ?, ?, ?, ?);
-            """,
-            owner, repo, env_name, env_name, blob, kid, set_by, owner, repo, env_name, blob, kid, set_by,
-        )
+    # env_name is rewritten on a match too: the key matches it case-insensitively, and load_secrets
+    # rebuilds the AAD from the stored name, which must be the one this blob was sealed under.
+    await pool.execute(
+        dialect.upsert("dbo.repo_config_secrets", ["owner", "repo", "env_name"],
+                       ["env_name", "ciphertext", "key_id", "set_by"], set_now=["set_at"]),
+        owner, repo, env_name, blob, kid, set_by,
+    )
     await repo_auth_settings.append_history(
         owner, repo, changed_by=set_by, section="config",
         before={"name": env_name, "set": was_set}, after={"name": env_name, "set": True},
@@ -249,12 +218,8 @@ async def clear_secret(owner: str, repo: str, env_name: str, *, set_by: str) -> 
     was set."""
     if not await _is_set(owner, repo, env_name):
         return  # nothing to clear: no write, and no history row for a non-change
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "DELETE FROM dbo.repo_config_secrets WHERE owner = ? AND repo = ? AND env_name = ?",
-            owner, repo, env_name,
-        )
+    await pool.execute(
+        "DELETE FROM dbo.repo_config_secrets WHERE owner = %s AND repo = %s AND env_name = %s", owner, repo, env_name)
     await repo_auth_settings.append_history(
         owner, repo, changed_by=set_by, section="config",
         before={"name": env_name, "set": True}, after={"name": env_name, "set": False},
@@ -265,19 +230,15 @@ async def load_secrets(owner: str, repo: str, *, thread_id: str) -> dict[str, st
     """Every decryptable secret, registered for masking under thread_id. A row sealed under another
     key, or that fails authentication, is skipped (reads as blank) and logged by NAME only. The key
     is resolved only when a row exists: a repo with no secrets needs none."""
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "SELECT env_name, ciphertext, key_id FROM dbo.repo_config_secrets WHERE owner = ? AND repo = ?",
-            owner, repo,
-        )
-        rows = await cur.fetchall()
+    rows = await pool.fetch_all(
+        "SELECT env_name, ciphertext, key_id FROM dbo.repo_config_secrets WHERE owner = %s AND repo = %s", owner, repo)
     if not rows:
         return {}
     kid = key_id()
     out: dict[str, str] = {}
-    for name, blob, row_kid in rows:
-        if (row_kid or "").strip() != kid:
+    for row in rows:
+        name, blob = row["env_name"], row["ciphertext"]
+        if (row["key_id"] or "").strip() != kid:
             logger.warning("config secret %s for %s/%s was sealed under a different key; reading as blank", name, owner, repo)
             continue
         try:
@@ -292,86 +253,61 @@ def _demo() -> None:
     """`cd agent && uv run python -m src.config_secrets`."""
     import asyncio
     import base64
+    import contextlib
     import logging
     import os
     import sys
+    from collections.abc import Iterator
     from typing import Any
-    from unittest.mock import AsyncMock, patch
+    from unittest.mock import MagicMock, patch
 
-    from . import redaction, session_store
+    from . import redaction
 
-    class _Cur:
-        """Fake async cursor that runs the module's few SQL statements against the in-memory _Db."""
-        rows: list[Any]
-
-        def __init__(self, db: _Db) -> None:
-            """Starts with no result rows."""
-            self.db = db
-            self.rows = []
-
-        async def __aenter__(self) -> _Cur:
-            """Async context entry: the cursor itself."""
-            return self
-
-        async def __aexit__(self, *exc: object) -> None:
-            """Async context exit: nothing to release."""
-            return None
-
-        async def execute(self, sql: str, *a: Any) -> None:
-            """Applies one statement (merge, select, delete, history insert) to the fake tables, matching key
-            columns case-insensitively like the real collation."""
-            db, sql = self.db, sql.strip()
-            # Every key column matches case-insensitively, like the table's collation; a row keeps
-            # the env_name it was stored under unless the statement sets it.
-            key = tuple(str(x).lower() for x in a[:3]) if a else ()
-            if "repo_auth_settings_history" in sql:
-                db.history.append(a)
-            elif sql.startswith("MERGE"):
-                db.merges.append(sql)
-                existing = db.rows.get(key)
-                env, blob, kid, set_by = a[-4:]  # the INSERT's own values
-                name = env if existing is None or "SET env_name = ?" in sql else existing[0]
-                db.rows[key] = (name, blob, kid, set_by)
-            elif sql.startswith("DELETE"):
-                db.rows.pop(key, None)
-            elif "WHERE owner = ? AND repo = ? AND env_name = ?" in sql:
-                self.rows = [(1,)] if key in db.rows else []
-            elif "ciphertext" in sql:
-                self.rows = [v[:3] for k, v in db.rows.items() if k[:2] == key[:2]]
-            else:
-                self.rows = [(v[0],) for k, v in db.rows.items() if k[:2] == key[:2]]
-
-        async def fetchone(self) -> Any:
-            """The first result row, or None."""
-            return self.rows[0] if self.rows else None
-
-        async def fetchall(self) -> list[Any]:
-            """Every result row."""
-            return self.rows
+    set_sql = dialect.upsert("dbo.repo_config_secrets", ["owner", "repo", "env_name"],
+                             ["env_name", "ciphertext", "key_id", "set_by"], set_now=["set_at"])
 
     class _Db:
-        """Fake pool and connection holding the secret rows, the history rows and the merges run."""
+        """Fake src.db.pool (and repo_auth_settings.append_history) holding the secret rows, the history rows and
+        the writes run. Key columns match case-insensitively, like the table's collation."""
         def __init__(self) -> None:
             """Starts with empty tables."""
             self.rows: dict[tuple[str, ...], tuple[str, bytes, str, str]] = {}  # -> (env_name, blob, key_id, set_by)
-            self.history: list[tuple[Any, ...]] = []
-            self.merges: list[str] = []
+            self.history: list[dict[str, Any]] = []
+            self.writes: list[str] = []
 
-        def acquire(self) -> _Db:
-            """Pool acquire: the fake itself."""
-            return self
+        async def execute(self, sql: str, *a: Any) -> int:
+            """Applies the upsert (which stores the env_name it was given, on a match too) or the delete."""
+            self.writes.append(sql)
+            key = tuple(str(x).lower() for x in a[:3])
+            if sql == set_sql:
+                self.rows[key] = (a[2], a[3], a[4], a[5])
+            elif sql.startswith("DELETE FROM dbo.repo_config_secrets"):
+                self.rows.pop(key, None)
+            else:
+                raise AssertionError(f"unexpected statement: {sql}")
+            return 1
 
-        async def __aenter__(self) -> _Db:
-            """Async context entry: the fake itself."""
-            return self
+        async def fetch_val(self, sql: str, *a: Any) -> Any:
+            """_is_set's probe: 1 when the row exists, else None."""
+            return 1 if tuple(str(x).lower() for x in a[:3]) in self.rows else None
 
-        async def __aexit__(self, *exc: object) -> None:
-            """Async context exit: nothing to release."""
-            return None
+        async def fetch_all(self, sql: str, *a: Any) -> list[dict[str, Any]]:
+            """The repo's rows: names only, or names with their sealed values."""
+            mine = [v for k, v in self.rows.items() if k[:2] == (a[0].lower(), a[1].lower())]
+            if "ciphertext" in sql:
+                return [{"env_name": n, "ciphertext": b, "key_id": k} for n, b, k, _ in mine]
+            return [{"env_name": n} for n, *_ in mine]
 
-        def cursor(self) -> _Cur:
-            """A new fake cursor on this database."""
-            return _Cur(self)
+        async def append_history(self, owner: str, repo: str, **row: Any) -> None:
+            """repo_auth_settings.append_history's stand-in: records the row."""
+            self.history.append(row)
+
+    @contextlib.contextmanager
+    def faked() -> Iterator[None]:
+        """Stands `db` in for the database."""
+        with patch.multiple(pool, execute=db.execute, fetch_val=db.fetch_val, fetch_all=db.fetch_all), \
+                patch.object(repo_auth_settings, "append_history", db.append_history):
+            yield
 
     def _key(b: int) -> str:
         """A urlsafe-base64 32-byte key made of byte `b`."""
@@ -386,8 +322,7 @@ def _demo() -> None:
         return False
 
     db = _Db()
-    pool = patch.object(session_store, "_get_pool", AsyncMock(return_value=db))
-    with pool, patch.dict(os.environ, {"AIDW_CONFIG_SECRET_KEY": _key(1)}):
+    with faked(), patch.dict(os.environ, {"AIDW_CONFIG_SECRET_KEY": _key(1)}):
         blob = encrypt("s3cret-value", aad="o/r/STRIPE_API_KEY")
         assert decrypt(blob, aad="o/r/STRIPE_API_KEY") == "s3cret-value"
         assert encrypt("s3cret-value", aad="o/r/STRIPE_API_KEY") != blob, "random nonce per call"
@@ -396,8 +331,9 @@ def _demo() -> None:
         asyncio.run(set_secret("o", "r", "STRIPE_API_KEY", "s3cret-value", set_by="ada"))
         asyncio.run(set_secret("o", "r", "DB_PASSWORD", "hunter2hunter2", set_by="ada"))
         assert len(db.history) == 2
-        assert b"s3cret" not in repr(db.history).encode() and "hunter2" not in repr(db.history), db.history
-        assert db.history[0][3] == "config" and '"set": false' in db.history[0][4] and '"set": true' in db.history[0][5], db.history[0]
+        assert "s3cret" not in repr(db.history) and "hunter2" not in repr(db.history), db.history
+        assert db.history[0] == {"changed_by": "ada", "section": "config", "before": {"name": "STRIPE_API_KEY", "set": False},
+                                 "after": {"name": "STRIPE_API_KEY", "set": True}}, db.history[0]
 
         me = sys.modules[__name__]
         with patch.object(me, "decrypt", side_effect=AssertionError("names must not decrypt")):
@@ -410,9 +346,9 @@ def _demo() -> None:
 
         asyncio.run(clear_secret("o", "r", "DB_PASSWORD", set_by="ada"))
         assert asyncio.run(secret_names_set("o", "r")) == {"STRIPE_API_KEY"}
-        assert '"set": false' in db.history[-1][5] and "hunter2" not in repr(db.history)
-        # The upsert holds its range lock: two first sets of one name can't both take NOT MATCHED.
-        assert db.merges and all(m.startswith("MERGE dbo.repo_config_secrets WITH (HOLDLOCK) AS target") for m in db.merges), db.merges
+        assert db.history[-1]["after"] == {"name": "DB_PASSWORD", "set": False} and "hunter2" not in repr(db.history)
+        # The write is the race-free upsert: two first sets of one name can't both insert.
+        assert set_sql in db.writes, db.writes
 
         # The tables match owner/repo case-insensitively, so the AAD does too: sealed as Org/Repo,
         # read back as org/repo, it still decrypts (a differently-cased caller never reads blank).
@@ -433,7 +369,7 @@ def _demo() -> None:
 
     # A deployment without the key, and a repo with no secrets: nothing to decrypt, so no key is
     # needed -- {} without raising. With a row present, the missing key still raises.
-    with pool, patch.dict(os.environ, {}):
+    with faked(), patch.dict(os.environ, {}):
         os.environ.pop("AIDW_CONFIG_SECRET_KEY", None)
         assert asyncio.run(load_secrets("o", "no-secrets-here", thread_id="t-none")) == {}
         assert _raises(ConfigSecretsUnavailable, asyncio.run, load_secrets("o", "r", thread_id="t-none"))
@@ -452,7 +388,7 @@ def _demo() -> None:
 
     cap = _Cap()
     logger.addHandler(cap)
-    with pool, patch.dict(os.environ, {"AIDW_CONFIG_SECRET_KEY": _key(2)}):
+    with faked(), patch.dict(os.environ, {"AIDW_CONFIG_SECRET_KEY": _key(2)}):
         assert asyncio.run(load_secrets("o", "r", thread_id="t2")) == {}
         assert redaction.secrets_for("t2") == frozenset()
     assert cap.lines and any("STRIPE_API_KEY" in ln for ln in cap.lines), cap.lines
@@ -464,7 +400,7 @@ def _demo() -> None:
         # missing_key / malformed key -> ConfigSecretsUnavailable, nothing stored.
         n = len(db.rows)
         for env in ({}, {"AIDW_CONFIG_SECRET_KEY": "not-a-key"}, {"AIDW_CONFIG_SECRET_KEY": _key(1)[:-4]}):
-            with pool, patch.dict(os.environ, env):
+            with faked(), patch.dict(os.environ, env):
                 if not env:
                     os.environ.pop("AIDW_CONFIG_SECRET_KEY", None)
                 assert _raises(ConfigSecretsUnavailable, key_id)
@@ -473,113 +409,93 @@ def _demo() -> None:
         assert len(db.rows) == n
 
         # rekey: re-seals every row from key 1 to key 2 in both tables; refuses while an agent holds the
-        # running lock, and aborts (nothing changed) on a row under neither key. A fake sync connection.
+        # running lock, and aborts (nothing changed) on a row under neither key. Fake pool.hold_lock / sync_tx.
         k1, k2 = base64.urlsafe_b64decode(_key(1)), base64.urlsafe_b64decode(_key(2))
 
-        class _SyncCur:
-            """Fake synchronous cursor for the rekey path: answers the app lock, the row reads and the updates from
-        the fake connection."""
-            result: Any
-
-            def __init__(self, conn: _SyncConn) -> None:
-                """Starts with no result."""
-                self.conn = conn
-                self.result = []
-
-            def execute(self, sql: str, *a: Any) -> _SyncCur:
-                """Answers sp_getapplock with the connection's lock status, the row selects with its tables, and
-            applies updates to them."""
-                c = self.conn
-                if "sp_getapplock" in sql:
-                    self.result = [(c.lock_status,)]
-                elif sql.startswith("SELECT") and "repo_config_secrets" in sql:
-                    self.result = [(o, r, e, b, k) for (o, r, e), (b, k) in c.cfg.items()]
-                elif sql.startswith("SELECT"):
-                    self.result = [(s, nm, b, k) for (s, nm), (b, k) in c.plat.items()]
-                elif "UPDATE dbo.repo_config_secrets" in sql:
-                    c.cfg[tuple(a[2:5])] = (a[0], a[1])
-                elif "UPDATE dbo.platform_secrets" in sql:
-                    c.plat[tuple(a[2:4])] = (a[0], a[1])
-                return self
-
-            def fetchone(self) -> Any:
-                """The first result row."""
-                return self.result[0]
-
-            def fetchall(self) -> Any:
-                """Every result row."""
-                return self.result
-
-        class _SyncConn:
-            """Fake pyodbc connection for rekey: a lock status, one sealed repo secret and one platform secret, and
-        commit/rollback/close flags."""
-            def __init__(self, lock_status: int) -> None:
-                """Seeds the lock status and the two sealed rows under the old key."""
-                self.lock_status, self.autocommit, self.committed, self.closed, self.rolled_back = lock_status, True, False, False, False
+        class _Tables:
+            """Fake sync transaction for rekey: one sealed repo secret and one platform secret, put back on a
+            rollback, and commit/rollback flags."""
+            def __init__(self) -> None:
+                """Seeds the two sealed rows under the old key."""
+                self.committed = self.rolled_back = False
                 self.cfg = {("O", "R", "API_KEY"): (encrypt("v1", aad="o/r/API_KEY", key=k1), key_id(k1))}
                 self.plat = {("org", "org-provider-credential"): (encrypt("sk-x", aad="org/org-provider-credential", key=k1), key_id(k1))}
 
-            def cursor(self) -> _SyncCur:
-                """A new fake cursor on this connection."""
-                return _SyncCur(self)
+            def fetch_all(self, sql: str, *a: Any) -> list[dict[str, Any]]:
+                """One table's rows, keyed by column name."""
+                if "repo_config_secrets" in sql:
+                    return [{"owner": o, "repo": r, "env_name": e, "ciphertext": b, "key_id": k} for (o, r, e), (b, k) in self.cfg.items()]
+                return [{"scope": s, "name": nm, "ciphertext": b, "key_id": k} for (s, nm), (b, k) in self.plat.items()]
 
-            def commit(self) -> None:
-                """Marks the transaction committed."""
+            def execute(self, sql: str, *a: Any) -> int:
+                """Applies one re-seal UPDATE (ciphertext, key_id, then the row's key)."""
+                (self.cfg if "UPDATE dbo.repo_config_secrets" in sql else self.plat)[tuple(a[2:])] = (a[0], a[1])
+                return 1
+
+            @contextlib.contextmanager
+            def tx(self, *, as_owner: bool = False) -> Iterator[_Tables]:
+                """pool.sync_tx's stand-in: commits on a clean exit, puts the rows back on an exception."""
+                cfg, plat = dict(self.cfg), dict(self.plat)
+                try:
+                    yield self
+                except BaseException:
+                    self.cfg, self.plat, self.rolled_back = cfg, plat, True
+                    raise
                 self.committed = True
 
-            def rollback(self) -> None:
-                """Marks the transaction rolled back."""
-                self.committed, self.rolled_back = False, True
+        class _Lock:
+            """Fake pool.Lock: alive or not, and whether it was released."""
+            def __init__(self, alive: bool = True) -> None:
+                """A held lock whose session is `alive`."""
+                self.is_alive, self.released = alive, False
 
-            def close(self) -> None:
-                """Marks the connection closed."""
-                self.closed = True
+            def alive(self) -> bool:
+                """Whether its session still answers."""
+                return self.is_alive
 
-        from . import db as _db
-        busy = _SyncConn(lock_status=-1)
-        with patch.object(_db, "connect", return_value=busy):
+            def release(self) -> None:
+                """Marks it released."""
+                self.released = True
+
+        busy, refused = _Tables(), MagicMock(return_value=None)
+        with patch.object(pool, "hold_lock", refused), patch.object(pool, "sync_tx", busy.tx):
             assert rekey(_key(1), _key(2)) == 2, "rekey must refuse while the running lock is held"
-        assert not busy.committed and busy.cfg[("O", "R", "API_KEY")][1] == key_id(k1) and busy.closed
-        free = _SyncConn(lock_status=0)
-        with patch.object(_db, "connect", return_value=free):
+        refused.assert_called_once_with(RUNNING_LOCK, shared=False, wait_seconds=0)
+        assert not busy.committed and busy.cfg[("O", "R", "API_KEY")][1] == key_id(k1)
+        free, lock = _Tables(), _Lock()
+        with patch.object(pool, "hold_lock", return_value=lock), patch.object(pool, "sync_tx", free.tx):
             assert rekey(_key(1), _key(2)) == 0
-        assert free.committed and {v[1] for v in (*free.cfg.values(), *free.plat.values())} == {key_id(k2)}
+        assert free.committed and lock.released and {v[1] for v in (*free.cfg.values(), *free.plat.values())} == {key_id(k2)}
         assert decrypt(free.plat[("org", "org-provider-credential")][0], aad="org/org-provider-credential", key=k2) == "sk-x"
         assert decrypt(free.cfg[("O", "R", "API_KEY")][0], aad="o/r/API_KEY", key=k2) == "v1"
-        mixed = _SyncConn(lock_status=0)
+        mixed, lock = _Tables(), _Lock()
         mixed.plat[("org", "x")] = (b"junk", "ffffffffffffffff")
-        with patch.object(_db, "connect", return_value=mixed):
+        with patch.object(pool, "hold_lock", return_value=lock), patch.object(pool, "sync_tx", mixed.tx):
             assert rekey(_key(1), _key(2)) == 2, "a row under neither key aborts the run"
-        assert not mixed.committed and mixed.rolled_back, "the partial run must roll back"
+        assert not mixed.committed and mixed.rolled_back and lock.released, "the partial run must roll back"
+        assert mixed.cfg[("O", "R", "API_KEY")][1] == key_id(k1), "the row resealed before the abort is put back"
         # hold_running_lock refuses to start while a rekey holds the lock exclusively.
         me = sys.modules[__name__]
-        with patch.object(_db, "connect", return_value=_SyncConn(lock_status=-1)), patch.object(me, "_running_conn", None):
+        with patch.object(pool, "hold_lock", return_value=None), patch.object(me, "_running_lock", None):
             assert _raises(RuntimeError, hold_running_lock)
-        with patch.object(_db, "connect", return_value=_SyncConn(lock_status=0)), patch.object(me, "_running_conn", None):
+        taken = MagicMock(return_value=_Lock())
+        with patch.object(pool, "hold_lock", taken), patch.object(me, "_running_lock", None):
             hold_running_lock()
-            assert me._running_conn is not None
+            assert me._running_lock is taken.return_value
+        taken.assert_called_once_with(RUNNING_LOCK, shared=True, wait_seconds=10)
+        # A database not up yet: the process starts anyway, without the lock.
+        with patch.object(pool, "hold_lock", side_effect=OSError("08001 unreachable")), patch.object(me, "_running_lock", None):
+            hold_running_lock()
+            assert me._running_lock is None
         # A held lock whose session died (the database restarted) is taken again; a live one is kept.
-
-        class _DeadConn:
-            """Fake connection whose cursor fails as a dropped link does."""
-            closed = False
-
-            def cursor(self) -> Any:
-                """Fails with a communication-link error."""
-                raise OSError("08S01 communication link failure")
-
-            def close(self) -> None:
-                """Marks the connection closed."""
-                self.closed = True
-
-        dead, fresh = _DeadConn(), _SyncConn(lock_status=0)
-        with patch.object(_db, "connect", return_value=fresh), patch.object(me, "_running_conn", dead):
+        dead, fresh = _Lock(alive=False), _Lock()
+        with patch.object(pool, "hold_lock", return_value=fresh), patch.object(me, "_running_lock", dead):
             hold_running_lock()
-            assert me._running_conn is fresh and dead.closed
-        with patch.object(_db, "connect", side_effect=AssertionError("a live lock is not taken again")), \
-                patch.object(me, "_running_conn", fresh):
+            assert me._running_lock is fresh and dead.released
+        with patch.object(pool, "hold_lock", side_effect=AssertionError("a live lock is not taken again")), \
+                patch.object(me, "_running_lock", fresh):
             hold_running_lock()
-            assert me._running_conn is fresh
+            assert me._running_lock is fresh
         print("config_secrets self-check: ok")
     _demo_part2()
 

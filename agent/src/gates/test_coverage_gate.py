@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import contextlib
 import json
 import logging
 import math
@@ -1735,8 +1736,8 @@ def _line_roles(lines: list[str]) -> list[str]:
 
 
 def _semgrep_command(files: list[str]) -> str:
-    """The image's own semgrep (root-owned, by absolute path; verify mode's PATH holds only root-owned
-    dirs anyway) with the bypass pack alone, under a fresh HOME of its own (semgrep writes ~/.semgrep)."""
+    """The scan box's semgrep, by absolute path, with the bypass pack alone (the agent's own copy, which every
+    box carries), under a fresh HOME of its own (semgrep writes ~/.semgrep)."""
     from .. import repo_scan
 
     return (
@@ -1750,16 +1751,8 @@ def _semgrep_command(files: list[str]) -> str:
 async def _auth_change_listing(exec_: Any, stderr: Any, q: str) -> tuple[dict[str, Any], str | None]:
     """The lines this run added or changed since the start commit (untracked files whole, as None).
     Returns (added, an infra detail or None)."""
-    from .. import repo_scan
-
-    listing = await exec_(
-        f"test -f {shlex.quote(repo_scan.BYPASS_RULES_FILE)} || {{ echo {shlex.quote('#no-rules')}; exit 1; }}; "
-        f"echo {shlex.quote('#rules')} && {_change_listing_command(q)}",
-        "platform",
-    )
+    listing = await exec_(f"echo {shlex.quote('#rules')} && {_change_listing_command(q)}", "platform")
     out = (listing.stdout or "").split("\n")  # as in added_lines: a \f in an added line is not a line break
-    if out[:1] == ["#no-rules"]:
-        return {}, "the bypass rules file is missing: this sandbox image predates the agent: rebuild it"
     if out[:1] != ["#rules"]:
         return {}, f"the change listing did not run (exit {listing.returncode}): {stderr(listing)}"
     if "#untracked" not in out or not listing.ok:
@@ -1808,6 +1801,31 @@ async def _semgrep_bypass_problems(
             if (lines := added[path]) is None or any(n in lines for n in range(start, end + 1)):
                 problems.append(f"{path}:{start}: {message}")
     return problems, None
+
+
+async def _semgrep_in_box(
+    provider: SandboxProvider, thread_id: str, stderr: Any, scanned: list[str], added: dict[str, Any],
+) -> tuple[list[str], str | None]:
+    """_semgrep_bypass_problems in one scan box on a snapshot of the live tree (sandbox/scan_box.py: the
+    workspace ships no scanner). Nothing to scan opens no box; a box that cannot start is infra."""
+    from ..sandbox import scan_box
+
+    if not scanned:
+        return [], None
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            box = await stack.enter_async_context(scan_box.open_box(
+                provider, thread_id, source="live",
+                lifetime_seconds=int(config.REPO_SCAN_TOOL_TIMEOUT_SECONDS) * (len(_pack(scanned, _semgrep_command)) + 2),
+            ))
+        except Exception as exc:  # noqa: BLE001 -- infra, never a crash of the gate
+            return [], f"the scan box did not start: {exc}"
+
+        async def _exec(command: str, _runs_as: str) -> ExecResult:
+            """Runs one command in the box under the live repo-scan timeout."""
+            return await box.exec_in_sandbox(thread_id, command, runs_as="box", timeout_seconds=config.REPO_SCAN_TOOL_TIMEOUT_SECONDS)
+
+        return await _semgrep_bypass_problems(_exec, stderr, scanned, added)
 
 
 async def _changed_role_texts(
@@ -1889,9 +1907,9 @@ async def _check_auth_static(
     (A7, A52: such a role is only noted). A pre-existing bypass line never blocks here; exit criterion
     1 grades it against the baseline. Every exec is bounded by the live repo-scan timeout (C-7) and
     never on the agent's PATH: platform git (the pinned git dir) lists the change and greps the start
-    commit; semgrep and the role grep read the agent's files, so they run as `agent:verify` (R5) --
-    root-owned binaries, and an agent-chosen file name never meets a platform refusal. None = passed
-    or skipped; else (feedback, report)."""
+    commit; the role grep reads the agent's files, so it runs as `agent:verify` (R5) -- a root-owned
+    binary, and an agent-chosen file name never meets a platform refusal; semgrep reads a snapshot of
+    them in a scan box (_semgrep_in_box). None = passed or skipped; else (feedback, report)."""
     from ..graph import get_app_auth
 
     base = (state or {}).get("run_baseline_commit")
@@ -1931,7 +1949,7 @@ async def _check_auth_static(
         return _infra(infra_detail)
     globs, scanned = _bypass_scan_targets(added)
 
-    problems, infra_detail = await _semgrep_bypass_problems(_exec, _stderr, scanned, added)
+    problems, infra_detail = await _semgrep_in_box(provider, thread_id, _stderr, scanned, added)
     if infra_detail is not None:
         return _infra(infra_detail)
 
@@ -3454,9 +3472,11 @@ def _demo_auth_static() -> None:  # pragma: no cover
     """code.auth_static (Phase 2 P1): added_lines, the scanned set, batching, the live timeout,
     roles against the catalog and the start commit (A7/A52), and the three infra outcomes."""
     import asyncio
+    from types import SimpleNamespace
     from unittest.mock import patch
 
     from .. import config_inventory, repo_scan
+    from ..sandbox import scan_box
     from ..sandbox.provider import ExecResult, sandbox_command
 
     def _s_added_lines() -> None:
@@ -3522,14 +3542,16 @@ def _demo_auth_static() -> None:  # pragma: no cover
             """Seeds the listing, semgrep hits or answer, the start-commit grep and the touched-file grep."""
             self.listing, self.hits, self.start, self.semgrep, self.touched = listing, hits, start, semgrep, touched
             self.calls: list[tuple[str, Any, Any]] = []
+            self.boxes: list[Any] = []  # the source of each scan box opened
 
         async def exec_in_sandbox(self, _t: str, command: str, *, timeout_seconds: Any = None,
                                   runs_as: Any = None, **_kw: object) -> ExecResult:
             """Classifies and records each command, then answers it from the seeded results by its shape; an
             unexpected command fails."""
-            sandbox_command(command, runs_as=runs_as)  # classified, and past R2's refusals
+            if runs_as != "box":
+                sandbox_command(command, runs_as=runs_as)  # classified, and past R2's refusals
             self.calls.append((command, timeout_seconds, runs_as))
-            if command.startswith("test -f "):
+            if command.startswith("echo '#rules' && "):
                 return self.listing
             if _SEMGREP in command:
                 if self.semgrep is not None:
@@ -3551,7 +3573,19 @@ def _demo_auth_static() -> None:  # pragma: no cover
 
         def grep_cmds(self) -> list[str]:
             """The plain grep commands run so far (not semgrep, not the listing probe)."""
-            return [c for c, _, _ in self.calls if "grep " in c and "semgrep" not in c and not c.startswith("test -f ")]
+            return [c for c, _, _ in self.calls if "grep " in c and "semgrep" not in c and not c.startswith("echo '#rules'")]
+
+    @contextlib.asynccontextmanager
+    async def _open_box(provider: Any, _thread_id: str, *, source: Any, lifetime_seconds: int) -> Any:
+        """Stub for scan_box.open_box: records the box's source; its execs reach the fake as runs_as "box"."""
+        assert lifetime_seconds > 0, lifetime_seconds
+        provider.boxes.append(source)
+
+        async def _exec(thread_id: str, command: str, **kw: Any) -> ExecResult:
+            """The box's exec: the fake provider's, marked as the box's."""
+            return await provider.exec_in_sandbox(thread_id, command, **{**kw, "runs_as": "box"})
+
+        yield SimpleNamespace(exec_in_sandbox=_exec)
 
     base0 = "0123456789abcdef" * 2 + "01234567"  # a full commit id; anything else is infra (fix round 1)
 
@@ -3571,18 +3605,22 @@ def _demo_auth_static() -> None:  # pragma: no cover
             *(f"+{a}" for a in added),
         ])
 
-    def _run(prov: _Prov, state: Mapping[str, Any] | None) -> tuple[Any, str, str]:
-        """Runs the sign-in bypass check and returns its outcome, row status and detail."""
+    def _run(prov: _Prov, state: Mapping[str, Any] | None, box: Any = None) -> tuple[Any, str, str]:
+        """Runs the sign-in bypass check (scan boxes from `box`, else _open_box) and returns its outcome, row
+        status and detail."""
         log = CheckLog(VERIFY_GATE_ID, VERIFY_CHECKS, strict=True)
-        out = asyncio.run(_check_auth_static(prov, "t", state, log=log))  # type: ignore[arg-type]
+        with patch.object(scan_box, "open_box", box or _open_box):
+            out = asyncio.run(_check_auth_static(prov, "t", state, log=log))  # type: ignore[arg-type]
         rows = log.results()
         assert [r.id for r in rows] == ["code.auth_static"], rows
         for cmd, timeout, runs_as in prov.calls:
-            # Platform git lists the change and greps the start commit; the agent's files are read as
-            # agent:verify (R5) -- never the agent's PATH either way.
-            reads = _SEMGREP in cmd or cmd.startswith("grep ")
-            assert runs_as == ("agent:verify" if reads else "platform"), (cmd, runs_as)
+            # Platform git lists the change and greps the start commit; the role grep reads the agent's files
+            # as agent:verify (R5), semgrep a snapshot of them in a scan box -- never the agent's PATH.
+            want = "box" if _SEMGREP in cmd else "agent:verify" if cmd.startswith("grep ") else "platform"
+            assert runs_as == want, (cmd, runs_as)
             assert timeout == config.REPO_SCAN_TOOL_TIMEOUT_SECONDS, (cmd, timeout)
+        # One box per check, on the live tree, and only when there is something to scan.
+        assert prov.boxes == (["live"] if prov.semgrep_cmds() else []), (prov.boxes, prov.calls)
         return out, rows[0].status, rows[0].detail or ""
 
     admin = [{"value": "Admin", "display_name": "Admin", "description": ""}]
@@ -3616,7 +3654,6 @@ def _demo_auth_static() -> None:  # pragma: no cover
         assert f"- {superadmin}" in feedback and "test file or test project" in feedback, feedback
         listing_cmd = prov.calls[0][0]
         assert listing_cmd.startswith(
-            "test -f /opt/aidw/semgrep-rules/aidw-platform/auth-bypass.yaml || { echo '#no-rules'; exit 1; }; "
             f"echo '#rules' && GIT_NO_REPLACE_OBJECTS=1 git --attr-source={base0} -c core.attributesFile=/dev/null "
         ), listing_cmd
         for part in (f" {base0} -- && echo '#untracked' && ", "--no-ext-diff", "--no-textconv", "-c core.fsmonitor=false",
@@ -3754,24 +3791,34 @@ def _demo_auth_static() -> None:  # pragma: no cover
     _s_scanned_set()
 
     def _s_infra_outcomes() -> None:
-        """Self-check: the three infrastructure outcomes, told apart by the listing markers, none of which runs
-        semgrep."""
-        # Three infra outcomes, told apart by the markers (A19/O-12, A55); none runs semgrep.
-        for listing, want, unwanted in (
-            (ExecResult(1, "#no-rules\n", ""), "this sandbox image predates the agent: rebuild it", None),
+        """Self-check: the listing's infrastructure outcomes, told apart by its markers, none of which runs
+        semgrep; a scan box that cannot start is infra too."""
+        # The listing's infra outcomes, told apart by the markers (A19/O-12, A55); none runs semgrep.
+        for listing, want in (
             (ExecResult(128, "#rules\n", "fatal: bad object start0\n"),
-             "the change listing failed (exit 128): fatal: bad object start0", "predates"),
-            (ExecResult(124, "", "timed out"), "the change listing did not run (exit 124): timed out", "predates"),
-            (ExecResult(1, "", ""), "the change listing did not run (exit 1)", "predates"),
+             "the change listing failed (exit 128): fatal: bad object start0"),
+            (ExecResult(124, "", "timed out"), "the change listing did not run (exit 124): timed out"),
+            (ExecResult(1, "", ""), "the change listing did not run (exit 1)"),
             # both markers, but ls-files failed after the second: the untracked list may be partial
-            (ExecResult(1, "#rules\n#untracked\n", "fatal: ls-files"), "the change listing failed (exit 1): fatal: ls-files",
-             "predates"),
+            (ExecResult(1, "#rules\n#untracked\n", "fatal: ls-files"), "the change listing failed (exit 1): fatal: ls-files"),
         ):
             prov = _Prov(listing)
             out, status, detail = _run(prov, _state("enforce", admin))
             assert status == "infra" and out is not None and out[1] == {"infra_error": "auth_static_unavailable"}, out
-            assert want in detail and (unwanted is None or unwanted not in detail), (want, detail)
+            assert want in detail, (want, detail)
             assert len(prov.calls) == 1, prov.calls
+
+        @contextlib.asynccontextmanager
+        async def _no_box(*_a: Any, **_k: Any) -> Any:
+            """Stub for scan_box.open_box on a host where the box cannot start."""
+            raise RuntimeError("scan box: starting the scan box failed (exit 125): no such image")
+            yield  # pragma: no cover -- an async generator, never reached
+
+        prov = _Prov(_listing(roles_diff))
+        out, status, detail = _run(prov, _state("enforce", admin), box=_no_box)
+        assert status == "infra" and out is not None and out[1] == {"infra_error": "auth_static_unavailable"}, out
+        assert "the scan box did not start: scan box: starting the scan box failed" in detail, detail
+        assert not prov.semgrep_cmds() and not prov.grep_cmds(), prov.calls
 
         # No start commit to diff against: skipped, no exec.
         for state in (None, {"app_auth": {"posture": "enforce"}}):

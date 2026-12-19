@@ -8,7 +8,7 @@ run on the same session id must not have one finishing clear the other's active 
 
 # ponytail: process-local refcount, single-instance only -- needs a shared store (Redis/DB row)
 if this ever runs multi-worker; not needed today (main.py's _serve runs one uvicorn worker), same
-caveat registry.py and checkpoint.py's AsyncSqliteSaver already carry.
+caveat registry.py already carries.
 
 run_headless.py drives the identical graph.py code in a wholly separate OS process, so the
 in-memory _counts dict above is invisible to it -- incr()/decr() from that process would just
@@ -57,7 +57,7 @@ from typing import Any, AsyncIterator, Callable
 
 from ag_ui.core import EventType
 
-from . import config, run_lock
+from . import config, run_lock, scratch
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +82,7 @@ _subscribers: dict[str, list["asyncio.Queue[Any]"]] = {}
 # holder exits; the touch thread may swap the file and seniority for junior ones (_beat).
 _beating: dict[str, list[Any]] = {}
 
-_HEARTBEAT_DIR = Path(__file__).resolve().parents[1] / "data" / "run_active"
+_HEARTBEAT_DIR = scratch.scratch_dir() / "run_active"
 _BEAT_INTERVAL = 8  # seconds between touches
 # A session id names a file in _HEARTBEAT_DIR and a glob there, so only these characters ever reach
 # either (CodeQL py/path-injection): no separator, no `..`, no glob syntax, no `.` (the name's own
@@ -360,8 +360,8 @@ async def cancel_all_tasks() -> list[str]:
     """Called once, from main.py's _lifespan shutdown, BEFORE closing the checkpointer connection.
     After this fix, background graph tasks are orphaned from any HTTP request, so uvicorn's normal
     graceful-shutdown drain (which only waits for in-flight requests) no longer covers them -- left
-    unhandled, a task could still be writing a checkpoint the instant the SQLite connection
-    underneath it closes. return_exceptions=True: a task's own CancelledError (or any other
+    unhandled, a task could still be writing a checkpoint the instant the saver's connections
+    underneath it close. return_exceptions=True: a task's own CancelledError (or any other
     exception surfacing at cancellation) must not block the other tasks from being awaited too.
 
     Returns the session ids it cancelled: cancelling ends only the asyncio side, so main.py then

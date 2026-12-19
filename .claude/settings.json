@@ -10,6 +10,11 @@
           },
           {
             "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/scripts/check-db-portability.mjs\" --hook",
+            "timeout": 60
+          },
+          {
+            "type": "command",
             "command": "node \"$CLAUDE_PROJECT_DIR/scripts/check-design-system.mjs\" --hook",
             "timeout": 60
           }

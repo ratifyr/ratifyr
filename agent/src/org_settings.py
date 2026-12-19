@@ -1,5 +1,5 @@
-"""Org-wide active coding-agent provider + a pointer to its credential (SQL Server,
-agent/db/migrations/0003_create_org_settings.sql) -- the DB-backed store an org admin's Settings
+"""Org-wide active coding-agent provider + a pointer to its credential (dbo.org_settings,
+agent/db/migrations/postgres/0001_baseline.sql) -- the DB-backed store an org admin's Settings
 UI (Part 4) reads from and writes to, so the active provider (Claude Code or GitHub Copilot) can
 change without a redeploy.
 
@@ -11,10 +11,8 @@ No caching here: Task 3's get_provider() owns the TTL cache in front of get_org_
 module is the plain DB access layer underneath it, the same division sandbox_env.py's mapping-table
 functions have relative to their own callers.
 
-Self-check is offline only (no live DB in this environment, same limitation as every other
-DB-touching module's own self-check on this branch) -- it exercises the dataclass, not SQL. The
-real MERGE/SELECT statements are verified by Part 4's own final verification task, against a real
-DB, the same way Part 1's Task 12 verified its own work against a real container.
+Self-check is offline only -- it exercises the dataclass, not SQL. The real statements are pinned on a
+live database by tests/test_db_contract.py (the `db` CI job).
 """
 
 from __future__ import annotations
@@ -22,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from . import session_store, sql_exec
+from .db import dialect, pool
 
 
 @dataclass(frozen=True)
@@ -62,78 +60,49 @@ async def get_org_settings() -> OrgSettings | None:
     """None before the single row is ever written -- e.g. a fresh deployment whose admin hasn't
     visited the Settings UI yet, still running whatever AGENT_PROVIDER the container's own env
     sets (Task 3's get_provider() is where that fallback actually happens, not here)."""
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package; one shared aioodbc pool, not a second one
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "SELECT provider, credential_secret_name, updated_at, updated_by, "
-            "last_validation_ok, last_validated_at, support_repo, design_md, "
-            "gitleaks_extra_stopwords, gitleaks_extra_allow_paths FROM dbo.org_settings WHERE id = 1"
-        )
-        row = await cur.fetchone()
-        if row is None:
-            return None
-        return OrgSettings(
-            provider=row[0], credential_secret_name=row[1], updated_at=row[2], updated_by=row[3],
-            last_validation_ok=row[4], last_validated_at=row[5],
-            support_repo=row[6], design_md=row[7],
-            gitleaks_extra_stopwords=row[8], gitleaks_extra_allow_paths=row[9],
-        )
+    row = await pool.fetch_one(
+        "SELECT provider, credential_secret_name, updated_at, updated_by, "
+        "last_validation_ok, last_validated_at, support_repo, design_md, "
+        "gitleaks_extra_stopwords, gitleaks_extra_allow_paths FROM dbo.org_settings WHERE id = 1"
+    )
+    return OrgSettings(**row) if row is not None else None
 
 
-async def set_org_settings(provider: str, credential_secret_name: str | None, updated_by: str) -> None:
-    """MERGE upsert against the single fixed row (id=1), mirroring the per-repo upserts' exact
-    shape -- the only difference is the key being a constant rather than caller-supplied columns,
-    since this table has no natural key beyond "the one row"."""
-    await sql_exec.execute(
-        """
-        MERGE dbo.org_settings AS target
-        USING (SELECT 1 AS id) AS src
-          ON target.id = src.id
-        WHEN MATCHED THEN UPDATE SET provider = ?, credential_secret_name = ?, updated_by = ?, updated_at = SYSUTCDATETIME()
-        WHEN NOT MATCHED THEN INSERT (id, provider, credential_secret_name, updated_by) VALUES (1, ?, ?, ?);
-        """,
-        provider, credential_secret_name, updated_by,
-        provider, credential_secret_name, updated_by,
+async def _upsert(values: dict[str, object], *, invent_provider: str | None = None) -> None:
+    """Upserts the single fixed row (id=1) with `values` (column -> value), stamping updated_at. A row this has
+    to invent gets `invent_provider` as its provider (the writers of one unrelated pointer); without it, `values`
+    carry the provider."""
+    invented = {"provider": invent_provider} if invent_provider is not None else {}
+    await pool.execute(
+        dialect.upsert("dbo.org_settings", ["id"], list(values), set_now=["updated_at"], insert_only=list(invented)),
+        1, *values.values(), *invented.values(),
     )
 
 
+async def set_org_settings(provider: str, credential_secret_name: str | None, updated_by: str) -> None:
+    """Upsert against the single fixed row (id=1), mirroring the per-repo upserts' exact
+    shape -- the only difference is the key being a constant rather than caller-supplied columns,
+    since this table has no natural key beyond "the one row"."""
+    await _upsert({"provider": provider, "credential_secret_name": credential_secret_name, "updated_by": updated_by})
+
+
 async def set_support_repo(support_repo: str | None, updated_by: str, *, fallback_provider: str) -> None:
-    """Migration 0011's one writer. MERGE, not a bare UPDATE: requiring an existing row coupled
+    """Migration 0011's one writer. An upsert, not a bare UPDATE: requiring an existing row coupled
     this unrelated pointer to the provider/credential save, which on a fresh deployment demands the
     org credential store -- observed live 2026-08-30: the support repo could
     not be saved at all until an org vault existed. When the row must be invented, its provider is
     `fallback_provider` (the caller passes the same env fallback chat_model.get_provider() would
     use), so the DB row can never disagree with what a session would actually have run under."""
-    await sql_exec.execute(
-        """
-        MERGE dbo.org_settings AS target
-        USING (SELECT 1 AS id) AS src
-          ON target.id = src.id
-        WHEN MATCHED THEN UPDATE SET support_repo = ?, updated_by = ?, updated_at = SYSUTCDATETIME()
-        WHEN NOT MATCHED THEN INSERT (id, provider, support_repo, updated_by) VALUES (1, ?, ?, ?);
-        """,
-        support_repo, updated_by,
-        fallback_provider, support_repo, updated_by,
-    )
+    await _upsert({"support_repo": support_repo, "updated_by": updated_by}, invent_provider=fallback_provider)
 
 
 async def set_design_md(design_md: str | None, updated_by: str, *, fallback_provider: str) -> None:
-    """Migration 0017's one writer. Same MERGE-with-invented-row shape as set_support_repo (0011)
+    """Migration 0017's one writer. Same upsert-with-invented-row shape as set_support_repo (0011)
     and for the same reason: this pointer must be savable on a fresh deployment with no org vault
     and no row yet, and the invented row's provider must be `fallback_provider` (the caller's own
     env fallback) so it can never disagree with what a session would actually run under."""
     value = (design_md or "").strip() or None
-    await sql_exec.execute(
-        """
-        MERGE dbo.org_settings AS target
-        USING (SELECT 1 AS id) AS src
-          ON target.id = src.id
-        WHEN MATCHED THEN UPDATE SET design_md = ?, updated_by = ?, updated_at = SYSUTCDATETIME()
-        WHEN NOT MATCHED THEN INSERT (id, provider, design_md, updated_by) VALUES (1, ?, ?, ?);
-        """,
-        value, updated_by,
-        fallback_provider, value, updated_by,
-    )
+    await _upsert({"design_md": value, "updated_by": updated_by}, invent_provider=fallback_provider)
 
 
 class GitleaksAllowlistError(ValueError):
@@ -156,44 +125,49 @@ def _reject_literal_quote(value: str | None, field_name: str) -> None:
 async def set_gitleaks_allowlist(
     extra_stopwords: str | None, extra_allow_paths: str | None, updated_by: str, *, fallback_provider: str
 ) -> None:
-    """Migration 0019's one writer. Same MERGE-with-invented-row shape as set_design_md/
+    """Migration 0019's one writer. Same upsert-with-invented-row shape as set_design_md/
     set_support_repo, for the same reason: must be savable on a fresh deployment with no org vault
     and no row yet. Both fields saved together -- they're edited as one settings sub-section."""
     _reject_literal_quote(extra_stopwords, "Extra stopwords")
     _reject_literal_quote(extra_allow_paths, "Extra allow-paths")
     stopwords_value = (extra_stopwords or "").strip() or None
     allow_paths_value = (extra_allow_paths or "").strip() or None
-    await sql_exec.execute(
-        """
-        MERGE dbo.org_settings AS target
-        USING (SELECT 1 AS id) AS src
-          ON target.id = src.id
-        WHEN MATCHED THEN UPDATE SET gitleaks_extra_stopwords = ?, gitleaks_extra_allow_paths = ?, updated_by = ?, updated_at = SYSUTCDATETIME()
-        WHEN NOT MATCHED THEN INSERT (id, provider, gitleaks_extra_stopwords, gitleaks_extra_allow_paths, updated_by) VALUES (1, ?, ?, ?, ?);
-        """,
-        stopwords_value, allow_paths_value, updated_by,
-        fallback_provider, stopwords_value, allow_paths_value, updated_by,
-    )
+    await _upsert({"gitleaks_extra_stopwords": stopwords_value, "gitleaks_extra_allow_paths": allow_paths_value,
+                   "updated_by": updated_by}, invent_provider=fallback_provider)
 
 
 async def record_validation_result(ok: bool) -> None:
     """I-1's periodic re-probe write-back: a plain UPDATE, deliberately not routed through
-    set_org_settings's MERGE above -- this only ever runs against an already-existing row (there is
+    set_org_settings's upsert above -- this only ever runs against an already-existing row (there is
     nothing to (re)validate before some provider/credential has been saved at least once), and a
     bare UPDATE can't accidentally resurrect a deleted row or touch provider/credential_secret_name,
     which this call has no opinion on. Called from sessions_api._org_settings_
     response()'s staleness check, never from the PUT path -- see that function's own docstring."""
-    await sql_exec.execute(
-        "UPDATE dbo.org_settings SET last_validation_ok = ?, last_validated_at = SYSUTCDATETIME() WHERE id = 1",
-        ok,
+    await pool.execute(
+        f"UPDATE dbo.org_settings SET last_validation_ok = %s, last_validated_at = {dialect.now()} WHERE id = 1", ok,
     )
 
 
 def _demo() -> None:
-    """Offline self-check: `cd agent && uv run python -m src.org_settings`. No live DB in this
-    environment (see module docstring) -- exercises only the dataclass, the one piece of pure
-    logic in this module. The MERGE/SELECT SQL itself is verified by Part 4's final verification
-    task against a real DB (same as Part 1's Task 12 did against a real container)."""
+    """Offline self-check: `cd agent && uv run python -m src.org_settings`. No live DB -- exercises the
+    dataclass, the quote check and which columns each upsert writes. The SQL itself runs in
+    tests/test_db_contract.py."""
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+
+    # A pointer's writer invents the row with the fallback provider and never overwrites a stored one;
+    # set_org_settings writes the provider itself.
+    with patch.object(pool, "execute", AsyncMock()) as execute:
+        asyncio.run(set_support_repo("octo/support", "ada", fallback_provider="copilot"))
+        asyncio.run(set_org_settings("claude", None, "ada"))
+    (pointer_sql, *pointer_args), (org_sql, *org_args) = (c.args for c in execute.call_args_list)
+    assert pointer_sql == dialect.upsert("dbo.org_settings", ["id"], ["support_repo", "updated_by"],
+                                         set_now=["updated_at"], insert_only=["provider"]), pointer_sql
+    assert pointer_args == [1, "octo/support", "ada", "copilot"], pointer_args
+    assert org_sql == dialect.upsert("dbo.org_settings", ["id"], ["provider", "credential_secret_name", "updated_by"],
+                                     set_now=["updated_at"]), org_sql
+    assert org_args == [1, "claude", None, "ada"], org_args
+
     settings = OrgSettings(
         provider="claude",
         credential_secret_name="org-claude-api-key",
@@ -258,7 +232,7 @@ def _demo() -> None:
     )
     assert with_design_md.design_md is not None and "primary" in with_design_md.design_md, with_design_md
 
-    print("org_settings self-check: ok (dataclass only, no live DB in this environment)")
+    print("org_settings self-check: ok (offline, no live DB)")
 
 
 if __name__ == "__main__":  # pragma: no cover -- cd agent && uv run python -m src.org_settings

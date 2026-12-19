@@ -28,7 +28,8 @@ from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from typing import Any
 
-from . import config, session_store, zap_plan
+from . import config, zap_plan
+from .db import dialect, pool
 
 logger = logging.getLogger(__name__)
 
@@ -207,46 +208,31 @@ def loosens(old: dict[str, Any], new: dict[str, Any]) -> bool:
 
 async def get_settings(owner: str, repo: str) -> dict[str, Any]:
     """A repository's stored auth settings, normalised; the locked defaults when it has no row."""
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package; one shared aioodbc pool
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "SELECT auth_mode, anonymous_routes FROM dbo.repo_auth_settings WHERE owner = ? AND repo = ?",
-            owner, repo,
-        )
-        row = await cur.fetchone()
+    row = await pool.fetch_one(
+        "SELECT auth_mode, anonymous_routes FROM dbo.repo_auth_settings WHERE owner = %s AND repo = %s", owner, repo,
+    )
     if not row:
         return dict(DEFAULT_SETTINGS)
     routes: list[str] = []
-    if row[1]:
+    if row["anonymous_routes"]:
         try:
-            parsed = json.loads(row[1])
+            parsed = json.loads(row["anonymous_routes"])
             if isinstance(parsed, list):
                 routes = [str(r) for r in parsed]
         except json.JSONDecodeError:
             logger.warning("repo_auth_settings.anonymous_routes for %s/%s is not JSON; ignoring", owner, repo)
-    return normalize({"auth_mode": row[0], "anonymous_routes": routes})
+    return normalize({"auth_mode": row["auth_mode"], "anonymous_routes": routes})
 
 
 async def set_settings(owner: str, repo: str, settings: dict[str, Any], updated_by: str | None) -> None:
     """Stores a repository's normalised auth settings (insert or update, safe against two concurrent first
-    saves)."""
+    saves: dialect.upsert, R130)."""
     clean = normalize(settings)
-    # HOLDLOCK (R130): two first saves for a repo with no row would otherwise both take NOT MATCHED.
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            """
-            MERGE dbo.repo_auth_settings WITH (HOLDLOCK) AS target
-            USING (SELECT ? AS owner, ? AS repo) AS src
-              ON target.owner = src.owner AND target.repo = src.repo
-            WHEN MATCHED THEN UPDATE SET auth_mode = ?, anonymous_routes = ?, updated_by = ?, updated_at = SYSUTCDATETIME()
-            WHEN NOT MATCHED THEN INSERT (owner, repo, auth_mode, anonymous_routes, updated_by)
-              VALUES (?, ?, ?, ?, ?);
-            """,
-            owner, repo,
-            clean["auth_mode"], json.dumps(clean["anonymous_routes"]), updated_by,
-            owner, repo, clean["auth_mode"], json.dumps(clean["anonymous_routes"]), updated_by,
-        )
+    await pool.execute(
+        dialect.upsert("dbo.repo_auth_settings", ["owner", "repo"], ["auth_mode", "anonymous_routes", "updated_by"],
+                       set_now=["updated_at"]),
+        owner, repo, clean["auth_mode"], json.dumps(clean["anonymous_routes"]), updated_by,
+    )
 
 
 # ---- Phase 1: role catalog, detection, posture decision, acknowledgment, history (migration 0025)
@@ -277,15 +263,11 @@ DECISION_POSTURES = ("enforce", "preserve")
 # The JSON columns 0025 and 0030 added: the only names _get_json/_set_json will put into SQL.
 _JSON_COLUMNS = frozenset({"roles", "detected_auth", "posture_decision", "posture_ack", "zap_filters"})
 
-# The stored detection's write generation (R55, R115). access_policy.next_detected_auth starts `seq`
-# at 1, so _NO_SEQ stands for "no detection to compare with": no row, a NULL column, text that isn't
-# JSON, or a record without a seq. SQL Server reads it straight from the stored JSON, so a
-# compare-and-swap is one statement.
+# The stored detection's write generation (R55, R115), in its own column detected_auth_seq (0036), which
+# every writer of detected_auth writes with it (_detected_cas). access_policy.next_detected_auth starts
+# `seq` at 1, so _NO_SEQ stands for "no detection to compare with": no row, a NULL column, text that
+# isn't JSON, or a record without an integer seq. The SQL spells it COALESCE(detected_auth_seq, -1).
 _NO_SEQ = -1
-_STORED_SEQ_SQL = (
-    "ISNULL(CASE WHEN ISJSON(detected_auth) = 1 THEN TRY_CAST(JSON_VALUE(detected_auth, '$.seq') AS INT) END, "
-    f"{_NO_SEQ})"
-)
 
 
 def set_roles_for_thread(thread_id: str, roles: list[dict[str, Any]]) -> None:
@@ -419,11 +401,7 @@ async def _get_raw(owner: str, repo: str, column: str) -> str | None:
     interpolated into SQL)."""
     if column not in _JSON_COLUMNS:  # interpolated into SQL below: a closed set only
         raise ValueError(f"not a repo_auth_settings JSON column: {column!r}")
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(f"SELECT {column} FROM dbo.repo_auth_settings WHERE owner = ? AND repo = ?", owner, repo)
-        row = await cur.fetchone()
-    return row[0] if row else None
+    return await pool.fetch_val(f"SELECT {column} FROM dbo.repo_auth_settings WHERE owner = %s AND repo = %s", owner, repo)
 
 
 async def _get_json(owner: str, repo: str, column: str) -> Any:
@@ -434,41 +412,33 @@ async def _get_json(owner: str, repo: str, column: str) -> Any:
 async def _set_json(owner: str, repo: str, column: str, value: Any) -> None:
     """Upserts one JSON column. A new row takes the table defaults (auth_mode 'required', the same as
     DEFAULT_SETTINGS); updated_by/updated_at stay those of the last auth-mode/allowlist save -- who
-    changed what lives in repo_auth_settings_history. HOLDLOCK (R130): without it two first writes
-    for a repo with no row can both take NOT MATCHED, and one fails on the primary key."""
-    if column not in _JSON_COLUMNS:
-        raise ValueError(f"not a repo_auth_settings JSON column: {column!r}")
+    changed what lives in repo_auth_settings_history. dialect.upsert (R130): two first writes for a repo
+    with no row can't both insert. Never detected_auth, whose only writer is _detected_cas (it writes
+    the seq column with it)."""
+    if column not in _JSON_COLUMNS or column == "detected_auth":
+        raise ValueError(f"not a repo_auth_settings JSON column this writes: {column!r}")
     payload = None if value is None else json.dumps(value)
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            f"""
-            MERGE dbo.repo_auth_settings WITH (HOLDLOCK) AS target
-            USING (SELECT ? AS owner, ? AS repo) AS src
-              ON target.owner = src.owner AND target.repo = src.repo
-            WHEN MATCHED THEN UPDATE SET {column} = ?
-            WHEN NOT MATCHED THEN INSERT (owner, repo, {column}) VALUES (?, ?, ?);
-            """,
-            owner, repo, payload, owner, repo, payload,
-        )
+    await pool.execute(dialect.upsert("dbo.repo_auth_settings", ["owner", "repo"], [column]), owner, repo, payload)
 
 
 def _detected_cas(
     owner: str, repo: str, detected: dict[str, Any], expected_seq: int | None,
-) -> tuple[str, tuple[Any, ...]]:
-    """set_detected_auth's one statement (pure, so the migration dry run executes this very SQL):
-    write `detected` only while the stored detection's seq is `expected_seq` -- None (_NO_SEQ) =
-    nothing stored yet, which also inserts the repo's row when there is none."""
-    expected = _NO_SEQ if expected_seq is None else expected_seq
-    payload = json.dumps(detected)
-    sql = f"""
-        MERGE dbo.repo_auth_settings WITH (HOLDLOCK) AS target
-        USING (SELECT ? AS owner, ? AS repo) AS src
-          ON target.owner = src.owner AND target.repo = src.repo
-        WHEN MATCHED AND {_STORED_SEQ_SQL} = ? THEN UPDATE SET detected_auth = ?
-        WHEN NOT MATCHED AND ? = {_NO_SEQ} THEN INSERT (owner, repo, detected_auth) VALUES (?, ?, ?);
-    """
-    return sql, (owner, repo, expected, payload, expected, owner, repo, payload)
+) -> list[tuple[str, tuple[Any, ...]]]:
+    """set_detected_auth's statements (pure, so the migration dry run executes this very SQL): write
+    `detected` and its seq only while the stored detection's seq is `expected_seq` -- None (_NO_SEQ) =
+    nothing stored yet. Run in order in one transaction, stopping at the first that changes a row: the
+    UPDATE, then, only when `expected_seq` is None, an insert of the repo's row when there is none. A
+    rowcount of 0 on every one means the compare-and-swap lost."""
+    seq, payload = detected.get("seq"), json.dumps(detected)
+    seq = seq if type(seq) is int else None  # no integer seq: stored as NULL, so it compares as none
+    update = ("UPDATE dbo.repo_auth_settings SET detected_auth = %s, detected_auth_seq = %s "
+              "WHERE owner = %s AND repo = %s AND COALESCE(detected_auth_seq, -1) = %s",
+              (payload, seq, owner, repo, _NO_SEQ if expected_seq is None else expected_seq))
+    if expected_seq is not None:
+        return [update]
+    insert = dialect.insert_if_absent("dbo.repo_auth_settings", ["owner", "repo", "detected_auth", "detected_auth_seq"],
+                                      ["owner", "repo"])
+    return [update, (insert, (owner, repo, payload, seq))]
 
 
 def _decision_write(
@@ -476,28 +446,20 @@ def _decision_write(
 ) -> tuple[str, tuple[Any, ...]]:
     """set_posture_decision's one statement (pure, like _detected_cas): the decision lands only while
     the stored detection is still the one with `detection_seq`."""
-    sql = (
-        "UPDATE dbo.repo_auth_settings SET posture_decision = ? "
-        f"WHERE owner = ? AND repo = ? AND detected_auth IS NOT NULL AND {_STORED_SEQ_SQL} = ?"
-    )
+    sql = ("UPDATE dbo.repo_auth_settings SET posture_decision = %s "
+           "WHERE owner = %s AND repo = %s AND detected_auth IS NOT NULL AND COALESCE(detected_auth_seq, -1) = %s")
     return sql, (json.dumps(decision), owner, repo, _NO_SEQ if detection_seq is None else detection_seq)
 
 
 async def get_roles(owner: str, repo: str) -> list[dict[str, str]]:
-    """The repo's role catalog; never saved -> derived from its test users' roles (_resolve_roles)."""
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            """
-            SELECT a.roles, u.users
-            FROM (SELECT ? AS owner, ? AS repo) AS k
-            LEFT JOIN dbo.repo_auth_settings AS a ON a.owner = k.owner AND a.repo = k.repo
-            LEFT JOIN dbo.repo_test_users AS u ON u.owner = k.owner AND u.repo = k.repo
-            """,
-            owner, repo,
-        )
-        row = await cur.fetchone()
-    return _resolve_roles(row[0], row[1]) if row else []
+    """The repo's role catalog; never saved -> derived from its test users' roles (_resolve_roles). One row
+    always: each column is a scalar subquery, NULL when its table has no row for the repo."""
+    row = await pool.fetch_one(
+        "SELECT (SELECT roles FROM dbo.repo_auth_settings WHERE owner = %s AND repo = %s) AS roles, "
+        "(SELECT users FROM dbo.repo_test_users WHERE owner = %s AND repo = %s) AS users",
+        owner, repo, owner, repo,
+    )
+    return _resolve_roles(row["roles"], row["users"]) if row else []
 
 
 async def set_roles(owner: str, repo: str, roles: list[dict[str, Any]]) -> None:
@@ -526,11 +488,11 @@ async def set_detected_auth(
     and a (fingerprint, seq) pair a decision was made for can never come back (R55).
     preflight_nodes.record_detected_auth, the only caller, re-reads, recomputes and retries once on
     False."""
-    sql, params = _detected_cas(owner, repo, detected, expected_seq)
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(sql, *params)
-        return (cur.rowcount or 0) > 0
+    async with pool.acquire() as tx:
+        for sql, params in _detected_cas(owner, repo, detected, expected_seq):
+            if await tx.execute(sql, *params):
+                return True
+    return False
 
 
 async def get_posture_decision(owner: str, repo: str) -> dict[str, Any] | None:
@@ -563,11 +525,7 @@ async def set_posture_decision(
         "detection_seq": detection_seq,
     }
     sql, params = _decision_write(owner, repo, decision, detection_seq)
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(sql, *params)
-        written = (cur.rowcount or 0) > 0
-    return decision if written else None
+    return decision if await pool.execute(sql, *params) else None
 
 
 async def clear_posture_decision(owner: str, repo: str) -> None:
@@ -604,35 +562,31 @@ async def append_history(
         raise ValueError(f"unknown history section {section!r}; expected one of {HISTORY_SECTIONS}")
     if not changed_by:
         raise ValueError("a history row needs who made the change")
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "INSERT INTO dbo.repo_auth_settings_history "
-            "(owner, repo, changed_by, section, before_json, after_json, loosening) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            owner, repo, changed_by, section,
-            None if before is None else json.dumps(before), None if after is None else json.dumps(after),
-            1 if loosening else 0,
-        )
+    await pool.execute(
+        "INSERT INTO dbo.repo_auth_settings_history "
+        "(owner, repo, changed_by, section, before_json, after_json, loosening) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        owner, repo, changed_by, section,
+        None if before is None else json.dumps(before), None if after is None else json.dumps(after), bool(loosening),
+    )
 
 
 async def latest_history(owner: str, repo: str) -> dict[str, Any] | None:
     """The repo's most recent history row (the settings page's "last change"), or None."""
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "SELECT TOP 1 section, changed_by, changed_at, before_json, after_json, loosening "
-            "FROM dbo.repo_auth_settings_history WHERE owner = ? AND repo = ? ORDER BY changed_at DESC, id DESC",
-            owner, repo,
-        )
-        row = await cur.fetchone()
+    row = await pool.fetch_one(
+        "SELECT section, changed_by, changed_at, before_json, after_json, loosening "
+        "FROM dbo.repo_auth_settings_history WHERE owner = %s AND repo = %s "
+        "ORDER BY changed_at DESC, id DESC OFFSET 0 ROWS FETCH NEXT %s ROWS ONLY",
+        owner, repo, 1,
+    )
     if not row:
         return None
-    section, changed_by, changed_at, before, after, loosening = row
+    changed_at = row["changed_at"]
     return {
-        "section": section, "changed_by": changed_by,
+        "section": row["section"], "changed_by": row["changed_by"],
         "changed_at": changed_at.isoformat() if changed_at is not None else None,
-        "before": _loads(before, "history before_json"), "after": _loads(after, "history after_json"),
-        "loosening": bool(loosening),
+        "before": _loads(row["before_json"], "history before_json"),
+        "after": _loads(row["after_json"], "history after_json"),
+        "loosening": bool(row["loosening"]),
     }
 
 
@@ -815,15 +769,15 @@ def _demo_loosens() -> tuple[Any, ...]:
 
 def _demo_store_offline(_dt: Any, asyncio: Any) -> tuple[Any, ...]:
     """Self-check part 2: the store's reads and writes against a fake database (compare-and-swap included)."""
-    from unittest.mock import AsyncMock, patch
+    from unittest.mock import patch
 
     from .metrics_report_store import _FakeDb
 
-    def _db(row: Any = None, rowcount: int = 1) -> tuple[_FakeDb, Any]:
-        """A fake database with one row and the given rowcount, and the patch that installs it."""
+    def _db(row: Any = None) -> tuple[_FakeDb, Any]:
+        """A fake database answering `row` (rowcount 1: what a compare-and-swap reads back, R115), and the patch
+        that installs it."""
         fake = _FakeDb(row)
-        fake.rowcount = rowcount  # what a compare-and-swap reads back (R115)
-        return fake, patch.object(session_store, "_get_pool", AsyncMock(return_value=fake))
+        return fake, fake.patched()
 
     def _raises(coro: Any) -> bool:
         """Whether running the coroutine raises ValueError."""
@@ -909,54 +863,68 @@ def _demo_get_roles_lazy_backfill(_dt: Any, asyncio: Any, _db, _raises, good, pa
                              {"name": "Bob", "roles": ["admin", "Reader"]}])
     derived = [{"value": "Admin", "display_name": "Admin", "description": ""},
                {"value": "Reader", "display_name": "Reader", "description": ""}]
-    fake, patched = _db((None, users_json))
+    fake, patched = _db({"roles": None, "users": users_json})
     with patched:
         assert asyncio.run(get_roles("o", "r")) == derived
-    assert "LEFT JOIN dbo.repo_test_users" in fake.calls[0][0] and fake.calls[0][1] == ("o", "r")
+    assert "FROM dbo.repo_test_users" in fake.calls[0][0] and fake.calls[0][1] == ("o", "r", "o", "r")
     for stored, expected in (("[]", []), ("not json", derived), (json.dumps(good), good)):
-        _, patched = _db((stored, users_json))
+        _, patched = _db({"roles": stored, "users": users_json})
         with patched:
             assert asyncio.run(get_roles("o", "r")) == expected, stored
-    _, patched = _db((None, None))
+    _, patched = _db({"roles": None, "users": None})
     with patched:
         assert asyncio.run(get_roles("o", "r")) == []
 
     # R49 at the DB edge: routes stored under 'required' (a push-only save before R49 -- 0025 leaves
-    # them as stored, R129) read clamped, and a save writes "[]". R130: the upsert holds its lock.
-    _, patched = _db(("required", '["/api/*"]'))
+    # them as stored, R129) read clamped, and a save writes "[]". R130: dialect.upsert (no insert race).
+    _, patched = _db({"auth_mode": "required", "anonymous_routes": '["/api/*"]'})
     with patched:
         assert asyncio.run(get_settings("o", "r")) == {"auth_mode": "required", "anonymous_routes": []}
     fake, patched = _db()
     with patched:
         asyncio.run(set_settings("o", "r", {"auth_mode": "required", "anonymous_routes": ["/api/*"]}, "ada"))
-    assert fake.calls[0][0].startswith("MERGE dbo.repo_auth_settings WITH (HOLDLOCK) AS target"), fake.calls[0][0]
-    assert fake.calls[0][1][2:4] == ("required", "[]"), fake.calls[0][1]
+    assert fake.calls[0][0] == dialect.upsert("dbo.repo_auth_settings", ["owner", "repo"], [
+        "auth_mode", "anonymous_routes", "updated_by"], set_now=["updated_at"]), fake.calls[0][0]
+    assert fake.calls[0][1] == ("o", "r", "required", "[]", "ada"), fake.calls[0][1]
+
+    def upsert_of(column: str) -> str:
+        """_set_json's statement for one column."""
+        return dialect.upsert("dbo.repo_auth_settings", ["owner", "repo"], [column])
 
     fake, patched = _db()
     with patched:
         asyncio.run(set_roles("o", "r", good))
         assert _raises(set_roles("o", "r", [{"value": "bad value", "display_name": "x"}]))
         assert _raises(_set_json("o", "r", "auth_mode = 'none'; --", 1)), "column names are a closed set"
-    assert len(fake.calls) == 1 and "UPDATE SET roles = ?" in fake.calls[0][0]
-    assert fake.calls[0][0].startswith("MERGE dbo.repo_auth_settings WITH (HOLDLOCK) AS target"), "R130"
+        assert _raises(_set_json("o", "r", "detected_auth", {"seq": 1})), "only _detected_cas writes a detection"
+    assert len(fake.calls) == 1 and fake.calls[0][0] == upsert_of("roles"), fake.calls
     assert json.loads(fake.calls[0][1][2]) == good
+    return _demo_detected_and_history(_dt, asyncio, _db, _raises, patch, upsert_of)
 
+
+def _demo_detected_and_history(_dt: Any, asyncio: Any, _db: Any, _raises: Any, patch: Any, upsert_of: Any) -> tuple[Any, ...]:
+    """Self-check, continued: the detection's compare-and-swap, the posture decision and ack, and the history."""
     # detected_auth: read through its own column; written only by a compare-and-swap on the stored
     # detection's seq (R115), so two writers that read the same prior can never both write.
-    fake, patched = _db(('{"status": "no_auth", "kind": "none"}',))
+    fake, patched = _db('{"status": "no_auth", "kind": "none"}')
     with patched:
         assert asyncio.run(get_detected_auth("o", "r")) == {"status": "no_auth", "kind": "none"}
         assert asyncio.run(set_detected_auth("o", "r", {"status": "unknown", "seq": 1}, expected_seq=None)) is True
         fake.rowcount = 0  # another writer moved the seq on first
         assert asyncio.run(set_detected_auth("o", "r", {"status": "no_auth", "seq": 4}, expected_seq=3)) is False
+        assert asyncio.run(set_detected_auth("o", "r", {"status": "no_auth", "seq": 1}, expected_seq=None)) is False
     assert "SELECT detected_auth FROM dbo.repo_auth_settings" in fake.calls[0][0]
-    (first_sql, first_params), (_, lost_params) = fake.calls[1:]
-    assert first_sql.startswith("MERGE dbo.repo_auth_settings WITH (HOLDLOCK) AS target"), first_sql
-    assert f"WHEN MATCHED AND {_STORED_SEQ_SQL} = ? THEN UPDATE SET detected_auth = ?" in first_sql, first_sql
-    assert f"WHEN NOT MATCHED AND ? = {_NO_SEQ} THEN INSERT (owner, repo, detected_auth)" in first_sql, first_sql
     record = '{"status": "unknown", "seq": 1}'
-    assert first_params == ("o", "r", _NO_SEQ, record, _NO_SEQ, "o", "r", record), first_params
-    assert lost_params[2] == lost_params[4] == 3, "compared with the seq the writer READ, not the one it writes"
+    first, lost, (first_try, insert) = fake.calls[1:2], fake.calls[2:3], fake.calls[3:]
+    update_sql = ("UPDATE dbo.repo_auth_settings SET detected_auth = %s, detected_auth_seq = %s "
+                  "WHERE owner = %s AND repo = %s AND COALESCE(detected_auth_seq, -1) = %s")
+    assert first == [(update_sql, (record, 1, "o", "r", _NO_SEQ))], "the update changed a row: no insert tried"
+    assert lost[0][1][4] == 3, "compared with the seq the writer READ, not the one it writes"
+    assert first_try[0] == update_sql and insert == (dialect.insert_if_absent(
+        "dbo.repo_auth_settings", ["owner", "repo", "detected_auth", "detected_auth_seq"], ["owner", "repo"]),
+        ("o", "r", '{"status": "no_auth", "seq": 1}', 1)), "nothing stored yet: the row is inserted if absent"
+    assert _detected_cas("o", "r", {"seq": "2"}, 1)[0][1][1] is None, "a seq that isn't an integer is stored as none"
+    assert _detected_cas("o", "r", {"seq": True}, 1)[0][1][1] is None
     _, patched = _db(None)
     with patched:
         assert asyncio.run(get_posture_ack("o", "r")) is None and asyncio.run(get_posture_decision("o", "r")) is None
@@ -981,16 +949,16 @@ def _demo_get_roles_lazy_backfill(_dt: Any, asyncio: Any, _db, _raises, good, pa
     # and its write generation (seq) -- so a detection that flips away and back can't revive it.
     assert (decision["detected_fingerprint"], decision["detection_seq"]) == ("abc", 3)
     decision_sql, decision_params = fake.calls[0]
-    assert decision_sql.startswith("UPDATE dbo.repo_auth_settings SET posture_decision = ?"), decision_sql
-    assert f"detected_auth IS NOT NULL AND {_STORED_SEQ_SQL} = ?" in decision_sql, decision_sql
+    assert decision_sql.startswith("UPDATE dbo.repo_auth_settings SET posture_decision = %s"), decision_sql
+    assert "detected_auth IS NOT NULL AND COALESCE(detected_auth_seq, -1) = %s" in decision_sql, decision_sql
     assert json.loads(decision_params[0]) == decision and decision_params[1:] == ("o", "r", 3), decision_params
     assert _decision_write("o", "r", {}, None)[1][3] == _NO_SEQ, "a detection without a seq compares as none"
-    assert ack["policy_version"] == "1" and "UPDATE SET posture_ack = ?" in fake.calls[1][0] and len(fake.calls) == 3
+    assert ack["policy_version"] == "1" and fake.calls[1][0] == upsert_of("posture_ack") and len(fake.calls) == 3
     # R26: a decision is cleared (NULL), never left to resurrect when detection flaps back.
     fake, patched = _db()
     with patched:
         asyncio.run(clear_posture_decision("o", "r"))
-    assert "UPDATE SET posture_decision = ?" in fake.calls[0][0] and fake.calls[0][1][2] is None, fake.calls
+    assert fake.calls[0][0] == upsert_of("posture_decision") and fake.calls[0][1][2] is None, fake.calls
 
     # History: append-only rows; latest_history parses the newest.
     fake, patched = _db()
@@ -1002,14 +970,17 @@ def _demo_get_roles_lazy_backfill(_dt: Any, asyncio: Any, _db, _raises, good, pa
         assert _raises(append_history("o", "r", changed_by="ada", section="vault", before=1, after=2, loosening=False))
         assert _raises(append_history("o", "r", changed_by="", section="roles", before=1, after=2, loosening=False))
     assert fake.calls[0][0].startswith("INSERT INTO dbo.repo_auth_settings_history")
-    assert fake.calls[0][1] == ("o", "r", "ada", "auth_mode", '"required"', '"none"', 1), fake.calls[0][1]
-    assert fake.calls[1][1][4:] == (None, '{"status": "no_auth"}', 0), fake.calls[1][1]
-    _, patched = _db(("roles", "ada", _dt(2026, 10, 6, 12, 0, 0), None, '[{"value": "Admin"}]', False))
+    assert fake.calls[0][1] == ("o", "r", "ada", "auth_mode", '"required"', '"none"', True), fake.calls[0][1]
+    assert fake.calls[1][1][4:] == (None, '{"status": "no_auth"}', False), fake.calls[1][1]
+    fake, patched = _db({"section": "roles", "changed_by": "ada", "changed_at": _dt(2026, 10, 6, 12, 0, 0),
+                         "before_json": None, "after_json": '[{"value": "Admin"}]', "loosening": False})
     with patched:
         assert asyncio.run(latest_history("o", "r")) == {
             "section": "roles", "changed_by": "ada", "changed_at": "2026-10-06T12:00:00",
             "before": None, "after": [{"value": "Admin"}], "loosening": False,
         }
+    assert fake.calls[0][0].endswith("ORDER BY changed_at DESC, id DESC OFFSET 0 ROWS FETCH NEXT %s ROWS ONLY")
+    assert fake.calls[0][1] == ("o", "r", 1), fake.calls
     _, patched = _db(None)
     with patched:
         assert asyncio.run(latest_history("o", "r")) is None
@@ -1048,12 +1019,9 @@ def _demo_mode_contracts(_db: Any, _raises: Any, asyncio: Any, off: Any, patch: 
         asyncio.run(append_history("o", "r", changed_by="ada", section="access_loosening",
                                    before=None, after={"acked_keys": [["ui", "GET", "/admin"]]}, loosening=True))
     assert fake.calls[0][1][3] == "access_loosening", fake.calls
-    from .db_migrate import MIGRATIONS_DIR
-
-    migration = (MIGRATIONS_DIR / "0030_repo_zap_filters.sql").read_text(encoding="utf-8")
-    checked = migration.split("ADD CONSTRAINT CK_repo_auth_settings_history_section", 1)[1]
+    baseline = (dialect.MIGRATIONS / "postgres" / "0001_baseline.sql").read_text(encoding="utf-8")
+    checked = baseline.split("CONSTRAINT CK_repo_auth_settings_history_section", 1)[1].split(")),", 1)[0]
     assert tuple(re.findall(r"'([^']*)'", checked)) == HISTORY_SECTIONS, checked
-    assert migration.startswith("-- aidw:pre-deploy\n") and "ADD zap_filters NVARCHAR(MAX) NULL" in migration
 
     _demo_zap_alert_filters(_db, _raises, asyncio, patch, fake, patched)
 
@@ -1116,11 +1084,11 @@ def _demo_zap_alert_filters(_db: Any, _raises: Any, asyncio: Any, patch: Any, fa
     # Reads: NULL = none; a corrupt value is ZapFiltersUnreadable to the view and the save, and the
     # scan-time read fails open to [] (more alerts block, never fewer) with a warning.
     for raw, expected in ((None, []), ("", []), (json.dumps(stored), stored), ("[]", [])):
-        _, patched = _db((raw,))
+        _, patched = _db(raw)
         with patched:
             assert asyncio.run(read_zap_filters("o", "r")) == expected and asyncio.run(get_zap_filters("o", "r")) == expected, raw
     for corrupt in ("{not json", '{"rule_id": "1"}', '"a string"'):
-        fake, patched = _db((corrupt,))
+        fake, patched = _db(corrupt)
         with patched, patch.object(logger, "warning") as warned:
             try:
                 asyncio.run(read_zap_filters("o", "r"))
@@ -1133,12 +1101,13 @@ def _demo_zap_alert_filters(_db: Any, _raises: Any, asyncio: Any, patch: Any, fa
     with patched:
         asyncio.run(set_zap_filters("o", "r", merged))
         assert _raises(set_zap_filters("o", "r", [{**ok_filter, "path": "/**"}])), "the backstop: never stored unchecked"
-    assert len(fake.calls) == 1 and "UPDATE SET zap_filters = ?" in fake.calls[0][0], fake.calls
+    assert len(fake.calls) == 1 and fake.calls[0][0] == dialect.upsert(
+        "dbo.repo_auth_settings", ["owner", "repo"], ["zap_filters"]), fake.calls
     assert json.loads(fake.calls[0][1][2]) == merged
     fake, patched = _db()
     with patched:
         asyncio.run(append_history("o", "r", changed_by="ada", section="zap_filters", before=[], after=merged, loosening=True))
-    assert fake.calls[0][1][3:] == ("zap_filters", "[]", json.dumps(merged), 1), fake.calls
+    assert fake.calls[0][1][3:] == ("zap_filters", "[]", json.dumps(merged), True), fake.calls
     print("repo_auth_settings self-check: ok")
 
 

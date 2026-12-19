@@ -798,6 +798,10 @@ async def get_checkpoint_state(session_id: str, request: Request) -> dict[str, A
 
     `messages` is stripped: it can be arbitrarily large chat history, and nothing on the frontend's
     WorkflowState type reads it (AG-UI's own messages channel is a separate, already-covered path).
+
+    `notice` ({tone: "info", text} or None) sits beside the state: a session that ran (its row has a
+    run_id) but has no checkpoint ran before the database upgrade, whose checkpoints were not moved,
+    so its tabs would be empty; the notice says why. A session that never ran has none either way.
     """
     _check_shared_secret(request)
     row = await session_store.get_session(session_id)
@@ -805,7 +809,9 @@ async def get_checkpoint_state(session_id: str, request: Request) -> dict[str, A
         raise HTTPException(status_code=404, detail="session not found")
     agent_state = await graph.aget_state({"configurable": {"thread_id": session_id}})
     values = agent_state.values or {}
-    return {k: v for k, v in values.items() if k != "messages"}
+    lost = agent_state.created_at is None and row.get("run_id") is not None
+    notice = {"tone": "info", "text": gate_view.GATE_TEXT["notice_predates_upgrade"]} if lost else None
+    return {**{k: v for k, v in values.items() if k != "messages"}, "notice": notice}
 
 
 class RunEventResponse(BaseModel):
@@ -1496,7 +1502,7 @@ async def delete_session_full(thread_id: str, body: DeleteSessionRequest, reques
     # dbo.metrics_reports (0024) has no FK forcing this, but a purged session leaves no report behind.
     await metrics_report_store.delete_by_thread(thread_id)
     await session_store.delete_session(thread_id)
-    # Durable checkpoints (src/checkpoint.py): drop this thread's rows so the sqlite file tracks
+    # Durable checkpoints (src/checkpoint.py): drop this thread's rows so the checkpoint tables track
     # the session list instead of growing forever. Fail-soft inside, like every teardown step.
     await checkpoint.delete_thread_checkpoints(thread_id)
     return DeleteSessionResponse(status="deleted", branch_deleted=branch_deleted)
@@ -3592,11 +3598,9 @@ def _demo_empty_repo_commits_has():
                 # Defensive only, not the normal path: delete_session_full's own success path above
                 # already removes the session row and its run_events -- this only fires anything if
                 # that call raised (e.g. a mutation-tested regression) and left rows behind.
-                pool = await session_store._get_pool()  # noqa: SLF001 -- same package, one shared pool
-                async with pool.acquire() as conn, conn.cursor() as cur:
-                    await cur.execute("DELETE FROM dbo.run_events WHERE session_id = ?", session_id)
-                    await cur.execute("DELETE FROM dbo.verify_check_results WHERE session_id = ?", session_id)
-                    await cur.execute("DELETE FROM dbo.sessions WHERE session_id = ?", session_id)
+                await run_event_store.delete_events_by_session(session_id)
+                await verify_check_store.delete_by_session(session_id)
+                await session_store.delete_session(session_id)
 
         asyncio.run(_check_delete_survives_real_run_events())
         return _FakeRequest

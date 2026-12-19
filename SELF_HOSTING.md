@@ -14,17 +14,23 @@ controller of your deployment.
 
 ## What you need
 
-- A Linux x86-64 machine or VM: 8 vCPU, 16 GB RAM, 60 GB free disk. The SQL Server image is
-  x86-64 only.
+- A Linux x86-64 machine or VM: 8 vCPU, 16 GB RAM, 60 GB free disk. The ratifyr images are built
+  for x86-64 only.
 - Docker Engine 27 or later with the Compose plugin (`docker compose version`).
 - 5 to 7 GB of image downloads on the first start, and more for each session's sandbox image.
+- About 9.4 GB more for the scan image (`ghcr.io/ratifyr/codescan`), pulled when the first session
+  starts: the full check runs in short-lived containers started from it, and every sandbox mounts its
+  quick-check tools ([docs/SANDBOX.md](docs/SANDBOX.md)). A session does not start without it, so a host
+  with no registry access needs it pulled beforehand, at the digest `AIDW_SCAN_IMAGE` or the release pins.
 - A GitHub account that can create a GitHub App for your user or organization.
 - An Anthropic API key for the organization, or none: each person can instead save their own Claude
   subscription token under **My settings**; a session then runs on the plan of whoever is working on it.
 
 The stack has four services in `docker-compose.yml`: `frontend` (the web app, port 3000 on
-loopback), `agent` (the API, not published), `mssql` (SQL Server 2022 Express on an internal
-network) and `migrate` (a one-shot that creates the database and applies migrations).
+loopback), `agent` (the API, not published), `postgres` (PostgreSQL 18 on an internal network) and
+`migrate` (a one-shot that creates the database and its roles and applies migrations). Two more,
+`mssql` and `move`, run only under the `move` profile, once, to bring the data of a release that
+stored it in SQL Server across ([Upgrade](#from-a-sql-server-release)).
 
 ## 1. Register a GitHub App
 
@@ -52,23 +58,20 @@ From a checkout of the release tag:
 sh scripts/selfhost-init.sh
 ```
 
-The script copies `.env.selfhost.example` to `.env` with random secrets, two SQL passwords and the
-Docker socket's group filled in. It refuses to overwrite an existing `.env`. Then edit `.env`:
+The script copies `.env.selfhost.example` to `.env` with random secrets, three database passwords
+and the Docker socket's group filled in. It never changes a value in an existing `.env`. Then edit
+`.env`:
 
 - `AUTH_GITHUB_ID` and `AUTH_GITHUB_SECRET` from step 1.
 - `AIDW_ADMIN_GITHUB_LOGINS` with your own `id:<number>`. Find it with
   `gh api users/<login> --jq .id`.
-- `ACCEPT_EULA=Y` once you have read the
-  [SQL Server EULA](https://go.microsoft.com/fwlink/?linkid=857698) and the license of the Microsoft
-  ODBC Driver 18 for SQL Server, which the agent image includes (`/licenses/msodbcsql18/LICENSE.txt`).
-  Setting it accepts both.
 - Optional: `AIDW_ALLOWED_GITHUB_ORGS` or `AIDW_ALLOWED_GITHUB_LOGINS` to restrict sign-in from the
   first start. You can also set them later under **Settings → Advanced → Sign-in and admins**.
 - `ANTHROPIC_API_KEY`, or save the key later under **Settings → Organization**.
 
 ```sh
 docker compose up -d
-docker compose ps        # mssql healthy, migrate exited 0, agent and frontend running
+docker compose ps        # postgres healthy, migrate exited 0, agent and frontend running
 ```
 
 **TLS.** The frontend listens on `127.0.0.1:3000` only. To serve other machines, put a
@@ -100,7 +103,7 @@ lock() { grep "^$1=" .github/base-images.lock; }
 docker build --build-arg "$(lock BASE_NODE)" -t ratifyr-frontend:local .
 docker build --build-context repo=. --build-arg "$(lock BASE_PYTHON)" -t ratifyr-agent:local agent
 docker build --build-context src=agent/src --build-context repo=. \
-  --build-arg "$(lock BASE_IMAGE)" --build-arg "$(lock SCANBASE_IMAGE)" --build-arg "$(lock CODESCAN_IMAGE)" \
+  --build-arg "$(lock BASE_IMAGE)" \
   -t ratifyr-sandbox:local agent/sandbox-image
 AIDW_AGENT_IMAGE=ratifyr-agent:local AIDW_FRONTEND_IMAGE=ratifyr-frontend:local \
   AIDW_SANDBOX_IMAGE=ratifyr-sandbox:local sh scripts/selfhost-init.sh
@@ -169,6 +172,59 @@ Stopping the agent first lets `migrate` apply every pending migration, including
 old columns, before the new agent starts. If an agent is running, `migrate` applies only the
 additive migrations and logs which ones wait; stop the agent and run `docker compose up -d` again.
 
+### From a SQL Server release
+
+Earlier releases stored their data in SQL Server; this one stores it in PostgreSQL. The data moves
+across once, with the `move` profile. Until it has, the new agent stays up but serves nothing and
+writes nothing: `/healthz` reports `"database": "needs-move"` and every other request answers with
+these steps. While `.env` still holds `MSSQL_SA_PASSWORD`, the agent waits like this until the
+PostgreSQL database holds the moved rows, so a stack started too early does no harm: run the move,
+and the agent starts once the data is there.
+
+1. **Upgrade to the last SQL Server release first**, the usual way above, with the agent stopped
+   (`docker compose stop agent`, then `docker compose up -d`). Its last migration,
+   `0037_repo_auth_detected_seq_resync.sql`, is a post-deploy one that applies only while no agent
+   runs, and the move refuses a database without it ("upgrade to the last SQL Server release first").
+2. Back up as that release's SELF_HOSTING.md describes (the SQL Server backup, the agent's data
+   volume and `.env`), record the image digests you run (Rollback, below), and stop the stack with
+   `docker compose down`. Never add `-v`: the `mssql-data` volume is your data and your rollback.
+3. Check out the new release, set its tags in `.env`, pull and check them as above.
+4. `sh scripts/selfhost-init.sh` adds `POSTGRES_PASSWORD`, `AIDW_DB_OWNER_PASSWORD` and
+   `AIDW_DB_PASSWORD` to `.env` and changes nothing else. Keep the SQL Server lines
+   (`MSSQL_SA_PASSWORD`, `AIDW_SQL_PASSWORD`, `ACCEPT_EULA`): the move and a rollback read them.
+5. Move, then start:
+
+   ```sh
+   docker compose --profile move run --rm move   # prints each table's row count
+   docker compose --profile move stop mssql
+   docker compose up -d
+   ```
+
+   `run` starts SQL Server on the old volume and PostgreSQL, `migrate` creates the empty database,
+   and the move copies every table in one transaction, then compares the row counts. It only reads
+   SQL Server. It refuses a PostgreSQL database that already holds rows, and says how to start over;
+   a failed move leaves it empty, so you can fix the cause and run it again. Stored secrets open
+   with the same `AIDW_CONFIG_SECRET_KEY`.
+6. Sign in and check your sessions and settings. A session from before the move keeps its results in
+   its repository and pull request, but not its run details: the old agent's checkpoints (its
+   `agent-data` volume) are not moved, and the session says so. Keep `mssql-data`, `agent-data`, the
+   SQL Server backup and the SQL Server lines in `.env` (`MSSQL_SA_PASSWORD`, `AIDW_SQL_PASSWORD`,
+   `ACCEPT_EULA`) for as long as you may roll back; afterwards
+   `docker volume rm ratifyr_mssql-data ratifyr_agent-data`, delete those lines and run
+   `docker compose up -d`. If your SQL Server database held no rows, the move copies none and the
+   agent cannot tell that from a move not yet run: it stays in needs-move until you delete those
+   lines.
+
+**Rolling back** is the previous release's compose file and image digests: `docker compose down`,
+check out that release, set its digests in `.env` and `docker compose up -d`. The move never changes
+your data in the `mssql-data` volume (SQL Server itself writes its logs and tempdb there), so the old
+stack finds its data as it was when you moved; what you did on
+PostgreSQL since is not in it. The PostgreSQL lines in `.env` are ignored by the old stack. To move
+again later, remove the PostgreSQL volume first (`docker volume rm ratifyr_postgres-data`), because
+the move refuses a database that holds rows. Rolling back further, to an agent from before migration
+0036, reopens the gap 0037 closes (repository sign-in detection can stop saving): before you move
+again, run 0037's `UPDATE` statement once on SQL Server with `sqlcmd`.
+
 ## Rollback
 
 Before upgrading, record the digests you run:
@@ -183,19 +239,20 @@ restore the pre-upgrade backup as well.
 
 ## Backup and restore
 
-Back up the database, the agent's data volume and `.env` together. `AIDW_CONFIG_SECRET_KEY` in
+Back up the database and `.env` together. `AIDW_CONFIG_SECRET_KEY` in
 `.env` seals the secrets stored in the database, and nothing stored can be read without it.
 
 ```sh
-docker compose exec mssql sh -c '/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -b \
-  -Q "BACKUP DATABASE [ratifyr] TO DISK = N'"'"'/var/opt/mssql/data/ratifyr.bak'"'"' WITH INIT"'
-docker compose cp mssql:/var/opt/mssql/data/ratifyr.bak ./ratifyr.bak
-docker compose cp agent:/app/data ./agent-data
+docker compose exec -T postgres pg_dump -U postgres -Fc ratifyr > ratifyr.dump
 ```
 
-To restore, stop the agent, copy the file back with `docker compose cp`, run `RESTORE DATABASE
-[ratifyr] FROM DISK = N'/var/opt/mssql/data/ratifyr.bak' WITH REPLACE` the same way, and start the
-agent.
+To restore, stop the agent, restore the dump and start it again:
+
+```sh
+docker compose stop agent
+docker compose exec -T postgres pg_restore -U postgres --clean --if-exists -d ratifyr < ratifyr.dump
+docker compose up -d
+```
 
 ## Rotating secrets
 
@@ -209,17 +266,20 @@ agent.
   docker compose up -d
   ```
 
-- **`AIDW_SQL_PASSWORD`**: change it in `.env`, then `docker compose stop agent` and
-  `docker compose up -d`. The migrate step re-applies the password to the agent's login.
-- **`MSSQL_SA_PASSWORD`**: SQL Server reads it only when the database is first created. Change it
-  with `ALTER LOGIN sa WITH PASSWORD = N'...'` through `sqlcmd` as above, then update `.env`.
+- **`AIDW_DB_PASSWORD`, `AIDW_DB_OWNER_PASSWORD`**: change them in `.env`, then
+  `docker compose stop agent` and `docker compose up -d`. The migrate step re-applies both to their
+  roles.
+- **`POSTGRES_PASSWORD`**: PostgreSQL reads it only when the database volume is first created.
+  Change it with `\password postgres` in `docker compose exec postgres psql -U postgres`, then update
+  `.env`.
 - **`AUTH_SECRET`**: change it and restart the frontend. Everyone is signed out.
 - **`AIDW_AGENT_SHARED_SECRET`**: change it and run `docker compose up -d`; both services restart.
 
 ## What connects out
 
 Vendor telemetry, usage analytics, crash reports and update checks are turned off in every service
-(`telemetry-optouts.env`), and SQL Server's usage data collection is off (`docker-compose.yml`).
+(`telemetry-optouts.env`), and SQL Server's usage data collection, for the move, is off
+(`docker-compose.yml`).
 The stack contacts only these destinations:
 
 - **GitHub** (`github.com`, `api.github.com`): sign-in, repositories, pull requests and token refresh.
@@ -228,7 +288,8 @@ The stack contacts only these destinations:
   mise registry): dependency installs inside sandboxes, and the on-demand Claude Code CLI install.
 - **Vulnerability databases** (`ghcr.io`, `osv-vulnerabilities.storage.googleapis.com`,
   `grype.anchore.io`): scanner database refreshes.
-- **Image registries**: pulling the ratifyr, SQL Server and sandbox images.
+- **Image registries**: pulling the ratifyr, PostgreSQL, sandbox and scan images, and SQL Server's
+  for the move.
 - **An OpenTelemetry endpoint**, only if you set `OTEL_EXPORTER_OTLP_ENDPOINT` in `.env` (and clear
   `OTEL_TRACES_EXPORTER=none`, which keeps tracing off by default).
 
@@ -236,9 +297,13 @@ The stack contacts only these destinations:
 
 Running the stack means accepting terms that are between you and each vendor:
 
-- **Microsoft SQL Server 2022 Express**: the SQL Server EULA you accept with `ACCEPT_EULA=Y`.
-- **Microsoft ODBC Driver 18 for SQL Server**, inside the agent image: its license
-  (`/licenses/msodbcsql18/LICENSE.txt` in the image), which you accept with the same `ACCEPT_EULA=Y`.
+- **PostgreSQL 18** (the official `postgres` image): the PostgreSQL License, and the licenses of the
+  image's own packages.
+- **Microsoft SQL Server 2022 Express**, only for the move from a SQL Server release: the
+  [SQL Server EULA](https://go.microsoft.com/fwlink/?linkid=857698), which that release's `.env`
+  accepted with `ACCEPT_EULA=Y`.
+- **Microsoft ODBC Driver 18 for SQL Server**, inside the agent image, used only by the move: its
+  license (`/licenses/msodbcsql18/LICENSE.txt` in the image), accepted with the same `ACCEPT_EULA=Y`.
 - **Anthropic**: your API key is used under Anthropic's Commercial Terms, and the Claude Code CLI is
   downloaded on demand under your own acceptance of its terms. A person who saves their own Claude
   subscription token uses it under the terms of their own Claude plan; ratifyr uses it only for the

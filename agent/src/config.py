@@ -961,6 +961,13 @@ _SETTINGS: dict[str, _Setting] = {
         "empty, registry/name@sha256:<64 hex>, or a local image name",
         env_only=True,
     ),
+    "SCAN_IMAGE": _Setting(
+        "str", "AIDW_SCAN_IMAGE", "", "sandbox",
+        "Image the full code scan runs in: a separate, short-lived container with no network that gets a read-only copy of the code. Empty means the published ratifyr/images codescan image, pinned by digest.",
+        "Applies to the next scan. Moving it updates the scanners without rebuilding the sandbox; the Code Health cache key changes with it, so the next Code Health rescans. A registry image must carry an @sha256 digest; a name with no registry (a local build) is used only if it is present locally and is never pulled. Environment variable only, like the sandbox image: the scanners decide what the quality and security gates see.",
+        "empty, registry/name@sha256:<64 hex>, or a local image name",
+        env_only=True,
+    ),
     "SCAN_DATA_REFRESH_MAX_AGE_HOURS": _Setting(
         "int", "AIDW_SCAN_DATA_REFRESH_MAX_AGE_HOURS", "24", "sandbox",
         "How old the host's vulnerability databases (trivy, OSV) may get before a session start refreshes them into a read-only volume the sandboxes scan from. 0 never refreshes (for hosts with no internet access).",
@@ -1445,6 +1452,32 @@ _SETTINGS: dict[str, _Setting] = {
         "Windows `tasklist` subprocess timeout used to check whether a PID is still alive: a run lock's recorded PID, and the PID of another process's run heartbeat (sandbox ownership).",
         "Higher tolerates a slower/loaded host before giving up on the liveness check (the ownership check reads a timed-out one as alive); lower fails faster. The run lock reads it before per-session settings are pinned, so there it resolves from env/default; the ownership check (agent execs, sweeps, the idle reaper) reads it inside pinned sessions, where a live override applies.",
         "positive integer, seconds",
+    ),
+    # main.py's checkpoint maintenance (PostgreSQL). A background task outside any pinned session, so it resolves
+    # env/default on each round: env-only, never a dead Org Settings field.
+    "AIDW_CHECKPOINT_KEEP": _Setting(
+        "int", "AIDW_CHECKPOINT_KEEP", "1", "runtime_misc",
+        "How many of each session's newest LangGraph checkpoints the checkpoint maintenance keeps; older ones, their pending writes and the stored values only they use are deleted.",
+        "1 keeps exactly what resuming a session needs (an open gate keeps its question), and nothing in the agent reads older checkpoints; higher keeps more history at the cost of database space. Environment variable only, read at each maintenance round.",
+        "integer, 1 or more",
+        env_only=True,
+    ),
+    "AIDW_CHECKPOINT_MAINTENANCE_HOURS": _Setting(
+        "int", "AIDW_CHECKPOINT_MAINTENANCE_HOURS", "24", "runtime_misc",
+        "Hours between rounds of the checkpoint maintenance, which prunes old checkpoints and deletes the checkpoints of sessions that no longer exist. The first round runs 10 minutes after the agent starts.",
+        "Lower keeps the checkpoint tables smaller, scanning them more often; higher lets old history and deleted sessions' checkpoints stay longer. Environment variable only, read after each round.",
+        "integer, 1 or more (hours)",
+        env_only=True,
+    ),
+    # Every PostgreSQL connection the agent, migrate and the move open: the boot probe, the app pool, the checkpoint
+    # saver's pool, the lock and migration connections, the bootstrap's superuser login and the move's target. Read
+    # when a pool or a connection opens, before any session can be pinned: env-only.
+    "AIDW_DB_CONNECT_TIMEOUT_SECONDS": _Setting(
+        "pos_int", "AIDW_DB_CONNECT_TIMEOUT_SECONDS", "5", "runtime_misc",
+        "How long one attempt to open a PostgreSQL connection may take before it fails (libpq's connect_timeout).",
+        "Lower notices an unreachable database sooner (the agent answers 503 and retries, migrate retries its login); higher tolerates a slow network or a server across a VPN. Too low fails logins that would have worked. Environment variable only, read whenever a connection or a pool opens.",
+        "integer, 1 or more (seconds)",
+        env_only=True,
     ),
 }
 

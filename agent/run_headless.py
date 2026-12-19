@@ -29,7 +29,7 @@ tighten -- a loosening override exits 2 (it needs a repo admin in Settings).
 
 Runs IN-PROCESS on purpose: the sandbox registry and push-token map are process-local, so
 provisioning and the graph must share one process. Checkpoints are durable (src/checkpoint.py's
-AsyncSqliteSaver, attached at the top of run()), so a crashed run's thread state survives into
+PostgreSQL saver, attached at the top of run()), so a crashed run's thread state survives into
 the next process.
 
     cd agent && uv run python run_headless.py <owner> <repo> <branch> \
@@ -239,27 +239,22 @@ def _stage_statuses(values: dict) -> dict[str, str]:
 
 
 async def run(args: argparse.Namespace) -> int:
-    """Runs one headless pipeline run under this process's heartbeat with the SQLite checkpointer attached;
+    """Runs one headless pipeline run under this process's heartbeat with the durable checkpointer attached;
     returns the process exit code, 2 when another process already drives the thread."""
     # Full canonical uuid4 string, not a truncated .hex -- session_store's `sessions.session_id`
-    # column is SQL Server `uniqueidentifier`; a short hex-only string fails that conversion
-    # (matches the format session_store.create_session mints for API-driven sessions).
-    thread_id = args.thread or str(uuid.uuid4())
+    # column is a `uuid`; a short hex-only string fails that conversion
+    # (matches the format session_store.create_session mints for API-driven sessions). Lowercase,
+    # as a uuid reads back from dbo.sessions: the server and the checkpoint orphan sweep find it.
+    thread_id = (args.thread or str(uuid.uuid4())).lower()
     # Same durable checkpointing the server process gets (src/checkpoint.py) -- a crashed
-    # headless run's thread can then be resumed instead of redrafting its gated stage.
+    # headless run's thread can then be resumed instead of redrafting its gated stage. A saver
+    # that can't reach its tables raises here: no run without it.
     from src import checkpoint
+    from src.db import pool
 
-    await checkpoint.attach_sqlite_checkpointer(graph)
-    # close_checkpointer here is load-bearing, not cosmetic: aiosqlite's Connection spawns its
-    # worker thread as non-daemon (aiosqlite/core.py Connection.__init__: `Thread(target=...)`,
-    # no daemon=True), so an open connection blocks process exit forever even after this
-    # coroutine returns/raises -- sys.exit() only raises SystemExit in the main thread, the
-    # interpreter still waits on every live non-daemon thread. Observed live 2026-09-09: five
-    # run_headless.py processes (one this run's own) sat alive for hours after finishing --
-    # each had printed its final report and had nothing left to do -- because nothing here ever
-    # closed the connection this attach opened. try/finally around the whole pipeline is the fix;
-    # a bare call after the pipeline would skip it on any raised exception, which is exactly the
-    # case (a provisioning failure, an unhandled node error) most likely to need cleanup most.
+    await checkpoint.attach_checkpointer(graph)
+    # Closed at the end, a raised exception included (try/finally): the saver's pool and the app pool, so their
+    # connections end with a clean logout rather than being dropped when the process exits.
     try:
         # One owner per sandbox (O1/O2): this process beats the thread's heartbeat for its whole run
         # -- the server's run_active badge reads it, and every other process refuses to drive the
@@ -275,6 +270,7 @@ async def run(args: argparse.Namespace) -> int:
             return await _run_pipeline(args, thread_id)
     finally:
         await checkpoint.close_checkpointer()
+        await pool.reset()
 
 
 def _abandoned(outcome: dict) -> bool:
@@ -964,7 +960,7 @@ def _demo() -> None:
     )
     module = sys.modules[__name__]
     with tempfile.TemporaryDirectory() as beats, patch.object(run_activity, "_HEARTBEAT_DIR", Path(beats)), \
-            patch.object(checkpoint, "attach_sqlite_checkpointer", AsyncMock()), \
+            patch.object(checkpoint, "attach_checkpointer", AsyncMock()), \
             patch.object(checkpoint, "close_checkpointer", AsyncMock()), \
             patch.object(run_activity, "driven_elsewhere", lambda thread: thread in run_activity._beating), \
             patch.object(module, "_run_pipeline", AsyncMock(side_effect=AssertionError("no row, no provision"))):
@@ -1002,10 +998,11 @@ def _demo() -> None:
     assert not closed and not owned.discarded and registry.get("t-owned") is None, (closed, owned.discarded)
 
     # R2: an abandoned run (here a failed provision) closes its row through the real close_session
-    # (a fake pool), and the teardown that schedules is drained before the beat ends and the
-    # checkpointer closes.
+    # (a fake pool), and the teardown that schedules is drained before the beat ends, then the
+    # checkpointer and the app pool close.
     import contextlib
 
+    from src.db import pool as db_pool
     from src.metrics_report_store import _FakeDb
 
     order: list[str] = []
@@ -1049,9 +1046,9 @@ def _demo() -> None:
     registry.set("t-abandoned", SandboxSession("t-abandoned", "localhost", 0, ""))  # a container to tear down
     with tempfile.TemporaryDirectory() as tmp, _demo_run_start_stubs(_get), \
             patch.object(run_activity, "heartbeat", _beat), patch.object(run_activity, "driven_elsewhere", lambda _t: False), \
-            patch.object(checkpoint, "attach_sqlite_checkpointer", AsyncMock()), \
+            patch.object(checkpoint, "attach_checkpointer", AsyncMock()), \
             patch.object(checkpoint, "close_checkpointer", AsyncMock(side_effect=lambda: order.append("close_checkpointer"))), \
-            patch.object(session_store, "_get_pool", AsyncMock(return_value=_FakeDb())), \
+            _FakeDb().patched(), patch.object(db_pool, "reset", AsyncMock(side_effect=lambda: order.append("pool reset"))), \
             patch.object(sandbox_factory, "schedule_teardown", _schedule), patch.object(sandbox_factory, "drain_teardowns", _drain), \
             patch.object(module, "get_sandbox_provider", lambda: failing), patch.object(sandbox_factory, "_provider", failing):
         args.requirements_file = str(Path(tmp) / "req.md")
@@ -1062,7 +1059,7 @@ def _demo() -> None:
         except RuntimeError as exc:
             assert str(exc) == "docker create failed", exc
     # The stop finished inside the beat: drained, not cancelled by asyncio.run's end.
-    assert order == ["schedule", "drain", "stopped", "heartbeat exit", "close_checkpointer"], order
+    assert order == ["schedule", "drain", "stopped", "heartbeat exit", "close_checkpointer", "pool reset"], order
     assert registry.get("t-abandoned") is None
     print("run_headless self-check: ok")
 

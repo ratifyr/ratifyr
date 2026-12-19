@@ -444,10 +444,20 @@ describe("AppShell run start and hydration", () => {
   });
 
   it("hydrates an idle session from the checkpoint", async () => {
-    fetchMock.mockResolvedValue(Response.json({ stages: { "stage-a": { status: "approved" } } }));
+    fetchMock.mockResolvedValue(Response.json({ stages: { "stage-a": { status: "approved" } }, notice: null }));
     renderShell();
     await waitFor(() => expect(setState).toHaveBeenCalledWith({ stages: { "stage-a": { status: "approved" } } }));
     expect(fetchMock).toHaveBeenCalledWith("/api/sessions/thread-1/checkpoint-state");
+    expect(screen.queryByTestId("checkpoint-notice")).toBeNull();
+  });
+
+  it("shows the server's notice for a session whose checkpoint was not kept", async () => {
+    fetchMock.mockResolvedValue(Response.json({ notice: { tone: "info", text: "Its run details weren't kept." } }));
+    renderShell();
+    const notice = await screen.findByTestId("checkpoint-notice");
+    expect(notice.textContent).toBe("Its run details weren't kept.");
+    expect(notice.className).toContain("ui-notice-info");
+    expect(setState).not.toHaveBeenCalled();
   });
 
   it("does not hydrate before the agent is ready, or from an empty or failed read", async () => {

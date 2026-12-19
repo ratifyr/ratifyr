@@ -11,7 +11,8 @@ param([switch]$NoRebuild, [int]$ShutdownTimeout = 30)
 Set-Location $PSScriptRoot
 
 # Stops the process listening on $Port (or $ProcessId). An agent started by `python main.py` wrote
-# a shutdown token to agent\data\shutdown-<port>.token: POST it to /admin/shutdown and the agent
+# a shutdown token to <temp>\ratifyr-agent\shutdown-<port>.token (agent/src/scratch.py; <temp> is Python's
+# tempfile.gettempdir(): TMPDIR, TEMP or TMP, the first one set): POST it to /admin/shutdown and the agent
 # runs its own shutdown -- cancels graph runs and stops their CLI turns inside the sandboxes --
 # before exiting. taskkill /F alone skips all of that, and a turn left running keeps editing the
 # session's workspace with nobody waiting on it. Only after $ShutdownTimeout seconds (or straight
@@ -21,7 +22,8 @@ Set-Location $PSScriptRoot
 # out of reach entirely.
 function Stop-AgentGracefully([int]$ProcessId, [int]$Port, [switch]$AlreadyStopping) {
     $asked = $false
-    $tokenFile = Join-Path $PSScriptRoot "agent\data\shutdown-$Port.token"
+    $temp = @($env:TMPDIR, $env:TEMP, $env:TMP) | Where-Object { $_ } | Select-Object -First 1
+    $tokenFile = Join-Path $temp "ratifyr-agent\shutdown-$Port.token"
     if (Test-Path $tokenFile) {
         try {
             $token = (Get-Content -Raw $tokenFile).Trim()
@@ -60,11 +62,15 @@ if (-not $NoRebuild) {
         # "latest upstream" tail layers) instead of reusing whatever the layer cache last fetched.
         # --pull: the pinned base and the other FROM images are re-checked against the registry, not
         # taken from whatever this machine cached at its last build.
-        # BASE_IMAGE is ratifyr/images' toolchain, pinned by digest in the Dockerfile (an all-zero
-        # placeholder until it is published). AIDW_TOOLCHAIN_IMAGE names a local build instead (an
-        # image id or a local name such as ratifyr-toolchain:dev); a local base is never pulled.
+        # BASE_IMAGE is ratifyr/images' toolchain, pinned by digest in .github/base-images.lock, as
+        # ci.yml and release.yml pass it (the Dockerfile's own default is an all-zero placeholder).
+        # AIDW_TOOLCHAIN_IMAGE names a local build instead (an image id or a local name such as
+        # ratifyr-toolchain:dev); a local base is never pulled.
         # AIDW_SCANBASE_IMAGE / AIDW_CODESCAN_IMAGE do the same for the two scanner images.
-        $base = if ($env:AIDW_TOOLCHAIN_IMAGE) { @("--build-arg", "BASE_IMAGE=$env:AIDW_TOOLCHAIN_IMAGE") } else { @("--pull") }
+        # @(...) around the whole if: a one-item result unrolls to a bare string, and splatting a
+        # string passes it one character at a time (- - p u l l).
+        $lockedBase = (Select-String -Path .github\base-images.lock -Pattern '^BASE_IMAGE=').Line
+        $base = @(if ($env:AIDW_TOOLCHAIN_IMAGE) { "--build-arg", "BASE_IMAGE=$env:AIDW_TOOLCHAIN_IMAGE" } else { "--pull", "--build-arg", $lockedBase })
         if ($env:AIDW_SCANBASE_IMAGE) { $base += @("--build-arg", "SCANBASE_IMAGE=$env:AIDW_SCANBASE_IMAGE") }
         if ($env:AIDW_CODESCAN_IMAGE) { $base += @("--build-arg", "CODESCAN_IMAGE=$env:AIDW_CODESCAN_IMAGE") }
         docker build @base --build-context src=agent/src --build-context repo=. --build-arg "AIDW_LATEST_REFRESH=$(Get-Date -Format o)" -t ratifyr-sandbox:latest agent/sandbox-image

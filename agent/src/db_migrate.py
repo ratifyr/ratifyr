@@ -1,5 +1,6 @@
-"""Tiny SQL Server migration runner -- no ORM, no Alembic, just numbered .sql files plus a
-tracking table. `agent/db/migrations/*.sql` is the single DDL source of truth.
+"""Tiny migration runner -- no ORM, no Alembic, just numbered .sql files plus a tracking table, connected
+as the schema owner (pool.sync_tx(as_owner=True)). `agent/db/migrations/postgres/*.sql` (dialect.migrations_dir)
+is the single DDL source of truth.
 
 Run: `cd agent && uv run python -m src.db_migrate` (deploy.yml's pre-swap step adds `--pre-deploy`).
 """
@@ -9,22 +10,10 @@ from __future__ import annotations
 import argparse
 import logging
 from itertools import takewhile
-from pathlib import Path
 
-from . import db
+from .db import dialect, pool
 
 logger = logging.getLogger(__name__)
-
-MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "db" / "migrations"
-
-_CREATE_TRACKING_TABLE = """
-IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'schema_migrations' AND schema_id = SCHEMA_ID('dbo'))
-CREATE TABLE dbo.schema_migrations (
-    filename    NVARCHAR(255) NOT NULL PRIMARY KEY,
-    applied_at  DATETIME2(0)  NOT NULL DEFAULT SYSUTCDATETIME()
-);
-"""
-
 
 # A migration that is safe to apply while the OLD agent still serves traffic -- additive only: new
 # tables, new nullable columns, new indexes -- says so with this exact first line. deploy.yml's
@@ -51,39 +40,28 @@ def run(*, pre_deploy: bool = False) -> list[str]:
     applied this run -- empty on a repeat run, since that's the idempotency contract.
     `pre_deploy` (deploy.yml, before the bicep revision swap): only _pre_deploy_prefix of them; the
     rest wait for the post-deploy run."""
-    conn = db.connect()
-    conn.autocommit = False
-    try:
-        cursor = conn.cursor()
-        cursor.execute(_CREATE_TRACKING_TABLE)
-        conn.commit()
+    with pool.sync_tx(as_owner=True) as tx:
+        tx.run_script(dialect.tracking_table_ddl())
+    with pool.sync_tx(as_owner=True) as tx:
+        applied = {row["filename"] for row in tx.fetch_all("SELECT filename FROM dbo.schema_migrations")}
 
-        cursor.execute("SELECT filename FROM dbo.schema_migrations")
-        applied = {row[0] for row in cursor.fetchall()}
+    pending = [
+        (path.name, path.read_text(encoding="utf-8"))
+        for path in sorted(dialect.migrations_dir().glob("*.sql")) if path.name not in applied
+    ]
+    ready = _pre_deploy_prefix(pending) if pre_deploy else pending
+    if len(ready) < len(pending):
+        logger.info("%d migration(s) wait for the post-deploy run, starting at %s",
+                    len(pending) - len(ready), pending[len(ready)][0])
 
-        pending = [
-            (path.name, path.read_text(encoding="utf-8"))
-            for path in sorted(MIGRATIONS_DIR.glob("*.sql")) if path.name not in applied
-        ]
-        ready = _pre_deploy_prefix(pending) if pre_deploy else pending
-        if len(ready) < len(pending):
-            logger.info("%d migration(s) wait for the post-deploy run, starting at %s",
-                        len(pending) - len(ready), pending[len(ready)][0])
-
-        newly_applied: list[str] = []
-        for name, sql in ready:
-            try:
-                cursor.execute(sql)
-                cursor.execute("INSERT INTO dbo.schema_migrations (filename) VALUES (?)", name)
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-            newly_applied.append(name)
-            logger.info("applied migration %s", name)
-        return newly_applied
-    finally:
-        conn.close()
+    newly_applied: list[str] = []
+    for name, sql in ready:
+        with pool.sync_tx(as_owner=True) as tx:  # one transaction per file: its DDL and its tracking row
+            tx.run_script(sql)
+            tx.execute("INSERT INTO dbo.schema_migrations (filename) VALUES (%s)", name)
+        newly_applied.append(name)
+        logger.info("applied migration %s", name)
+    return newly_applied
 
 
 def _demo() -> None:
@@ -98,17 +76,14 @@ def _demo() -> None:
         "stops at the first unmarked file: 0027 waits behind 0026 for the post-deploy run")
     assert _pre_deploy_prefix(pending[2:]) == [] and _pre_deploy_prefix([]) == []
     assert not _is_pre_deploy(f"-- note\n{PRE_DEPLOY_MARKER}\n"), "only the first line declares it"
-    on_disk = {path.name: path.read_text(encoding="utf-8") for path in MIGRATIONS_DIR.glob("*.sql")}
-    assert not _is_pre_deploy(on_disk["0023_drop_projects.sql"]), "0023 drops a column: only after the code stopped reading it"
-    assert _is_pre_deploy(on_disk["0024_metrics_reports.sql"]) and _is_pre_deploy(on_disk["0025_auth_posture_and_roles.sql"])
-    assert _is_pre_deploy(on_disk["0026_access_matrices.sql"]) and not _is_pre_deploy(on_disk["0027_drop_repo_access_matrix.sql"]), (
-        "0026 is additive; 0027 drops a table, so it waits for the post-deploy run")
+    baseline = (dialect.MIGRATIONS / "postgres" / "0001_baseline.sql").read_text(encoding="utf-8")
+    assert _is_pre_deploy(baseline), "the PostgreSQL baseline only creates, so it may run before the agent swaps"
     print("db_migrate self-check: ok")
 
 
 if __name__ == "__main__":  # pragma: no cover -- cd agent && uv run python -m src.db_migrate [--pre-deploy]
     # argparse, not a bare argv check: a mistyped flag must stop here, never migrate everything early.
-    parser = argparse.ArgumentParser(description="Apply the pending agent/db/migrations/*.sql files.")
+    parser = argparse.ArgumentParser(description="Apply the pending agent/db/migrations/postgres/*.sql files.")
     parser.add_argument(
         "--pre-deploy", action="store_true",
         help="apply only the leading pending files marked as safe before the new agent serves traffic",

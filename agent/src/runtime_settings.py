@@ -1,5 +1,5 @@
-"""Per-session snapshot of `dbo.runtime_settings` (SQL Server, agent/db/migrations/
-0021_create_runtime_settings.sql) -- the live-editable backing store `config.py`'s __getattr__
+"""Per-session snapshot of `dbo.runtime_settings` (agent/db/migrations/
+postgres/0001_baseline.sql) -- the live-editable backing store `config.py`'s __getattr__
 shim reads through, so any of its ~100+ constants can change via the Org Settings UI without a
 redeploy.
 
@@ -36,7 +36,7 @@ from __future__ import annotations
 import contextvars
 import logging
 
-from . import session_store
+from .db import dialect, pool
 
 logger = logging.getLogger(__name__)
 
@@ -60,14 +60,11 @@ def get_raw(key: str) -> str | None:
 
 async def _fetch_all() -> dict[str, str]:
     """Every runtime setting override currently stored (NULL values skipped), as setting_key -> setting_value,
-    read through the shared session_store pool."""
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package; one shared aioodbc pool
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "SELECT setting_key, setting_value FROM dbo.runtime_settings WHERE setting_value IS NOT NULL"
-        )
-        rows = await cur.fetchall()
-        return {row[0]: row[1] for row in rows}
+    read through the common database pool."""
+    rows = await pool.fetch_all(
+        "SELECT setting_key, setting_value FROM dbo.runtime_settings WHERE setting_value IS NOT NULL"
+    )
+    return {row["setting_key"]: row["setting_value"] for row in rows}
 
 
 async def pin_for_session() -> None:
@@ -95,59 +92,44 @@ async def list_overrides() -> dict[str, dict[str, str | None]]:
     read" contract sessions_api.py's own _org_settings_response() already follows for
     org_settings.py). Keyed by setting_key; value is {"value", "updated_by", "updated_at"} (the
     last as an ISO string, or None if the column is NULL)."""
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "SELECT setting_key, setting_value, updated_by, updated_at FROM dbo.runtime_settings "
-            "WHERE setting_value IS NOT NULL"
-        )
-        rows = await cur.fetchall()
-        return {
-            row[0]: {
-                "value": row[1],
-                "updated_by": row[2],
-                "updated_at": row[3].isoformat() if row[3] is not None else None,
-            }
-            for row in rows
+    rows = await pool.fetch_all(
+        "SELECT setting_key, setting_value, updated_by, updated_at FROM dbo.runtime_settings "
+        "WHERE setting_value IS NOT NULL"
+    )
+    return {
+        row["setting_key"]: {
+            "value": row["setting_value"],
+            "updated_by": row["updated_by"],
+            "updated_at": row["updated_at"].isoformat() if row["updated_at"] is not None else None,
         }
+        for row in rows
+    }
 
 
 async def set_value(key: str, formatted_value: str, updated_by: str) -> None:
-    """MERGE upsert against one row. `formatted_value` must already be in the exact string shape
+    """Upsert against one row. `formatted_value` must already be in the exact string shape
     the setting's own parser expects (a CSV-style setting gets "a,b,c", a JSON-typed setting gets
     real JSON text) -- callers (the Settings API, task 7) run the setting's formatter before this,
     never json.dumps() an arbitrary Python value here. Takes effect for the NEXT session pinned,
     not any already-running one -- there is no cache to invalidate."""
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            """
-            MERGE dbo.runtime_settings AS target
-            USING (SELECT ? AS setting_key) AS src
-              ON target.setting_key = src.setting_key
-            WHEN MATCHED THEN UPDATE SET setting_value = ?, updated_by = ?, updated_at = SYSUTCDATETIME()
-            WHEN NOT MATCHED THEN INSERT (setting_key, setting_value, updated_by) VALUES (?, ?, ?);
-            """,
-            key,
-            formatted_value, updated_by,
-            key, formatted_value, updated_by,
-        )
+    await pool.execute(
+        dialect.upsert("dbo.runtime_settings", ["setting_key"], ["setting_value", "updated_by"], set_now=["updated_at"]),
+        key, formatted_value, updated_by,
+    )
 
 
 async def delete_value(key: str, updated_by: str) -> None:  # noqa: ARG001 -- updated_by kept for signature symmetry with set_value; DELETE has no audit column to write it into
     """Clear an override, reverting `key` to config.py's env-var/default tier for the next session
     pinned. Removes the row entirely rather than setting setting_value to NULL -- same "absent
     means no override" contract migration 0021 documents, one less state to reason about."""
-    pool = await session_store._get_pool()  # noqa: SLF001
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("DELETE FROM dbo.runtime_settings WHERE setting_key = ?", key)
+    await pool.execute("DELETE FROM dbo.runtime_settings WHERE setting_key = %s", key)
 
 
 def _demo() -> None:
     """Offline self-check: `cd agent && uv run python -m src.runtime_settings`. No live DB in this
     environment -- exercises only the ContextVar contract (unpinned vs. pinned-but-unset vs.
-    pinned-and-set), not the SQL itself. The MERGE/SELECT/DELETE statements are verified against a
-    real DB the same way org_settings.py's own self-check defers its SQL verification."""
+    pinned-and-set), not the SQL itself. The upsert/SELECT/DELETE statements run on a live database in
+    tests/test_db_contract.py."""
     # Unpinned (no pin_for_session() ever called in this context) -- must be None, never a
     # KeyError/AttributeError, so config.py's shim can unconditionally fall through.
     assert get_raw("SPEC_MAX_VERIFY_CYCLES") is None, get_raw("SPEC_MAX_VERIFY_CYCLES")

@@ -328,10 +328,9 @@ check "homes: /home/vscode vscode 0700; /home/agent agent:aidw 0700 holding the 
 A run -- 'test -r ~/.copilot/config.json && test -w ~/.claude/.caveman-nudge-shown && test -r ~/.config/rtk/config.toml'
 EOF
 
-check "the agent can't write /opt/aidw/{fakeidp,bin,tools,tools/bin,semgrep-rules}, /opt/aidw-hooks, /opt/aidw or the scanners in /opt/ratifyr" "$C" <<'EOF'
-for d in /opt/aidw/fakeidp /opt/aidw-hooks /opt/aidw/tools/bin /opt/aidw/tools /opt/aidw/bin /opt/aidw/semgrep-rules /opt/aidw \
-         /opt/ratifyr /opt/ratifyr/tools/trivy/bin /opt/ratifyr/codescan/venv/bin /opt/ratifyr/codescan/semgrep-rules \
-         /opt/ratifyr/data /licenses; do
+check "the agent can't write /opt/aidw/{fakeidp,bin,tools,tools/bin}, /opt/aidw-hooks, /opt/aidw, /opt/ratifyr or /licenses" "$C" <<'EOF'
+for d in /opt/aidw/fakeidp /opt/aidw-hooks /opt/aidw/tools/bin /opt/aidw/tools /opt/aidw/bin /opt/aidw \
+         /opt/ratifyr /licenses; do
   agent_denied "touch $d/aidw-t1-x" || exit 1
 done
 for f in /opt/aidw/fakeidp/server.js /opt/aidw-hooks/require-skills-stop.mjs /opt/aidw/bin/run-as-agent \
@@ -345,15 +344,18 @@ A run -- 'touch /opt/aidw/tools/mise/x /opt/aidw/tools/python/x /opt/aidw/tools/
 [[ -z $(find /opt/aidw -maxdepth 2 -user agent ! -path /opt/aidw/cache ! -path /opt/aidw/tools/mise ! -path /opt/aidw/tools/python ! -path /opt/aidw/tools/dotnet ! -path '/opt/aidw/cache/*') ]]
 EOF
 
-check "the trivy DB ships only as its archive (no unpacked tree), which matches its recorded sha256" "$C" <<'EOF'
-[[ ! -e /opt/ratifyr/data/trivy && -s /opt/ratifyr/data/trivy-db.tar.gz ]] &&
-(cd /opt/ratifyr/data && sha256sum -c --quiet trivy-db.tar.gz.sha256) &&
+check "the image ships no scanner: the full check runs in a scan box, the quick checks' tools are a mount" "$C" <<'EOF'
+for t in trivy syft gitleaks scc osv-scanner semgrep checkov lizard interrogate; do
+  ! command -v "$t" >/dev/null || { echo "$t is in the image"; exit 1; }
+done
+[[ ! -e /opt/ratifyr/codescan && ! -e /opt/ratifyr/tools && ! -e /opt/ratifyr/data ]] &&
+[[ $(readlink /usr/local/bin/bandit) == /opt/ratifyr/codescan/bandit/bin/bandit ]] &&
 [[ -z $(find / -xdev -name trivy.db 2>/dev/null | head -1) ]]
 EOF
 
 # R4/R13 (Task 5): vscode owned the lint and test toolchains and the trivy/OSV databases the scanners
 # read -- outside the agent's reach, but not the root-owned files R13's toolchain digest vouches for.
-check "everything else under /opt/aidw is root's, and all of /opt/ratifyr (the scanners, their DBs) and /licenses" "$C" <<'EOF'
+check "everything else under /opt/aidw is root's, and all of /opt/ratifyr (the toolchain's CPython builds) and /licenses" "$C" <<'EOF'
 odd=$(find /opt/aidw \( -path /opt/aidw/cache -o -path /opt/aidw/tools/mise -o -path /opt/aidw/tools/python -o -path /opt/aidw/tools/dotnet \) -prune -o ! -user root -print | head -5)
 odd+=$(find /opt/ratifyr /licenses ! -user root -print | head -5)
 [[ -z $odd ]] || { echo "$odd"; exit 1; }

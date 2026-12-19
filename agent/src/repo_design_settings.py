@@ -24,7 +24,8 @@ from urllib.parse import parse_qsl, urlsplit
 import defusedxml.ElementTree as ET  # a repo's SVG logo is untrusted input
 import yaml
 
-from . import org_settings, session_store, sql_exec
+from . import org_settings
+from .db import dialect, pool
 from .gates.design_static_checks import NAMED_COLORS
 
 # The DESIGN.md format spec's frontmatter is a leading `---\n...\n---` YAML block (impeccable's
@@ -74,29 +75,17 @@ class EffectiveDesignMd:
 
 async def get_design_md(owner: str, repo: str) -> str | None:
     """The repository's own DESIGN.md override from the database, or None when it has none."""
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package; one shared aioodbc pool
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "SELECT design_md FROM dbo.repo_design_settings WHERE owner = ? AND repo = ?", owner, repo,
-        )
-        row = await cur.fetchone()
-    return row[0] if row and row[0] else None
+    return await pool.fetch_val(
+        "SELECT design_md FROM dbo.repo_design_settings WHERE owner = %s AND repo = %s", owner, repo,
+    ) or None
 
 
 async def set_design_md(owner: str, repo: str, design_md: str | None, updated_by: str | None) -> None:
     """None/blank clears the repo override, falling back to the org default again -- same
     "None or blank clears the setting" convention as org_settings.set_support_repo."""
     value = (design_md or "").strip() or None
-    await sql_exec.execute(
-        """
-        MERGE dbo.repo_design_settings AS target
-        USING (SELECT ? AS owner, ? AS repo) AS src
-          ON target.owner = src.owner AND target.repo = src.repo
-        WHEN MATCHED THEN UPDATE SET design_md = ?, updated_by = ?, updated_at = SYSUTCDATETIME()
-        WHEN NOT MATCHED THEN INSERT (owner, repo, design_md, updated_by) VALUES (?, ?, ?, ?);
-        """,
-        owner, repo,
-        value, updated_by,
+    await pool.execute(
+        dialect.upsert("dbo.repo_design_settings", ["owner", "repo"], ["design_md", "updated_by"], set_now=["updated_at"]),
         owner, repo, value, updated_by,
     )
 
@@ -1197,7 +1186,7 @@ def _demo_linear_asset_refs() -> None:
 
 def _demo() -> None:
     """Offline self-check: no live DB in this environment (same limitation as org_settings.py's own
-    self-check), so this exercises the pure frontmatter parser only. The MERGE/SELECT SQL and the
+    self-check), so this exercises the pure frontmatter parser only. The upsert/SELECT SQL and the
     repo-vs-org fallback are verified against a real DB per this change's own verification plan."""
     with_tokens = """---
 name: Test

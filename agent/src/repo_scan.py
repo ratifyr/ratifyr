@@ -60,6 +60,7 @@ fixtures in `_demo()` so a mismatch shows up as a parse failure rather than sile
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import csv
 import hashlib
 import io
@@ -103,20 +104,20 @@ SBOM_PATH = ".ai-dev-workflow/sbom.json"
 # against -- SBOM_PATH itself is overwritten by every subsequent scan.
 SBOM_BASELINE_PATH = ".ai-dev-workflow/sbom-baseline.json"
 
-# Where the sandbox image copies ratifyr/images' scanners (agent/sandbox-image/Dockerfile COPY
-# --from scanbase and codescan, at those images' own paths). Image facts, not tunables.
+# Where ratifyr/images' codescan image keeps its scanners -- the scan box runs that image
+# (sandbox/scan_box.py); the sandbox image copies the quick checks' share. Image facts, not tunables.
 SCANNER_TOOLS_DIR = "/opt/ratifyr/tools"
 CODESCAN_DIR = "/opt/ratifyr/codescan"
 # codescan's eslint-security toolchain (config + its own node_modules, no .bin links); its tools run
-# under the sandbox's newest Node.
+# under the image's /usr/local/bin/node (codescan's own node; the sandbox's newest).
 LINT_DIR = f"{CODESCAN_DIR}/lint"
 NODE = "/usr/local/bin/node"
 # codescan's MIT semgrep rule packs and the baked offline OSV database. Overridable so a
 # differently-built image can move them without a code change.
 SEMGREP_RULES_DIR = os.environ.get("AIDW_SEMGREP_RULES_DIR", f"{CODESCAN_DIR}/semgrep-rules")
 OSV_DB_DIR = os.environ.get("AIDW_OSV_DB_DIR", "/opt/ratifyr/data/osv")
-# Fresher vulnerability data (sandbox/scan_data.py): the session's read-only scan-data volume once a
-# refresh has filled it, else the image's baked copy. Chosen by presence where the scanner runs --
+# Fresher vulnerability data (sandbox/scan_data.py): the scan box's read-only scan-data volume once a
+# refresh has filled it, else the scan image's baked copy. Chosen by presence where the scanner runs --
 # never by container env, which a platform exec's clean environment (R3) never sees -- so the agent's
 # scans and the platform's trivy version probe (the recorded db_version) read the same database.
 _SCAN_DATA_CURRENT = "/opt/aidw/scandata/current"
@@ -129,13 +130,12 @@ def _scan_data_dir(subdir: str, baked: str) -> str:
 
 
 OSV_DB_DIR_SH = _scan_data_dir("osv-db", OSV_DB_DIR)
-# trivy's database has no baked tree to fall back to: the image ships it as an archive that
-# sandbox/scan_data.py unpacks into the scan-data volume (owner decision 2026-11-22), so the volume is
-# its only home -- and a scan with no database there fails with this reason instead of scanning blind.
-TRIVY_DB_DIR = f"{_SCAN_DATA_CURRENT}/trivy-cache"
+# trivy's too: codescan bakes a ready cache dir. A scan with no database at either place fails with
+# this reason instead of scanning blind.
+TRIVY_DB_DIR = _scan_data_dir("trivy-cache", "/opt/ratifyr/data/trivy")
 TRIVY_CACHE_ARG = f"--cache-dir {TRIVY_DB_DIR}"
-TRIVY_NO_DB = ("no trivy vulnerability database: the session's scan-data volume holds none -- sandbox/scan_data.py "
-               "unpacks the image's archive into it at session start (the agent log names why that did not happen)")
+TRIVY_NO_DB = ("no trivy vulnerability database: neither the scan image nor its scan-data volume holds one "
+               "(sandbox/scan_data.py; the agent log names why)")
 _TRIVY_DB_GUARD = f'[ -s {TRIVY_DB_DIR}/db/metadata.json ] || {{ echo "{TRIVY_NO_DB}"; exit 3; }}; '
 OSV_DB_ARG = f"--local-db-path {OSV_DB_DIR_SH}"
 
@@ -3317,15 +3317,16 @@ class ToolSpec:
     builds_tree: bool = False
 
 
-# Where the image puts each scanner (agent/sandbox-image/Dockerfile copies ratifyr/images' scanbase and
-# codescan to their own root-owned paths): a scan and its version probe run the root-owned binary by
-# ABSOLUTE path (Auth Phase 3a, R2/R13), never a name looked up on a PATH something else could answer
-# on. Image facts, not tunables. bandit's and eslint-security's commands come from the sandbox-copied
-# gates/quick_scan.py: eslint's is already absolute; bandit's name resolves on verify mode's
-# root-owned-only PATH (the image's /usr/local/bin link to codescan's bandit).
+# Where the scan image (ratifyr/images' codescan, the scan box) keeps each scanner, root-owned: a scan and
+# its version probe run the binary by ABSOLUTE path (Auth Phase 3a, R2/R13), never a name looked up on a
+# PATH something else could answer on. Image facts, not tunables. bandit's and eslint-security's commands
+# come from the sandbox-copied gates/quick_scan.py: eslint's is already absolute; bandit's name resolves
+# to codescan's /usr/local/bin link in the box and, in the sandbox, to the image's link into the
+# read-only mount of the scan image's copy (sandbox/scan_box.quick_tools_args).
 _BIN: dict[str, str] = {
     **{t: f"{SCANNER_TOOLS_DIR}/{t}/bin/{t}" for t in ("scc", "gitleaks", "trivy", "osv-scanner", "syft")},
-    **{t: f"{CODESCAN_DIR}/venv/bin/{t}" for t in ("lizard", "semgrep", "checkov", "interrogate", "bandit")},
+    **{t: f"{CODESCAN_DIR}/venv/bin/{t}" for t in ("lizard", "semgrep", "checkov", "interrogate")},
+    "bandit": f"{CODESCAN_DIR}/bandit/bin/bandit",  # a venv of its own: the sandbox mounts it for the Stop hook
     "jscpd": f"{NODE} {LINT_DIR}/node_modules/jscpd/run-jscpd.js",
     "grep": "/usr/bin/grep", "git": "/usr/bin/git", "python3": "/usr/bin/python3", "dotnet": "/usr/bin/dotnet",
 }
@@ -3627,8 +3628,8 @@ async def org_gitleaks_allowlist() -> tuple[tuple[str, ...], tuple[str, ...]]:
     return _parse(settings.gitleaks_extra_stopwords), _parse(settings.gitleaks_extra_allow_paths)
 
 # Every command is offline by construction: no `--config auto`, no DB update, no registry fetch.
-# The databases are baked into the sandbox image at build time (ratifyr/images' scanbase and
-# codescan, copied in by agent/sandbox-image/Dockerfile), or refreshed into the scan-data volume.
+# The databases are baked into the scan image at its build (ratifyr/images' codescan), or refreshed into
+# the scan-data volume (sandbox/scan_data.py).
 # ONE deliberate exception: `outdated` (bottom of the tuple) asks the live registries which
 # packages have newer releases -- staleness cannot be measured offline. It is strictly fail-open,
 # excluded from content_hash, and NOT in any profile: only metrics_compute_node opts into it.
@@ -3948,6 +3949,11 @@ PROFILES: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# The tools a scan box runs (sandbox/scan_box.py): Code Health's, the static tools that neither run
+# repository code nor need an install, so a read-only copy of the files is all they need. The rest need
+# the workspace's toolchain, its .git or a build, and run in the session sandbox.
+BOX_TOOLS = frozenset(PROFILES["code_health"])
+
 # Tools whose only output is measurement, skipped entirely when a gate caller passes
 # include_metrics=False.
 METRIC_ONLY_TOOLS = frozenset({"scc", "git-churn", "dotnet-docs", "syft", "outdated"})
@@ -4159,11 +4165,16 @@ async def run_repo_scan(
     root: str | None = None,
     browser_outcomes: dict[str, str] | None = None,
     scan_policy: Sequence[Mapping[str, Any]] | None = None,
+    box: Any = None,
 ) -> ScanReport:
-    """Runs the selected tools in the sandbox and returns one deduplicated report.
+    """Runs the selected tools and returns one deduplicated report: BOX_TOOLS in one scan box
+    (sandbox/scan_box.py) holding a read-only copy of the tree -- the extraction at `root`, else the live
+    tree's committable files -- and every other tool in the sandbox. A box that cannot start fails its
+    tools (status "failed", the reason in their notes), like any tool that cannot run. `box`: one the
+    caller already opened on this scan's tree (code_health, under its agent sweep), used instead.
 
     `root` (code_health.extract_commit's clean extraction of one commit): every probe and command
-    runs `cd <root> &&`, tool output lands in `<root>/agent-work/` (outside the repo), the any-depth
+    runs `cd <root> &&` (the box's copy of it: scan_box.TREE), tool output lands in `<root>/agent-work/` (outside the repo), the any-depth
     non-application excludes are dropped (_root_mode_specs), `<root>/` is stripped from tool output
     before parsing and a leading `/` from finding paths, so every path is repo-relative, and the
     report carries `ignored_prefixes=frozenset()` -- is_non_application_path's root rule. The SBOM
@@ -4184,28 +4195,26 @@ async def run_repo_scan(
     default to empty, today's exact behavior. Non-empty only when `"gitleaks"` was actually
     selected for this scan -- rebuilding its command is otherwise wasted work.
     """
+    from .sandbox import scan_box  # local: keeps the pure half importable without the sandbox package
+
     selected = _with_live_commands(
         select_tools(profile, tools, include_metrics), gitleaks_extra_stopwords, gitleaks_extra_allow_paths
     )
     if root is not None:
-        selected = _root_mode_specs(selected, gitleaks_extra_stopwords, gitleaks_extra_allow_paths, root=root)
-    await _prepare_output_dirs(provider, thread_id, root)
-    findings, fragments, tool_runs = await _run_tools(provider, thread_id, selected, root)
-
-    # Drop licence findings for optional native packages the lockfile itself says cannot install on
-    # this target. See uninstallable_lock_packages: without this, a counter app with no image code
-    # reported LGPL obligations from `@img/sharp-win32-arm64` on a linux/x64 container.
-    if root is not None:
-        # checkov reports `/infra/main.tf` relative to --directory; repo-relative has no leading `/`.
-        findings = [replace(f, file=f.file.lstrip("/")) if f.file.startswith("/") else f for f in findings]
-    from .code_health import platform_written_paths  # local: code_health imports this module
-
-    findings = drop_platform_written(findings, platform_written_paths())
-    dropped_platform_licences, direct_dependencies = await _drop_uninstallable_licences(
-        provider, thread_id, findings, root=root
-    )
-    if dropped_platform_licences:
-        findings = dropped_platform_licences
+        selected = [
+            _root_mode_specs([spec], gitleaks_extra_stopwords, gitleaks_extra_allow_paths,
+                             root=scan_box.TREE if spec.name in BOX_TOOLS else root)[0]
+            for spec in selected
+        ]
+    async with contextlib.AsyncExitStack() as stack:
+        box_error = ""
+        if box is None:
+            box, box_error = await _open_scan_box(stack, provider, thread_id, selected, root)
+        if any(spec.name not in BOX_TOOLS for spec in selected):
+            await _prepare_output_dirs(provider, thread_id, root)
+        findings, fragments, tool_runs = await _run_tools(provider, thread_id, selected, root, box, box_error)
+        findings, direct_dependencies, sbom_raw = await _settle_findings(
+            provider, thread_id, findings, tool_runs, root, box)
 
     eval_result = await _eval_layer(provider, thread_id, browser_outcomes) if include_eval else {}
 
@@ -4229,8 +4238,55 @@ async def run_repo_scan(
         scan_policy=tuple(dict(s) for s in scan_policy),
     )
 
-    await _persist_scan_artifacts(provider, thread_id, report, tool_runs, root, report_path)
+    await _persist_scan_artifacts(provider, thread_id, report, sbom_raw, report_path)
     return report
+
+
+async def _open_scan_box(
+    stack: contextlib.AsyncExitStack, provider: Any, thread_id: str, selected: list[ToolSpec], root: str | None,
+) -> tuple[Any, str]:
+    """The scan box for this scan's box tools, entered on `stack`, on the extraction at `root` or the live
+    tree: (box, ""), (None, why it did not start), or (None, "") when no box tool is selected."""
+    from .sandbox import scan_box
+
+    if not any(spec.name in BOX_TOOLS for spec in selected):
+        return None, ""
+    try:
+        return await stack.enter_async_context(scan_box.open_box(
+            provider, thread_id, source=root or "live",
+            # ponytail: every tool's limit end to end, as if none ran at the same time; the box is
+            # removed when the scan ends, this only bounds one a crashed agent leaves behind.
+            lifetime_seconds=int(workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS) * (len(selected) + 2),
+        )), ""
+    except Exception as exc:  # noqa: BLE001 -- a scan degrades, never raises (run_repo_scan's docstring)
+        logger.warning("repo_scan: no scan box for thread %s: %s", thread_id, exc)
+        return None, f"the scan box did not start: {exc}"
+
+
+async def _settle_findings(
+    provider: Any, thread_id: str, findings: list[Finding], tool_runs: list[dict[str, Any]], root: str | None,
+    box: Any,
+) -> tuple[list[Finding], Any, str | None]:
+    """The scan's findings made final, and what must be read before the box goes: (findings, the direct
+    dependencies, the SBOM's raw JSON or None). Read where the tree is: the box's copy when there is one
+    (code_health removes the extraction once copied)."""
+    from .code_health import platform_written_paths  # local: code_health imports this module
+    from .sandbox import scan_box
+
+    if root is not None:
+        # checkov reports `/infra/main.tf` relative to --directory; repo-relative has no leading `/`.
+        findings = [replace(f, file=f.file.lstrip("/")) if f.file.startswith("/") else f for f in findings]
+    findings = drop_platform_written(findings, platform_written_paths())
+    # Drop licence findings for optional native packages the lockfile itself says cannot install on
+    # this target. See uninstallable_lock_packages: without this, a counter app with no image code
+    # reported LGPL obligations from `@img/sharp-win32-arm64` on a linux/x64 container.
+    tree, tree_root = (box, scan_box.TREE) if box is not None else (provider, root)
+    dropped_platform_licences, direct_dependencies = await _drop_uninstallable_licences(
+        tree, thread_id, findings, root=tree_root)
+    # The full SBOM (syft is a box tool), only when syft ran this time.
+    syft_ok = any(run["name"] == "syft" and run["status"] == "ok" for run in tool_runs)
+    sbom_raw = await _read_output(box, thread_id, "agent-work/sbom.json", scan_box.TREE) if box is not None and syft_ok else None
+    return dropped_platform_licences or findings, direct_dependencies, sbom_raw
 
 
 async def _prepare_output_dirs(provider: Any, thread_id: str, root: str | None) -> None:
@@ -4250,23 +4306,32 @@ async def _prepare_output_dirs(provider: Any, thread_id: str, root: str | None) 
 
 async def _run_tools(
     provider: Any, thread_id: str, selected: list[ToolSpec], root: str | None,
+    box: Any = None, box_error: str = "",
 ) -> tuple[list[Finding], list[dict[str, Any]], list[dict[str, Any]]]:
-    """(findings, metric fragments, run records) from running every selected tool.
+    """(findings, metric fragments, run records) from running every selected tool: BOX_TOOLS in `box`
+    (in scan_box.TREE; with no box, each fails with `box_error`), the rest in the sandbox.
 
-    Each tool is an independent sandbox exec writing its own agent-work/ output file, so they
+    Each tool is an independent exec writing its own agent-work/ output file, so they
     run concurrently -- wall clock drops from sum-of-tools to roughly the longest tool, which is
     what makes per-stage background refresh scans affordable. gather() preserves call order, so
     findings accumulate in `selected` order exactly as the sequential loop did."""
+    from .sandbox import scan_box
+
     findings: list[Finding] = []
     fragments: list[dict[str, Any]] = []
     tool_runs: list[dict[str, Any]] = []
-    # ponytail: fixed concurrency of 3 (semgrep/trivy/osv are CPU+memory heavy in one container);
-    # make it an env knob if a bigger sandbox shows headroom.
-    semaphore = asyncio.Semaphore(3)
+    # ponytail: fixed concurrency of 3 per container (semgrep/trivy/osv are CPU+memory heavy);
+    # make it an env knob if a bigger host shows headroom.
+    semaphores = {True: asyncio.Semaphore(3), False: asyncio.Semaphore(3)}
 
     async def _bounded(spec: ToolSpec) -> tuple[dict[str, Any], list[Finding], dict[str, Any]]:
-        """Runs one tool while holding the concurrency semaphore."""
-        async with semaphore:
+        """Runs one tool where it belongs while holding that container's concurrency semaphore."""
+        boxed = spec.name in BOX_TOOLS
+        if boxed and box is None:
+            return {**_run_record(spec), "status": "failed", "notes": box_error or "no scan box"}, [], {}
+        async with semaphores[boxed]:
+            if boxed:
+                return await _run_one(box, thread_id, spec, root=scan_box.TREE)
             return await _run_one(provider, thread_id, spec, root=root)
 
     for run, tool_findings, fragment in await asyncio.gather(*(_bounded(spec) for spec in selected)):
@@ -4293,19 +4358,16 @@ async def _eval_layer(provider: Any, thread_id: str, browser_outcomes: dict[str,
 
 
 async def _persist_scan_artifacts(
-    provider: Any, thread_id: str, report: ScanReport, tool_runs: list[dict[str, Any]],
-    root: str | None, report_path: str | None,
+    provider: Any, thread_id: str, report: ScanReport, sbom_raw: str | None, report_path: str | None,
 ) -> None:
-    """Writes the full SBOM to SBOM_PATH when syft ran -- not the small summary parse_syft hands to
-    `metrics`; persisted as its own artifact for the same reason the dashboard report is: too large to
-    round-trip through the sandbox's ephemeral agent-work/ on every caller that wants it -- and the
+    """Writes the full SBOM (syft's, when it ran) to SBOM_PATH -- not the small summary parse_syft hands
+    to `metrics`; persisted as its own artifact for the same reason the dashboard report is: too large to
+    round-trip through an ephemeral agent-work/ on every caller that wants it -- and the
     dashboard report to `report_path` when one is given."""
     from . import repo_files  # local import: keeps the pure half importable without langchain
 
-    if any(run["name"] == "syft" and run["status"] == "ok" for run in tool_runs):
-        sbom_raw = await _read_output(provider, thread_id, "agent-work/sbom.json", root)
-        if sbom_raw:
-            await repo_files.write_repo_file(provider, thread_id, SBOM_PATH, sbom_raw)
+    if sbom_raw:
+        await repo_files.write_repo_file(provider, thread_id, SBOM_PATH, sbom_raw)
 
     if report_path is not None:
         await repo_files.write_repo_file(
@@ -4355,15 +4417,9 @@ def _unusable_output(
     return None
 
 
-async def _run_one(
-    provider: Any, thread_id: str, spec: ToolSpec, *, root: str | None = None
-) -> tuple[dict[str, Any], list[Finding], dict[str, Any]]:
-    """Runs one scanner in the sandbox and parses its report. Returns the tool's run record (status, version, DB
-    version, exit code, duration, finding count, notes), its findings and its metrics fragment; a tool that does
-    not apply, fails or times out is recorded as such, never credited with stale output."""
-    started = time.monotonic()
-
-    run: dict[str, Any] = {
+def _run_record(spec: ToolSpec) -> dict[str, Any]:
+    """A tool's run record before it runs: status ok, nothing measured yet."""
+    return {
         "name": spec.name,
         "license": spec.license,
         "permissive": spec.permissive,
@@ -4377,6 +4433,16 @@ async def _run_one(
         "findings": 0,
         "notes": "",
     }
+
+
+async def _run_one(
+    provider: Any, thread_id: str, spec: ToolSpec, *, root: str | None = None
+) -> tuple[dict[str, Any], list[Finding], dict[str, Any]]:
+    """Runs one scanner in the sandbox and parses its report. Returns the tool's run record (status, version, DB
+    version, exit code, duration, finding count, notes), its findings and its metrics fragment; a tool that does
+    not apply, fails or times out is recorded as such, never credited with stale output."""
+    started = time.monotonic()
+    run = _run_record(spec)
 
     if spec.applies is not None:
         probe = await provider.exec_in_sandbox(thread_id, tool_shell(spec.applies, root=root), runs_as="agent:verify")
@@ -6044,9 +6110,9 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
         assert TRIVY_CACHE_ARG in TOOLS_BY_NAME["trivy"].command and TRIVY_CACHE_ARG in TOOLS_BY_NAME["trivy"].version_command
         assert OSV_DB_ARG in TOOLS_BY_NAME["osv-scanner"].command and TRIVY_CACHE_ARG in _root_mode_specs(
             [TOOLS_BY_NAME["trivy"]], root="/x")[0].command
-        # trivy's database lives only on the volume (the image ships an archive scan_data unpacks there):
-        # a scan with none fails with the reason, never scans blind; osv keeps its baked fallback.
-        assert TRIVY_CACHE_ARG == "--cache-dir /opt/aidw/scandata/current/trivy-cache", TRIVY_CACHE_ARG
+        # Both databases: the volume's when present, else the scan image's baked copy; a scan with no
+        # trivy database at either fails with the reason, never scans blind.
+        assert "/opt/aidw/scandata/current/trivy-cache" in TRIVY_CACHE_ARG and "/opt/ratifyr/data/trivy" in TRIVY_CACHE_ARG
         assert TOOLS_BY_NAME["trivy"].command.startswith(_TRIVY_DB_GUARD) and TRIVY_NO_DB in _TRIVY_DB_GUARD
         assert "exit 3" in _TRIVY_DB_GUARD and 3 not in TOOLS_BY_NAME["trivy"].ok_exit_codes
         assert "|| echo /opt/ratifyr/data/osv" in OSV_DB_DIR_SH or OSV_DB_DIR in OSV_DB_DIR_SH
@@ -6611,22 +6677,27 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
         assert _line[0] == "env" and _line[1:5] == ["-u", "ANTHROPIC_API_KEY", "-u", "COPILOT_GITHUB_TOKEN"]
         assert _line[-4:] == ["sh", "-c", "cd '/tmp/x y' && a && b", "2>&1"], _line
 
-        # run_repo_scan(root=...): commands run inside root, output read from root, paths repo-relative.
-        # Every exec says who runs it (Auth Phase 3a, R2) and passes sandbox_command (the classification
-        # and the platform refusals): the scanners and every read of their output as agent:verify, the
-        # output dirs made by the platform (the extraction is read-only to the agent), the stale-output
-        # removal as the agent, the version probes and git as the platform.
+        # run_repo_scan(root=...): BOX_TOOLS run in one scan box opened on the extraction, inside its copy
+        # (scan_box.TREE), output read from there, paths repo-relative. Every exec says who runs it (Auth
+        # Phase 3a, R2) and passes sandbox_command (the classification and the platform refusals): the
+        # scanners and every read of their output as agent:verify, the stale-output removal as the agent,
+        # the version probes and git as the platform; the sandbox itself runs no box tool.
         from .code_health import EXTRACT_ROOT
         from .sandbox.provider import sandbox_command
 
         async def _root_scan_check() -> None:
             """Checks run_repo_scan over an extraction root: commands run inside the root, output is read from
             it, paths come back repo-relative and every exec names its user."""
-            _rt = f"{EXTRACT_ROOT}/" + "a" * 40
+            from contextlib import asynccontextmanager
+            from unittest.mock import patch as _patch
+
+            from .sandbox import scan_box
+
+            _rt, _bt = f"{EXTRACT_ROOT}/" + "a" * 40, scan_box.TREE
             _outputs = {
-                f"{_rt}/agent-work/eslint.json": json.dumps([{"filePath": f"{_rt}/src/vendor/v.js", "messages": [
+                f"{_bt}/agent-work/eslint.json": json.dumps([{"filePath": f"{_bt}/src/vendor/v.js", "messages": [
                     {"ruleId": "security/detect-eval-with-expression", "severity": 2, "message": "eval", "line": 1}]}]),
-                f"{_rt}/agent-work/checkov.json": json.dumps({"check_type": "terraform", "results": {"failed_checks": [
+                f"{_bt}/agent-work/checkov.json": json.dumps({"check_type": "terraform", "results": {"failed_checks": [
                     {"check_id": "CKV_AWS_20", "check_name": "S3 public", "file_path": "/infra/main.tf",
                      "file_line_range": [1, 4], "severity": None}], "passed_checks": []}}),
             }
@@ -6654,24 +6725,50 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
                         return types.SimpleNamespace(ok=False, returncode=1, stdout="", stderr=f"cat: {_path}: No such file or directory")
                     return types.SimpleNamespace(ok=True, returncode=0, stdout="v1", stderr="")
 
-            _fake = _Fake()
-            _rep = await run_repo_scan(_fake, "t", tools=["eslint-security", "checkov"], root=_rt)
+            _fake, _box, _opened = _Fake(), _Fake(), []
+
+            @asynccontextmanager
+            async def _open_box(provider: Any, thread_id: str, *, source: str | None, lifetime_seconds: int) -> Any:
+                """Stub for scan_box.open_box: records what it was opened on and yields the box fake."""
+                _opened.append((provider, source))
+                yield _box
+
+            with _patch.object(scan_box, "open_box", _open_box):
+                _rep = await run_repo_scan(_fake, "t", tools=["eslint-security", "checkov"], root=_rt)
+            assert _opened == [(_fake, _rt)], _opened
             assert sorted(f.file for f in _rep.findings) == ["infra/main.tf", "src/vendor/v.js"], [f.file for f in _rep.findings]
             assert _rep.ignored_prefixes == frozenset() and _rep.summary()["gating_count"] == 2
-            assert all(_rt not in f.finding_key for f in _rep.findings)
-            _tool_runs = [c for c in _fake.commands if "eslint.js --no-config-lookup" in c or "checkov --directory" in c]
-            assert len(_tool_runs) == 2 and all(f"cd {_rt} && " in c and c.startswith("env -u ") for c in _tool_runs), _tool_runs
+            assert all(_rt not in f.finding_key and _bt not in f.finding_key for f in _rep.findings)
+            _tool_runs = [c for c in _box.commands if "eslint.js --no-config-lookup" in c or "checkov --directory" in c]
+            assert len(_tool_runs) == 2 and all(f"cd {_bt} && " in c and c.startswith("env -u ") for c in _tool_runs), _tool_runs
             async def _root_scan_users_and_reads() -> None:
-                """Second half of the root-scan check: the output directory is prepared by the platform, tools run as agent:verify, version probes run as the platform from /, and output is read back as the agent."""
-                _out = f"{_rt}/agent-work"
-                _mkdir = f"mkdir -p {_out}/jscpd && chgrp aidw {_out} {_out}/jscpd && chmod 2775 {_out} {_out}/jscpd"
-                assert _fake.commands[0] == _mkdir and _fake.who[_mkdir] == "platform", _fake.commands[0]
-                assert {_fake.who[c] for c in _tool_runs} == {"agent:verify"}
-                _versions = [c for c in _fake.commands if "--version" in c]
-                assert _versions and all(_fake.who[c] == "platform" and "cd / && " in c for c in _versions), _versions
-                assert {_fake.who[c] for c in _fake.commands if c.startswith("cat ")} == {"agent:verify"}, "reads as the agent (R5)"
-                assert {_fake.who[c] for c in _fake.commands if c.startswith("rm -f -- ")} == {"agent"}
+                """Second half of the root-scan check: the sandbox runs no box tool and makes no output dir for one,
+                tools run as agent:verify, version probes run as the platform from /, output is read back as the
+                agent, and a box that cannot start fails its tools instead of raising."""
+                assert not [c for c in _fake.commands if "agent-work" in c or "--version" in c], _fake.commands
+                assert {_box.who[c] for c in _tool_runs} == {"agent:verify"}
+                _versions = [c for c in _box.commands if "--version" in c]
+                assert _versions, _box.commands
+                assert {_box.who[c] for c in _versions} == {"platform"}, _versions
+                assert all("cd / && " in c for c in _versions), _versions
+                assert {_box.who[c] for c in _box.commands if c.startswith("cat ")} == {"agent:verify"}, "reads as the agent (R5)"
+                assert {_box.who[c] for c in _box.commands if c.startswith("rm -f -- ")} == {"agent"}
                 assert _fake.who["git rev-parse HEAD 2>/dev/null"] == "platform"
+
+                @asynccontextmanager
+                async def _no_box(*_a: Any, **_k: Any) -> Any:
+                    """Stub for scan_box.open_box when Docker refuses the box."""
+                    raise RuntimeError("scan box: starting the scan box failed (exit 125): no such image")
+                    yield  # pragma: no cover -- makes this a generator
+
+                _here = _Fake()
+                with _patch.object(scan_box, "open_box", _no_box):
+                    _failed = await run_repo_scan(_here, "t", tools=["checkov", "wcag-contrast"])
+                _status = {t["name"]: (t["status"], t["notes"]) for t in _failed.tools}
+                assert _status["checkov"][0] == "failed", _status
+                assert "no such image" in _status["checkov"][1], _status
+                assert "checkov" in _failed.summary()["degraded"], _status
+                assert any("wcag-contrast.json" in c for c in _here.commands), "the sandbox's own tools still run"
 
                 async def _live_tree_check() -> None:
                     """Checks the live-tree scan: output dirs are the agent's own, builds and restores run as the
@@ -6679,7 +6776,7 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
                     # Live tree: the output dirs are the agent's own; a build or restore runs as the agent
                     # itself (its code runs), never in verify mode; a bare python3 never reaches the platform.
                     _live = _Fake()
-                    await run_repo_scan(_live, "t", tools=["dotnet-docs", "wcag-contrast", "scc"])
+                    await run_repo_scan(_live, "t", tools=["dotnet-docs", "wcag-contrast", "unhandled-subscribe"])
                     assert _live.who["mkdir -p agent-work agent-work/jscpd"] == "agent"
                     _runs = {c: w for c, w in _live.who.items() if "> agent-work/" in c and not c.startswith("rm ")}
                     assert sorted(_runs.values()) == ["agent", "agent:verify", "agent:verify"], _runs
@@ -6700,7 +6797,7 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
                         _limit = workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS
                         _docs, _docs_limit = with_tree_build_lock(TOOLS_BY_NAME["dotnet-docs"].command, _limit)
                         assert _live.limits.get(tool_shell(_docs)) == _docs_limit > _limit, _live.limits
-                        for _name in ("scc", "wcag-contrast"):
+                        for _name in ("unhandled-subscribe", "wcag-contrast"):
                             assert _live.limits.get(tool_shell(TOOLS_BY_NAME[_name].command)) == _limit, (_name, _live.limits)
                         assert [c for c in _live.commands if FLOCK in c] == [tool_shell(_docs)], "only the build takes the lock"
                     return _live_tree_locks_and_runners()

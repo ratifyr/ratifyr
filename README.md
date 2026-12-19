@@ -21,6 +21,7 @@ yet" until the first one. Still to add once something writes them: ghcr version,
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="complexity" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fcomplexity.json"></a>
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="duplication" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fduplication.json"></a>
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="tests" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Ftests.json"></a>
+  <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="database" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fdb.json"></a>
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="coverage" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fcoverage.json"></a>
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="SAST" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fsast.json"></a>
   <a href="https://github.com/ratifyr/ratifyr/actions/workflows/ci.yml"><img alt="secrets" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fratifyr%2Fratifyr%2Fbadges%2Fsecrets.json"></a>
@@ -231,8 +232,9 @@ from the `ratifyr/stacks` templates are MIT-licensed.
 small provenance record into your own repository (run count, dates, version, license status); it
 never sends it to us.
 
-**Do I need Azure?** No. Self-hosting needs a GitHub account, Docker and SQL Server Express. Azure
-appears only as an optional Azure SQL database backend, and in Bancroftway's own hosted deployment.
+**Do I need Azure?** No. Self-hosting needs a GitHub account and Docker; the compose stack brings its
+own PostgreSQL. Azure appears only in the optional Container Apps template and in Bancroftway's own
+hosted deployment.
 
 **What third-party software is inside?** Every component and its license is listed in
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), and inside each container image under

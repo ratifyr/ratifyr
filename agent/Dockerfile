@@ -135,43 +135,52 @@ COPY templates.lock.json fetch-templates.sh /build/
 # safe.directory: a bind-mounted clone belongs to another user, which git otherwise refuses to read.
 RUN --mount=type=bind,from=stacks,target=/stacks     git config --global --add safe.directory '*'     && sh /build/fetch-templates.sh /out/templates
 
-# msodbcsql18 (session_store.py's pyodbc/aioodbc link the ODBC driver manager, which the base carries)
-# and the license texts of what the runtime adds, staged under /stage for one COPY.
+# msodbcsql18 (the move tool's pyodbc links the ODBC driver manager, which the base carries),
+# libpq5 and the libraries it links that the base lacks (libldap2, libsasl2-2; psycopg's C module links
+# libpq), and the license texts of what the runtime adds, staged under /stage for one COPY.
 FROM build AS driver
-# Ubuntu images tell dpkg to skip /usr/share/doc; the driver's EULA lives there.
+# Ubuntu images tell dpkg to skip /usr/share/doc; the driver's EULA and the copyright files live there.
 # Builder stage on a digest-pinned base: nothing it installs reaches the runtime image.
 # hadolint ignore=DL3008
-RUN rm -f /etc/dpkg/dpkg.cfg.d/excludes     && curl -fsSL -o /tmp/ms.deb https://packages.microsoft.com/config/ubuntu/26.04/packages-microsoft-prod.deb     && dpkg -i /tmp/ms.deb && rm /tmp/ms.deb     && apt-get update && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18     && rm -rf /var/lib/apt/lists/*
+RUN rm -f /etc/dpkg/dpkg.cfg.d/excludes     && curl -fsSL -o /tmp/ms.deb https://packages.microsoft.com/config/ubuntu/26.04/packages-microsoft-prod.deb     && dpkg -i /tmp/ms.deb && rm /tmp/ms.deb     && apt-get update && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 libpq5     && rm -rf /var/lib/apt/lists/*
 # The driver, its registration and a dpkg status.d entry so scanners see the package; its EULA doubles
-# as the copyright file. The static docker CLI below ships no license file: Apache-2.0 LICENSE and
+# as the copyright file. The Ubuntu libraries whole (every file dpkg lists, copyright included), each
+# with its status.d entry. The static docker CLI below ships no license file: Apache-2.0 LICENSE and
 # NOTICE from docker/cli at the copied binary's version, checked by sha256.
 ARG DOCKER_CLI_VERSION=29.10.0
 # SHELL (bash -o pipefail) is inherited from the build stage; hadolint does not follow FROM build.
 # hadolint ignore=DL4006
-RUN set -eu; mkdir -p /stage/etc /stage/var/lib/dpkg/status.d /stage/usr/share/doc /stage/licenses/msodbcsql18 /stage/licenses/docker;     cp -a --parents /opt/microsoft/msodbcsql18 /stage/; cp /etc/odbcinst.ini /stage/etc/odbcinst.ini;     cp -a /usr/share/doc/msodbcsql18 /stage/usr/share/doc/;     cp /usr/share/doc/msodbcsql18/LICENSE.txt /stage/usr/share/doc/msodbcsql18/copyright;     cp /usr/share/doc/msodbcsql18/LICENSE.txt /stage/licenses/msodbcsql18/LICENSE.txt;     dpkg -s msodbcsql18 | grep -v '^Status:' > /tmp/s;     { head -1 /tmp/s; echo "Status: install ok installed"; tail -n +2 /tmp/s; } > /stage/var/lib/dpkg/status.d/msodbcsql18;     d=/stage/licenses/docker;     curl -fsSL -o "$d/LICENSE" "https://raw.githubusercontent.com/docker/cli/v${DOCKER_CLI_VERSION}/LICENSE";     curl -fsSL -o "$d/NOTICE" "https://raw.githubusercontent.com/docker/cli/v${DOCKER_CLI_VERSION}/NOTICE";     printf "%s  $d/LICENSE\n%s  $d/NOTICE\n" 2d81ea060825006fc8f3fe28aa5dc0ffeb80faf325b612c955229157b8c10dc0       a8c869fbda819afb8d80e0ac19bac52e766bc6c19cb38cf94f52d64c4be2aab6 | sha256sum -c - >/dev/null
+RUN set -eu; mkdir -p /stage/etc /stage/var/lib/dpkg/status.d /stage/usr/share/doc /stage/licenses/msodbcsql18 /stage/licenses/docker;     cp -a --parents /opt/microsoft/msodbcsql18 /stage/; cp /etc/odbcinst.ini /stage/etc/odbcinst.ini;     cp -a /usr/share/doc/msodbcsql18 /stage/usr/share/doc/;     cp /usr/share/doc/msodbcsql18/LICENSE.txt /stage/usr/share/doc/msodbcsql18/copyright;     cp /usr/share/doc/msodbcsql18/LICENSE.txt /stage/licenses/msodbcsql18/LICENSE.txt;     for p in libpq5 libldap2 libsasl2-2; do dpkg -L "$p" | while read -r f; do if [ -f "$f" ] || [ -L "$f" ]; then cp -a --parents "$f" /stage/; fi; done; done;     for p in msodbcsql18 libpq5 libldap2 libsasl2-2; do dpkg -s "$p" | grep -v '^Status:' > /tmp/s; { head -1 /tmp/s; echo "Status: install ok installed"; tail -n +2 /tmp/s; } > "/stage/var/lib/dpkg/status.d/$p"; done;     d=/stage/licenses/docker;     curl -fsSL -o "$d/LICENSE" "https://raw.githubusercontent.com/docker/cli/v${DOCKER_CLI_VERSION}/LICENSE";     curl -fsSL -o "$d/NOTICE" "https://raw.githubusercontent.com/docker/cli/v${DOCKER_CLI_VERSION}/NOTICE";     printf "%s  $d/LICENSE\n%s  $d/NOTICE\n" 2d81ea060825006fc8f3fe28aa5dc0ffeb80faf325b612c955229157b8c10dc0       a8c869fbda819afb8d80e0ac19bac52e766bc6c19cb38cf94f52d64c4be2aab6 | sha256sum -c - >/dev/null
 
 FROM build AS venv
+# psycopg's C module (psycopg[c], pyproject.toml) builds from source against libpq: pg_config and the
+# headers from libpq-dev, a C compiler; uv checks its build dependencies against the sha256 sums in
+# pyproject.toml's [tool.uv] build-constraint-dependencies. Builder stage on a digest-pinned base: nothing it installs
+# reaches the runtime image (the driver stage stages libpq5 there).
+# hadolint ignore=DL3008
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev libpq-dev     && rm -rf /var/lib/apt/lists/*
 COPY --from=pybase /usr/local /usr/local
 COPY --from=ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d /uv /usr/local/bin/uv
 ENV UV_PYTHON=/usr/local/bin/python3.12 UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
-# --extra azure: azure-identity for db.py's Azure SQL token mode (the hosted edition).
-RUN uv sync --frozen --no-dev --no-install-project --extra azure
+# --extra move: pyodbc and azure-identity for the one-time move from SQL Server (compose's `move` service), Azure
+# SQL's token mode included. msodbcsql18 above stays for it.
+RUN uv sync --frozen --no-dev --no-install-project --extra move
 COPY . .
 # No bytecode in the image (read-only root: Python compiles in memory); uv's lock file is world-writable,
-# and nothing in /app may be. data/ (checkpoints, run locks; a volume in compose) and agent-work/ are the
-# only paths the agent writes.
+# and nothing in /app may be. agent-work/ is the only path in /app the agent writes (its scratch files, run locks
+# among them, go to /tmp: src/scratch.py).
 # SHELL (bash -o pipefail) is inherited from the build stage; hadolint does not follow FROM build.
 # hadolint ignore=DL4006
-RUN set -eu; rm -f /app/.venv/.lock; find /app -name __pycache__ -type d -prune -exec rm -rf {} +;     mkdir -p /app/data /app/agent-work; chown 10001:10001 /app/data /app/agent-work;     if find /app -xdev -perm -0002 ! -type l | grep .; then echo "world-writable files in /app" >&2; exit 1; fi
+RUN set -eu; rm -f /app/.venv/.lock; find /app -name __pycache__ -type d -prune -exec rm -rf {} +;     mkdir -p /app/agent-work; chown 10001:10001 /app/agent-work;     if find /app -xdev -perm -0002 ! -type l | grep .; then echo "world-writable files in /app" >&2; exit 1; fi
 
 FROM pybase AS image
 COPY --from=driver /stage/ /
 # The static docker CLI: SANDBOX_PROVIDER=local starts sandbox containers through the host's Docker
 # socket (docker-compose.yml mounts it). Without a socket the binary is simply unused.
 COPY --from=docker:cli@sha256:34507eb5069d8be82c95dd3b6987d4250fd5fee49b82e2509b7d7a7030740d6d /usr/local/bin/docker /usr/local/bin/docker
-# Root-owned code; only data/ and agent-work/ belong to the agent user (ownership kept from the venv stage).
+# Root-owned code; only agent-work/ belongs to the agent user (ownership kept from the venv stage).
 COPY --from=venv /app /app
 # Root-owned too: the agent process cannot change what it copies into repositories. AIDW_TEMPLATES_DIR's
 # default ("templates", relative to /app) names it; a mounted fork replaces it.

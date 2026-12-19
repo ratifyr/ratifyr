@@ -77,6 +77,8 @@ agent/sandbox-image/plugins/vendor/anthropics-claude-plugins-official/
 agent/sandbox-image/plugins/vendor/mattpocock-skills/
 
 .superpowers/
+# The SQLite releases' agent/data (checkpoints.sqlite, run locks): nothing writes it now. This line goes once the
+# owner deletes the folder.
 agent/data/
 # The ratifyr/stacks checkout agent/fetch-templates.sh writes (pinned by agent/templates.lock.json).
 agent/templates/

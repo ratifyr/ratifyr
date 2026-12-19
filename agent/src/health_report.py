@@ -86,17 +86,21 @@ async def _resolve_sha(provider: Any, job_id: str, sha: str | None) -> str:
 
 
 async def _sbom(provider: Any, job_id: str) -> dict[str, Any] | None:
-    """syft alone, on the checkout (HEAD == the scanned SHA). compute_code_health may be served
-    from code_health_cache and run no tool at all, so the SBOM can't ride on its scan. Not part of
-    the byte-identical Code Health section, so a separate run is harmless."""
-    await repo_scan.run_repo_scan(provider, job_id, tools=("syft",))
-    raw = await repo_files.read_repo_file(provider, job_id, "agent-work/sbom.json")
+    """syft alone, on the checkout (HEAD == the scanned SHA), in a scan box; the scan writes the
+    SBOM to repo_scan.SBOM_PATH, read back only when syft ran this time (a committed older one never
+    stands in). compute_code_health may be served from code_health_cache and run no tool at all, so the
+    SBOM can't ride on its scan. Not part of the byte-identical Code Health section, so a separate run
+    is harmless."""
+    report = await repo_scan.run_repo_scan(provider, job_id, tools=("syft",))
+    if not any(t["name"] == "syft" and t["status"] == "ok" for t in report.tools):
+        return None
+    raw = await repo_files.read_repo_file(provider, job_id, repo_scan.SBOM_PATH)
     if not raw:
         return None
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
-        logger.warning("health report job %s: agent-work/sbom.json did not parse", job_id)
+        logger.warning("health report job %s: %s did not parse", job_id, repo_scan.SBOM_PATH)
         return None
 
 
@@ -231,6 +235,7 @@ def _demo() -> None:
         commit, scans, stores the report and tears down in that order."""
         nonlocal asyncio, calls, fake, fake_pin, fake_sweep, mark_failed, mark_running, patch, patches, stored, wanted
         import asyncio
+        from types import SimpleNamespace
         from unittest.mock import patch
 
         from .sandbox.provider import ExecResult, runtime_auth_env
@@ -285,12 +290,14 @@ def _demo() -> None:
             calls.append(("compute", (thread_id, owner, repo, sha)))
             return section
 
-        async def fake_scan(provider: Any, thread_id: str, **kwargs: Any) -> None:
-            """Stub for the SBOM scan: records which tools ran."""
+        async def fake_scan(provider: Any, thread_id: str, **kwargs: Any) -> Any:
+            """Stub for the SBOM scan: records which tools ran; syft ran fine."""
             calls.append(("scan", kwargs.get("tools")))
+            return SimpleNamespace(tools=({"name": "syft", "status": "ok"},))
 
         async def fake_read(provider: Any, thread_id: str, path: str) -> str:
-            """Stub for the SBOM read: an empty CycloneDX document."""
+            """Stub for the SBOM read: an empty CycloneDX document, where the scan persists it."""
+            assert path == repo_scan.SBOM_PATH, path
             return json.dumps({"bomFormat": "CycloneDX", "components": []})
 
         def fake_build(inputs: Any, *, scope: str) -> dict:

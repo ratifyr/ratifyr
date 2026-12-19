@@ -20,15 +20,16 @@ runs:
       shell: bash
       working-directory: agent
     # The repo's test convention is _demo() __main__ self-checks; agent/tests/test_demos.py runs the
-    # same set under pytest (coverage). The skip list -- modules whose demos need a DB, network,
-    # credentials or an LLM -- lives in agent/demo-skip.txt, shared by both.
+    # same set under pytest (coverage). The skip lists, shared by both: agent/demo-skip.txt (demos that
+    # need network, credentials or an LLM) and agent/demo-db.txt (demos that need only a database;
+    # ci.yml's `db` job runs those).
     - name: demo self-checks
       shell: bash
       working-directory: agent
       run: |
-        SKIP=" $(grep -v '^[[:space:]]*#' demo-skip.txt | tr -s '[:space:]' ' ') "
+        SKIP=" $(grep -hv '^[[:space:]]*#' demo-skip.txt demo-db.txt | tr -s '[:space:]' ' ') "
         fail=0
-        for f in $(git ls-files 'src/*.py' 'src/gates/*.py' 'src/sandbox/*.py'); do
+        for f in $(git ls-files 'src/*.py' 'src/db/*.py' 'src/gates/*.py' 'src/sandbox/*.py'); do
           grep -q 'def _demo' "$f" || continue
           base=$(basename "$f" .py)
           case " $SKIP " in *" $base "*) continue ;; esac
@@ -43,12 +44,24 @@ runs:
       shell: bash
       working-directory: agent
       run: timeout 120 uv run python -c "import main; main._demo()"
-    # db_migrate's __main__ migrates a live DB, so the loop above skips it. Its _demo pins the
+    # run_headless.py sits outside src/ as well, and its __main__ starts a pipeline run. Its _demo pins the exit
+    # path: the teardowns drain inside the heartbeat, then the checkpointer and the app pool close. Offline.
+    - name: run_headless.py self-check
+      shell: bash
+      working-directory: agent
+      run: timeout 120 uv run python -c "import run_headless; run_headless._demo()"
+    # db_migrate's __main__ migrates a live DB (demo-db.txt), so the loop above skips it. Its _demo pins the
     # pre-deploy rule (R111: deploy.yml's pre-swap step never applies a destructive migration). Offline.
     - name: db_migrate pre-deploy self-check
       shell: bash
       working-directory: agent
       run: timeout 120 uv run python -c "from src import db_migrate; db_migrate._demo()"
+    # move_from_sqlserver's __main__ moves a live SQL Server database (demo-skip.txt). Its _demo pins the source
+    # connection settings (modes, ODBC value escaping) and needs no driver. Offline.
+    - name: move_from_sqlserver self-check
+      shell: bash
+      working-directory: agent
+      run: timeout 120 uv run python -c "from src import move_from_sqlserver; move_from_sqlserver._demo()"
     # Every <stage>-draft / <stage>-audit agent pair names different models (adversarial second opinion).
     - name: draft/audit model diversity
       shell: bash

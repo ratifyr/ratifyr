@@ -6,9 +6,9 @@ This directory builds the per-session sandbox container that runs the coding-age
 **This image is redistributed** (SaaS + on-prem customers). Every shipped component's licence is
 inventoried in the image's generated `/licenses/THIRD-PARTY-NOTICES.md`, whose hand-written preamble
 is [scripts/image-notices/sandbox.md](../../scripts/image-notices/sandbox.md), with the licence texts at
-`/licenses/<tool>/`. The scanners, their databases and the semgrep rule packs are copied from
-ratifyr/images' scanbase and codescan (their `tools.lock.json` is the one version pin; the build
-fails if a copied binary reports another). Adding a binary to the Dockerfile means adding its
+`/licenses/<tool>/`. No scanner ships here: the full check runs in a scan box from ratifyr/images'
+codescan image, and the quick checks' bandit and lint tree are mounted read-only from that image at
+run time (agent/src/sandbox/scan_box.py). Adding a binary to the Dockerfile means adding its
 notices row AND its licence under `/licenses/`.
 `plugins/ai-dev-workflow/` (this project's own first-party skill pack) and `plugins/vendor/`'s
 nine third-party skill packs both end up at `/opt/ai-dev-workflow-plugins/` in the image, but they

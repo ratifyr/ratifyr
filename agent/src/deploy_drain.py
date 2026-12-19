@@ -77,9 +77,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Awaitable, Callable
 
-import pyodbc
-
 from . import session_store
+from .db import pool
 
 logger = logging.getLogger(__name__)
 
@@ -91,32 +90,28 @@ INTERRUPTED_BY_DEPLOY_MESSAGE = "interrupted by deploy -- resubmit to retry"
 async def _list_drainable_sessions() -> list[dict[str, Any]]:
     """The one query this module needs: every session still `in_progress` and not paused at a
     human gate. See the module docstring for why both predicates are exactly right and nothing
-    else (container liveness included) needs checking."""
-    pool = await session_store._get_pool()  # noqa: SLF001 -- same package, same reuse convention org_settings.py already uses for session_store's own pool
-    async with pool.acquire() as conn, conn.cursor() as cur:
+    else (container liveness included) needs checking. session_id comes back lowercase (the pool)."""
+    async with pool.acquire() as tx:
+        # deploy.yml's drain step only guards on the *database* existing, not on migrations having
+        # run yet -- reachable for real on a bootstrap retry (SQL server/database created by a
+        # previous, later-failed attempt, migrations still pending). Nothing to drain if the table
+        # itself doesn't exist yet. (Upper case: SQL Server spells the view so, PostgreSQL folds it.)
+        if not await tx.fetch_val(
+            "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s",
+            "dbo", "sessions",
+        ):
+            return []
         # awaiting_gate is `BIT NULL` with no column default (0004_create_projects.sql) -- a
         # freshly created session that has never reached a gate is NULL, not 0, and SQL's
         # three-valued logic means `awaiting_gate = 0` alone silently excludes it (`NULL = 0` is
         # UNKNOWN, never TRUE). Treat NULL the same as 0/not-awaiting, matching every other reader
         # in this codebase (session_store._row_to_response, gate_node's own
         # `bool(existing_session and existing_session.get("awaiting_gate"))`).
-        try:
-            await cur.execute(
-                "SELECT session_id, run_id, current_stage FROM dbo.sessions "
-                "WHERE status = 'in_progress' AND (awaiting_gate = 0 OR awaiting_gate IS NULL)"
-            )
-        except pyodbc.ProgrammingError as e:
-            # SQLSTATE 42S02 = invalid object name: deploy.yml's drain step only guards on the
-            # *database* existing, not on migrations having run yet -- reachable for real on a
-            # bootstrap retry (SQL server/database created by a previous, later-failed attempt,
-            # migrations still pending). Nothing to drain if the table itself doesn't exist yet.
-            if "42S02" in str(e):
-                return []
-            raise
-        rows = await cur.fetchall()
-        # SQL Server hands UNIQUEIDENTIFIER back uppercase -- normalize to lowercase, same
-        # convention session_store._row_to_dict already applies for every other reader.
-        return [{"session_id": str(r[0]).lower(), "run_id": r[1], "current_stage": r[2]} for r in rows]
+        return await tx.fetch_all(
+            "SELECT session_id, run_id, current_stage FROM dbo.sessions "
+            "WHERE status = 'in_progress' AND (awaiting_gate = %s OR awaiting_gate IS NULL)",
+            False,
+        )
 
 
 async def drain(

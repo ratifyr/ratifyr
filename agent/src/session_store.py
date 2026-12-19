@@ -1,4 +1,4 @@
-"""Single source of truth for session metadata (SQL Server, `agent/db/migrations/0001_create_sessions.sql`)
+"""Single source of truth for session metadata (dbo.sessions, `agent/db/migrations/postgres/0001_baseline.sql`)
 -- replaces the git-committed `.ai-dev-workflow/sessions.json` (session_index.py) and the durable
 half of `sandbox/registry.py`'s `_meta`.
 
@@ -7,7 +7,7 @@ rejected), never one row per attempt -- `session_id` is the primary key and IS t
 thread_id / sandbox session_id, so there is nothing to upsert-by-thread the way the old JSON file
 had to.
 
-Self-check runs against a real DB (local or Azure, whichever `db.py` resolves to): `cd agent &&
+Self-check runs against a real DB (local or Azure, whichever `src.db` resolves to): `cd agent &&
 uv run python -m src.session_store`.
 """
 
@@ -18,51 +18,16 @@ import logging
 import uuid
 from typing import Any
 
-import aioodbc
-
-from . import db
+from .db import dialect, pool
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_LIST_LIMIT = 20
+_OPEN_IDS_NEEDED = 2  # _open_session_ids: at most one of them is the caller's own row
 
-_pool: aioodbc.Pool | None = None
-_pool_lock = asyncio.Lock()
-
-
-async def _get_pool() -> aioodbc.Pool:
-    """The `is None` check below is not atomic with the assignment -- without the lock, several
-    early concurrent callers (observed live 2026-09-01: a burst of GET /sessions/{id} polls right
-    after a restart) each see None, each call create_pool(), and only the last assignment
-    survives -- the other pool(s), maxsize connections apiece, are instantly unreferenced and
-    surface as "Unclosed connection" asyncio errors when GC'd. Standard double-checked lock:
-    still no lock taken on the fast path once _pool is set."""
-    global _pool
-    if _pool is None:
-        async with _pool_lock:
-            if _pool is None:
-                # to_thread: db.connection_kwargs() does synchronous HTTP (an AAD token fetch) in
-                # Azure mode -- run it off the event loop rather than blocking every other
-                # coroutine on it.
-                _pool = await aioodbc.create_pool(
-                    autocommit=True, **(await asyncio.to_thread(db.connection_kwargs))
-                )
-    return _pool
-
-
-async def reset_pool() -> None:
-    """Drop the pool after a connectivity error (main.py's 503 handler): a database restart leaves
-    every pooled connection dead, and the pool never validates them, so the next caller opens a
-    fresh one instead."""
-    global _pool
-    async with _pool_lock:
-        pool, _pool = _pool, None
-    if pool is not None:
-        pool.close()
-        try:
-            await asyncio.wait_for(pool.wait_closed(), timeout=5)
-        except Exception:  # a dead pool may never close cleanly; it is unreferenced either way
-            logger.warning("session pool did not close cleanly after a database error", exc_info=True)
+# create_session's columns, in its parameter order.
+_CREATE_COLUMNS = ["session_id", "owner", "repo", "user_login", "title", "source_branch", "work_branch", "provider",
+                   "code_gen_mode", "status"]
 
 
 def _build_failure(payload: dict[str, Any]) -> tuple[str | None, str | None, str]:
@@ -71,9 +36,9 @@ def _build_failure(payload: dict[str, Any]) -> tuple[str | None, str | None, str
     a nested dict.
 
     Function-local config import (same reason close_session's own sandbox.factory import is
-    function-local, below): config.py -> runtime_settings.py -> session_store.py is the real
+    function-local, below): config.py -> runtime_settings.py -> session_store.py was the
     import chain (config.py's __getattr__
-    shim reads through runtime_settings, which uses THIS module's _get_pool()) -- a module-level
+    shim reads through runtime_settings, which used THIS module's pool before src.db) -- a module-level
     `from . import config` here would complete that cycle. Called only at runtime, long after
     every module in the chain has already finished loading, so the deferred import is a plain
     sys.modules lookup, not a real re-import -- see the Org Settings migration plan's "Truncation
@@ -102,15 +67,6 @@ def is_finished_with_verdict(row: dict[str, Any]) -> bool:
     )
 
 
-def _row_to_dict(columns: list[str], row: Any) -> dict[str, Any]:
-    """SQL Server returns UNIQUEIDENTIFIER as an uppercase string -- normalize to lowercase so it
-    matches the lowercase uuid4() every caller (frontend included) mints and compares against."""
-    result = dict(zip(columns, row))
-    if result.get("session_id"):
-        result["session_id"] = str(result["session_id"]).lower()
-    return result
-
-
 async def create_session(
     session_id: str,
     *,
@@ -130,7 +86,7 @@ async def create_session(
     provider (Phase E audit I-3, 0008_add_sessions_provider.sql): the "copilot"/"claude" this
     session's FIRST real provision actually used -- written once, here, and never updated again
     (mirrors GraphState.provider's own "pinned per-thread, never re-resolved" contract one layer
-    up). Optional/None only because the IF NOT EXISTS guard below makes this whole INSERT a no-op
+    up). Optional/None only because the insert-if-absent below makes this whole INSERT a no-op
     on a reattach -- a caller re-provisioning an existing row is not, in practice, expected to omit
     it, but nothing here enforces that; provision_session always resolves and passes a real value
     for a genuinely new session, which is the only case this INSERT ever actually fires for.
@@ -140,27 +96,14 @@ async def create_session(
     for -- same write-once-here contract as provider above, mirrors GraphState.code_gen_mode one
     layer up. Optional/None because only a genuinely-new session's frontend call sends one at all
     (older frontend builds, headless/CI runs); graph.py's _resolve_thread_code_gen_mode is what
-    turns a NULL row into a real default ("mission_critical"), not this function."""
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            """
-            IF NOT EXISTS (SELECT 1 FROM dbo.sessions WHERE session_id = ?)
-            INSERT INTO dbo.sessions
-                (session_id, owner, repo, user_login, title, source_branch, work_branch, provider, code_gen_mode, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_progress')
-            """,
-            session_id,
-            session_id,
-            owner,
-            repo,
-            user_login,
-            title or "(untitled session)",
-            source_branch,
-            work_branch,
-            provider,
-            code_gen_mode,
-        )
+    turns a NULL row into a real default ("mission_critical"), not this function.
+
+    Concurrent first calls for one id leave one row and raise nothing (the insert-if-absent locks the key)."""
+    await pool.execute(
+        dialect.insert_if_absent("dbo.sessions", _CREATE_COLUMNS, ["session_id"]),
+        session_id, owner, repo, user_login, title or "(untitled session)", source_branch, work_branch, provider,
+        code_gen_mode, "in_progress",
+    )
 
 
 async def touch_run(session_id: str, *, run_id: str, title: str | None) -> None:
@@ -179,12 +122,12 @@ async def touch_run(session_id: str, *, run_id: str, title: str | None) -> None:
     session that was genuinely paused at a gate when the process died has no real interrupt left to
     resume into -- the next round re-enters via intake_node/draft_node like any other resume, not
     back into the old paused gate, so a stale True here would show the board a ⏸ that no longer
-    means anything until that stage's gate is actually reached again."""
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("SELECT title, run_id FROM dbo.sessions WHERE session_id = ?", session_id)
-        row = await cur.fetchone()
-        current_title, current_run_id = (row[0], row[1]) if row else (None, None)
+    means anything until that stage's gate is actually reached again.
+
+    The read and the update are one transaction."""
+    async with pool.acquire() as tx:
+        row = await tx.fetch_one("SELECT title, run_id FROM dbo.sessions WHERE session_id = %s", session_id)
+        current_title, current_run_id = (row["title"], row["run_id"]) if row else (None, None)
         # current_run_id is None on the very first round (create_session never sets it) -- that
         # must always refresh, even though the title it's paired with is create_session's own
         # initial title and so wouldn't otherwise look "different."
@@ -192,18 +135,19 @@ async def touch_run(session_id: str, *, run_id: str, title: str | None) -> None:
         new_run_id = run_id if refresh_identity else current_run_id
         new_title = title if refresh_identity else current_title
 
-        await cur.execute(
-            """
+        await tx.execute(
+            f"""
             UPDATE dbo.sessions
             SET status = 'in_progress',
                 ended_at = NULL,
                 failure_stage = NULL, failure_type = NULL, failure_message = NULL,
                 merge_ready = NULL, pr_title = NULL, pr_url = NULL,
-                awaiting_gate = 0,
-                run_id = ?, title = ?,
-                updated_at = SYSUTCDATETIME()
-            WHERE session_id = ?
+                awaiting_gate = %s,
+                run_id = %s, title = %s,
+                updated_at = {dialect.now()}
+            WHERE session_id = %s
             """,
+            False,
             new_run_id,
             new_title,
             session_id,
@@ -221,14 +165,13 @@ async def update_current_stage(session_id: str, stage_key: str) -> None:
     set_awaiting_gate below and 0004_create_projects.sql's own comment for why this column exists
     at all -- current_stage on its own only ever advances post-approval, so it cannot distinguish
     "still drafting stage X" from "paused at stage X's gate" while either is in flight."""
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "UPDATE dbo.sessions SET current_stage = ?, awaiting_gate = 0, updated_at = SYSUTCDATETIME() "
-            "WHERE session_id = ?",
-            stage_key,
-            session_id,
-        )
+    await pool.execute(
+        f"UPDATE dbo.sessions SET current_stage = %s, awaiting_gate = %s, updated_at = {dialect.now()} "
+        "WHERE session_id = %s",
+        stage_key,
+        False,
+        session_id,
+    )
 
 
 async def set_awaiting_gate(session_id: str, awaiting: bool) -> None:
@@ -243,13 +186,11 @@ async def set_awaiting_gate(session_id: str, awaiting: bool) -> None:
     Cleared back to False unconditionally by update_current_stage's own UPDATE once the gate
     resolves, and by touch_run on the next resume -- so a process restart while paused (which loses
     the in-memory checkpoint) can't leave a stale True behind once that session is next touched."""
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "UPDATE dbo.sessions SET awaiting_gate = ?, updated_at = SYSUTCDATETIME() WHERE session_id = ?",
-            1 if awaiting else 0,
-            session_id,
-        )
+    await pool.execute(
+        f"UPDATE dbo.sessions SET awaiting_gate = %s, updated_at = {dialect.now()} WHERE session_id = %s",
+        bool(awaiting),
+        session_id,
+    )
 
 
 async def set_session_provider(session_id: str, provider: str) -> None:
@@ -267,14 +208,12 @@ async def set_session_provider(session_id: str, provider: str) -> None:
     once the row is stamped (idempotent), and it can never clobber an already-pinned value even if
     called with a different one by mistake -- provider, once set, stays exactly as write-once as
     create_session's own IF NOT EXISTS already makes it for a brand-new row."""
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "UPDATE dbo.sessions SET provider = ?, updated_at = SYSUTCDATETIME() "
-            "WHERE session_id = ? AND provider IS NULL",
-            provider,
-            session_id,
-        )
+    await pool.execute(
+        f"UPDATE dbo.sessions SET provider = %s, updated_at = {dialect.now()} "
+        "WHERE session_id = %s AND provider IS NULL",
+        provider,
+        session_id,
+    )
 
 
 async def set_session_code_gen_mode(session_id: str, mode: str) -> None:
@@ -292,14 +231,12 @@ async def set_session_code_gen_mode(session_id: str, mode: str) -> None:
     no-op once the row is stamped (idempotent), and it can never clobber an already-pinned value
     even if called with a different one by mistake -- code_gen_mode, once set, stays exactly as
     write-once as create_session's own IF NOT EXISTS already makes it for a brand-new row."""
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "UPDATE dbo.sessions SET code_gen_mode = ?, updated_at = SYSUTCDATETIME() "
-            "WHERE session_id = ? AND code_gen_mode IS NULL",
-            mode,
-            session_id,
-        )
+    await pool.execute(
+        f"UPDATE dbo.sessions SET code_gen_mode = %s, updated_at = {dialect.now()} "
+        "WHERE session_id = %s AND code_gen_mode IS NULL",
+        mode,
+        session_id,
+    )
 
 
 async def close_session(
@@ -337,37 +274,33 @@ async def close_session(
     if not keep_sandbox:
         factory.schedule_teardown(session_id)
     failure_stage, failure_type, failure_message = _build_failure(failure) if failure else (None, None, None)
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            """
-            UPDATE dbo.sessions
-            SET status = ?, ended_at = SYSUTCDATETIME(),
-                run_id = COALESCE(?, run_id),
-                failure_stage = ?, failure_type = ?, failure_message = ?,
-                merge_ready = ?, pr_title = ?, pr_url = ?,
-                updated_at = SYSUTCDATETIME()
-            WHERE session_id = ?
-            """,
-            status,
-            run_id,
-            failure_stage,
-            failure_type,
-            failure_message,
-            merge_ready,
-            pr_title,
-            pr_url,
-            session_id,
-        )
+    await pool.execute(
+        f"""
+        UPDATE dbo.sessions
+        SET status = %s, ended_at = {dialect.now()},
+            run_id = COALESCE(%s, run_id),
+            failure_stage = %s, failure_type = %s, failure_message = %s,
+            merge_ready = %s, pr_title = %s, pr_url = %s,
+            updated_at = {dialect.now()}
+        WHERE session_id = %s
+        """,
+        status,
+        run_id,
+        failure_stage,
+        failure_type,
+        failure_message,
+        merge_ready,
+        pr_title,
+        pr_url,
+        session_id,
+    )
 
 
 async def delete_session(session_id: str) -> None:
     """Removes the row entirely -- distinct from close_session (which ends an attempt but keeps
     its history). Used only by the explicit "delete session" purge (sessions_api.delete_session_full),
     never by the ordinary run lifecycle."""
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("DELETE FROM dbo.sessions WHERE session_id = ?", session_id)
+    await pool.execute("DELETE FROM dbo.sessions WHERE session_id = %s", session_id)
 
 
 _COLUMNS = [
@@ -379,12 +312,9 @@ _COLUMNS = [
 
 
 async def get_session(session_id: str) -> dict[str, Any] | None:
-    """The dbo.sessions row for session_id as a dict of _COLUMNS, or None when there is no such session."""
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(f"SELECT {', '.join(_COLUMNS)} FROM dbo.sessions WHERE session_id = ?", session_id)
-        row = await cur.fetchone()
-        return _row_to_dict(_COLUMNS, row) if row else None
+    """The dbo.sessions row for session_id as a dict of _COLUMNS (session_id lowercase), or None when there is no
+    such session."""
+    return await pool.fetch_one(f"SELECT {', '.join(_COLUMNS)} FROM dbo.sessions WHERE session_id = %s", session_id)
 
 
 async def list_sessions(
@@ -395,20 +325,16 @@ async def list_sessions(
 ) -> list[dict[str, Any]]:
     """owner/repo stay required (the /select history-panel query); source_branch is an optional
     filter layered on top."""
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        conditions = ["owner = ?", "repo = ?"]
-        params: list[Any] = [owner, repo]
-        if source_branch:
-            conditions.append("source_branch = ?")
-            params.append(source_branch)
-        await cur.execute(
-            f"SELECT TOP (?) {', '.join(_COLUMNS)} FROM dbo.sessions "
-            f"WHERE {' AND '.join(conditions)} ORDER BY started_at DESC",
-            limit, *params,
-        )
-        rows = await cur.fetchall()
-        return [_row_to_dict(_COLUMNS, row) for row in rows]
+    conditions = ["owner = %s", "repo = %s"]
+    params: list[Any] = [owner, repo]
+    if source_branch:
+        conditions.append("source_branch = %s")
+        params.append(source_branch)
+    return await pool.fetch_all(
+        f"SELECT {', '.join(_COLUMNS)} FROM dbo.sessions "
+        f"WHERE {' AND '.join(conditions)} ORDER BY started_at DESC OFFSET 0 ROWS FETCH NEXT %s ROWS ONLY",
+        *params, limit,
+    )
 
 
 async def other_open_ticket(thread_id: str, owner: str, repo: str) -> str | None:
@@ -425,32 +351,24 @@ async def _open_session_ids(owner: str, repo: str) -> list[str]:
     """Up to two in-progress session ids on (owner, repo), oldest first, lowercased. Its own query,
     not list_sessions' newest-N page: an old open row past that page still blocks. Two is enough --
     at most one of them is the caller's own row."""
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "SELECT TOP 2 session_id FROM dbo.sessions WHERE owner = ? AND repo = ? AND status = 'in_progress' "
-            "ORDER BY started_at",
-            owner, repo,
-        )
-        return [str(row[0]).lower() for row in await cur.fetchall()]
+    rows = await pool.fetch_all(
+        "SELECT session_id FROM dbo.sessions WHERE owner = %s AND repo = %s AND status = 'in_progress' "
+        "ORDER BY started_at OFFSET 0 ROWS FETCH NEXT %s ROWS ONLY",
+        owner, repo, _OPEN_IDS_NEEDED,
+    )
+    return [row["session_id"] for row in rows]
 
 
 async def sessions_by_ids(ids: list[str]) -> list[dict[str, Any]]:
-    """(session_id, owner, repo) for the given session ids -- the reverse direction of
+    """(session_id, owner, repo) for the given session ids, session_id lowercase -- the reverse direction of
     list_sessions (which requires owner/repo). Backs the per-repo container cap: callers join the
     registry's live thread_ids to repos (provision guard + GET /sessions/active)."""
     if not ids:
         return []
-    cols = ["session_id", "owner", "repo"]
-    placeholders = ", ".join("?" for _ in ids)
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            f"SELECT {', '.join(cols)} FROM dbo.sessions WHERE session_id IN ({placeholders})",
-            *ids,
-        )
-        rows = await cur.fetchall()
-        return [_row_to_dict(cols, row) for row in rows]
+    placeholders = ", ".join(["%s"] * len(ids))
+    return await pool.fetch_all(
+        f"SELECT session_id, owner, repo FROM dbo.sessions WHERE session_id IN ({placeholders})", *ids,
+    )
 
 
 async def _demo() -> None:
@@ -633,7 +551,7 @@ async def _demo() -> None:
 def _demo_teardown() -> None:
     """R2, offline (a fake pool, a fake provider): the teardown close_session schedules is tracked
     and awaited by factory.drain_teardowns -- the real schedule_teardown, never faked here."""
-    from unittest.mock import AsyncMock, patch
+    from unittest.mock import patch
 
     from . import run_activity
     from .metrics_report_store import _FakeDb
@@ -662,17 +580,14 @@ def _demo_teardown() -> None:
         assert len(factory._teardowns) == 1 and not stopped, (factory._teardowns, stopped)
         assert await factory.drain_teardowns() == 1
         assert stopped == ["t-teardown"] and not factory._teardowns, (stopped, factory._teardowns)
-        assert fake.calls and fake.calls[0][0].startswith("UPDATE dbo.sessions SET status = ?"), fake.calls
+        assert fake.calls and fake.calls[0][0].startswith("UPDATE dbo.sessions SET status = %s"), fake.calls
         # keep_sandbox=True schedules nothing.
         registry.set("t-keep", SandboxSession("t-keep", "localhost", 0, ""))
         await close_session("t-keep", run_id="r1", status="failed", keep_sandbox=True)
         assert not factory._teardowns and await factory.drain_teardowns() == 0
         assert registry.pop("t-keep") is not None and stopped == ["t-teardown"], stopped
 
-    import sys
-
-    with patch.object(sys.modules[__name__], "_get_pool", AsyncMock(return_value=fake)), \
-            patch.object(factory, "_provider", _SlowStop()), \
+    with fake.patched(), patch.object(factory, "_provider", _SlowStop()), \
             patch.object(run_activity, "driven_elsewhere", lambda _t: False):
         asyncio.run(_check())
     print("session_store teardown self-check: ok")
@@ -681,9 +596,7 @@ def _demo_teardown() -> None:
 async def _demo_and_close() -> None:
     """Runs the async self-check, then closes the shared connection pool it opened."""
     await _demo()
-    pool = await _get_pool()
-    pool.close()
-    await pool.wait_closed()
+    await pool.reset()
 
 
 if __name__ == "__main__":  # pragma: no cover -- cd agent && uv run python -m src.session_store

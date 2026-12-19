@@ -67,8 +67,9 @@ BANDIT_COMMAND = (
     "bandit -r . -f json -o agent-work/bandit.json -s B101 "
     "-x './node_modules,./.venv,./apps/*/.venv,./venv/,./agent-work,./.ai-dev-workflow' --ignore-nosec --ini /dev/null --exit-zero"
 )
-# codescan's eslint-security toolchain, copied into the image at /opt/ratifyr/codescan/lint (no .bin
-# links: eslint runs as `node <script>` under the image's newest Node).
+# codescan's eslint-security toolchain at /opt/ratifyr/codescan/lint: in the scan box, and in the sandbox
+# from the read-only mount of the scan image's copy (sandbox/scan_box.quick_tools_args). No .bin links:
+# eslint runs as `node <script>` under the image's newest Node.
 ESLINT_SECURITY_COMMAND = (
     "/usr/local/bin/node /opt/ratifyr/codescan/lint/node_modules/eslint/bin/eslint.js --no-config-lookup "
     "--config /opt/ratifyr/codescan/lint/eslint.config.mjs --no-error-on-unmatched-pattern --no-inline-config "

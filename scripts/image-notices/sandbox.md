@@ -15,18 +15,16 @@ Licence texts live at `/licenses/<tool>/` in the image; pip packages also carry 
 `site-packages/*.dist-info/`, npm packages in `node_modules/<pkg>/`. Version pins are the Dockerfile
 `ARG`s unless noted.
 
-## Scanners (copied from ratifyr/images)
+## Scanners (not in this image)
 
-The scanners and their baked databases are not built here: the Dockerfile copies them from
-ratifyr/images' **scanbase** (trivy with its database, syft) and **codescan** (gitleaks, scc,
-osv-scanner with its database, semgrep with the MIT rule packs below, checkov, bandit, lizard,
-interrogate, jscpd and the eslint-security toolchain), at the versions those images' `tools.lock.json`
-pins -- a build step fails if any copied binary reports another version. Each tool's licence is at
-`/licenses/<tool>/`, and each image's generated notices -- every component of its SBOM, including
-every transitive Python and npm package -- at `/licenses/scanbase/THIRD-PARTY-NOTICES.md` and
-`/licenses/codescan/THIRD-PARTY-NOTICES.md`. Corresponding source for the copyleft ones (semgrep's
-LGPL-2.1 engine, eslint-plugin-sonarjs' LGPL-3.0) is published with those images
-(`ghcr.io/ratifyr/<image>-sources:<tag>`).
+No scanner, vulnerability database or semgrep rule pack ships in this image. The full check runs in
+a separate short-lived container of ratifyr/images' **codescan** image, pulled by the host; the quick
+checks while code is written use codescan's own bandit venv and eslint-security lint tree, which the
+host copies out of that image into a read-only volume it mounts at `/opt/ratifyr/codescan` at run time.
+Those components, their licences, the image's generated notices (every transitive Python and npm
+package) and corresponding source for the copyleft ones (semgrep's LGPL-2.1 engine,
+eslint-plugin-sonarjs' LGPL-3.0) are distributed with codescan (`ghcr.io/ratifyr/codescan`, its
+`/licenses/`, and `ghcr.io/ratifyr/codescan-sources:<tag>`).
 
 ## Other tools baked here
 
@@ -57,33 +55,13 @@ ships in the release's `ratifyr-sources` artifact.
 
 | Component | SPDX | Notes |
 |---|---|---|
-| semgrep (engine + bundled `semgrep-core` binary) | LGPL-2.1 | codescan's venv; unmodified subprocess; recorded `permissive: false` in every scan report's `tools[]`; source: https://github.com/semgrep/semgrep |
-| lizard, interrogate | MIT | codescan's venv |
-| checkov, bandit | Apache-2.0 | codescan's venv |
 | ruff / mypy | MIT | installed here (the agent runs them on target repos) |
-
-## Semgrep rule packs (codescan's, `/opt/ratifyr/codescan/semgrep-rules`)
-
-The **official semgrep/semgrep-rules pack is deliberately absent**: the Semgrep Rules License v1.0
-allows use "only for your own internal business purposes" and "does not allow you to distribute the
-rules, or to make them available to others as a service" — incompatible with this image's
-distribution. Shipped packs are SHA-pinned and licence-asserted by codescan's build (ratifyr/images'
-`tools.lock.json` `rule_packs`); the exact set is recorded at
-`/opt/ratifyr/codescan/semgrep-rules/MANIFEST`, each pack's licence at
-`/licenses/semgrep-rules-<pack>/`. The platform's own pack (`/opt/aidw/semgrep-rules/aidw-platform`)
-is this repository's code:
-
-| Pack | SPDX |
-|---|---|
-| elttam/semgrep-rules (`rules/generic`, `rules/yaml`) | MIT |
-| apiiro/malicious-code-ruleset (`dynamic_execution`, `obfuscation`) | MIT |
 
 ## npm-installed toolchain
 
 | Component | SPDX | Notes |
 |---|---|---|
 | pnpm, yarn, typescript, prettier, @angular/cli, @mermaid-js/mermaid-cli, repomix | MIT | |
-| jscpd; eslint, @eslint/js, typescript-eslint, eslint-plugin-security (Apache-2.0), **eslint-plugin-sonarjs (LGPL-3.0-only)**, eslint-plugin-react-hooks, eslint-plugin-jsx-a11y | see codescan's notices | codescan's toolchain at `/opt/ratifyr/codescan/lint`, copied with codescan (above); sonarjs' licence at `/licenses/eslint-plugin-sonarjs/` |
 | lighthouse | Apache-2.0 | |
 | oidc-provider | MIT | pipeline-owned fake OIDC identity provider at `/opt/aidw/fakeidp` (e2e test-login only; never in a delivered app) |
 | azure-functions-core-tools | MIT | **not in the image**: installed on demand by the host, for Azure Functions repositories only, into a read-only volume the sandbox mounts — Microsoft's release archive at `func.version` in `agent/src/sandbox/tools.lock.json`, sha256-checked |
@@ -95,18 +73,6 @@ is this repository's code:
 |---|---|---|
 | Playwright / playwright-core | Apache-2.0 | |
 | chromium-headless-shell (via `playwright install`) | BSD-3-Clause + bundled third-party licences | Chromium's licence and per-component credits: https://chromium.googlesource.com/chromium/src/+/refs/heads/main/LICENSE — one baked browser serves Playwright e2e, mermaid-cli and lighthouse |
-
-## Vulnerability databases (baked offline data)
-
-Redistributed unmodified; the data aggregates sources under their own licences — attribution:
-
-- **Trivy DB** (aquasecurity/trivy-db, Apache-2.0) aggregating NVD (US government work, attribution
-  requested), GitHub Advisory Database (CC-BY-4.0), Red Hat security data (CC-BY-4.0), Debian,
-  Alpine SecDB and other distro trackers.
-- **OSV database** (osv.dev) — per-source: GitHub Advisory Database, PyPA Advisory Database,
-  Go Vulnerability Database, PSF database, OSS-Fuzz (CC-BY-4.0); Ubuntu (CC-BY-SA-4.0);
-  RustSec, Global Security Database, opam, Haskell (CC0-1.0); AlmaLinux, Drupal (MIT);
-  Rocky Linux (BSD); RConsortium, OpenSSF Malicious Packages, Bitnami (Apache-2.0).
 
 ## Base image and OS packages
 

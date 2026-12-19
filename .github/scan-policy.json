@@ -16,7 +16,7 @@
       "rule_id": "B106",
       "paths": [
         "agent/src/chat_model.py",
-        "agent/src/db.py",
+        "agent/src/move_from_sqlserver.py",
         "agent/src/git_ops.py",
         "agent/src/github_tokens.py",
         "agent/src/graph.py",

@@ -11,9 +11,9 @@ Follow [SELF_HOSTING.md](../SELF_HOSTING.md) on a Linux x86-64 VM of the size it
 session's sandbox is a Docker container on that VM, which is the only sandbox provider that works
 today.
 
-The compose file wires the agent to its bundled SQL Server Express. The agent also supports Azure
-SQL Database with Entra tokens (`AIDW_SQL_AUTH=azure-token`, see [CONFIG.md](CONFIG.md)), but
-using it from the compose stack needs your own compose override and is not a tested path.
+The compose file wires the agent to its bundled PostgreSQL 18. Azure Database for PostgreSQL
+should serve as well through the `AIDW_DB_*` settings (see [CONFIG.md](CONFIG.md)), but using it
+from the compose stack needs your own compose override and is not a tested path.
 
 ## Option 2: Azure Container Apps with `infra/main.bicep` (no sessions yet)
 
@@ -21,6 +21,11 @@ using it from the compose stack needs your own compose override and is not a tes
 Apps environment with the frontend and the agent, an Azure SQL Database with Entra-only
 authentication, a `<namePrefix>-config` Key Vault for the boot secrets, and the network and
 identity a sandbox provider on Azure Container Instances would use.
+
+**This template works up to the last release that stored its data in SQL Server.** It provisions
+Azure SQL Database (and sets `AIDW_DB_ENGINE=mssql` on the agent); later releases store their data
+in PostgreSQL, which it does not provision yet. Deploy that last SQL Server release's images with it
+until it does.
 
 **Sessions do not run on this deployment.** The Azure Container Instances sandbox provider is
 disabled: `az container exec` passes no arguments or stdin and returns no exit code, so it cannot
@@ -77,8 +82,7 @@ references are read when a revision starts.
 
 An agent restart interrupts any run that is in the middle of a stage, and nothing resumes it
 automatically. A run paused at a human gate is safe: its approved stages live in the repository's
-`.ai-dev-workflow/` files, and the checkpoint database keeps the open gate when it sits on a
-persistent volume (`AIDW_CHECKPOINT_DB`; the compose stack's `agent-data` volume does this). The one
+`.ai-dev-workflow/` files, and the open gate's checkpoint is kept in the database. The one
 exception is a freshly drafted tech-stack waiting at its gate, which is re-detected on the next run.
 
 After a restart, mark the interrupted runs so their owners see a clear message instead of a stale

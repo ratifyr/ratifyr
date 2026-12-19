@@ -24,6 +24,13 @@
       "automerge": true
     },
     {
+      "description": "langgraph-checkpoint-postgres: its setup() carries schema migrations for the checkpoint tables, which db_bootstrap applies as the owner role, and agent/pyproject.toml caps it below 3.3 (3.3.0 adds meteorjson, a dependency no one has approved). A person reads every update (E11).",
+      "matchManagers": ["pep621"],
+      "matchPackageNames": ["langgraph-checkpoint-postgres"],
+      "automerge": false,
+      "labels": ["dependencies", "needs-human"]
+    },
+    {
       "description": "GitHub Actions pinned by SHA with the version as a comment; patch, minor and digest updates merge on green checks.",
       "matchManagers": ["github-actions"],
       "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
@@ -31,9 +38,18 @@
       "pinDigests": true
     },
     {
-      "description": "Base images and the compose SQL Server image are pinned by digest; digest, patch and minor updates merge on green checks.",
+      "description": "Base images and the compose database images are pinned by digest; digest, patch and minor updates merge on green checks.",
       "matchManagers": ["dockerfile", "docker-compose"],
       "matchUpdateTypes": ["digest", "pin", "pinDigest", "patch", "minor"],
+      "automerge": true,
+      "pinDigests": true
+    },
+    {
+      "description": "The database images: docker-compose.yml's and the ones ci.yml's db and move jobs start with `docker run` (custom regex manager below) carry the same digests, so one PR moves them together; digest, patch and minor updates merge on green checks.",
+      "matchManagers": ["docker-compose", "custom.regex"],
+      "matchPackageNames": ["postgres", "mcr.microsoft.com/mssql/server"],
+      "matchUpdateTypes": ["digest", "pin", "pinDigest", "patch", "minor"],
+      "groupName": "database images",
       "automerge": true,
       "pinDigests": true
     },
@@ -94,9 +110,9 @@
       "labels": ["dependencies", "needs-human"]
     },
     {
-      "description": "ratifyr/images digests (.github/base-images.lock and .github/codescan.digest, following :latest): rebuilt daily with Ubuntu security fixes and fresh vulnerability data. One PR moves them all (codescan's two entries must stay equal, and each change rebuilds the sandbox); merges on green checks. No cool-off here: ratifyr/images' own lock bump already holds every upstream tool for 7 days, and a daily digest would never age past it.",
+      "description": "ratifyr/images digests (.github/base-images.lock, .github/codescan.digest and the scan box's DEFAULT_SCAN_IMAGE, following :latest): rebuilt daily with Ubuntu security fixes and fresh vulnerability data. One PR moves them all (codescan's three entries must stay equal, and each change rebuilds the sandbox); merges on green checks. No cool-off here: ratifyr/images' own lock bump already holds every upstream tool for 7 days, and a daily digest would never age past it.",
       "matchManagers": ["custom.regex"],
-      "matchFileNames": [".github/base-images.lock", ".github/codescan.digest"],
+      "matchFileNames": [".github/base-images.lock", ".github/codescan.digest", "agent/src/sandbox/scan_box.py"],
       "groupName": "ratifyr/images digests",
       "minimumReleaseAge": null,
       "automerge": true
@@ -157,11 +173,26 @@
     },
     {
       "customType": "regex",
+      "description": "The scan image the agent's scan boxes run (agent/src/sandbox/scan_box.py DEFAULT_SCAN_IMAGE, following :latest); scan_box's self-check holds it equal to .github/codescan.digest.",
+      "managerFilePatterns": ["/^agent/src/sandbox/scan_box\\.py$/"],
+      "matchStrings": ["DEFAULT_SCAN_IMAGE = \"(?<depName>ghcr\\.io/ratifyr/codescan)@(?<currentDigest>sha256:[a-f0-9]{64})\""],
+      "datasourceTemplate": "docker",
+      "currentValueTemplate": "latest"
+    },
+    {
+      "customType": "regex",
       "description": "The base images every release builds from (.github/base-images.lock: KEY=ghcr.io/ratifyr/<image>@sha256:..., following :latest).",
       "managerFilePatterns": ["/^\\.github/base-images\\.lock$/"],
       "matchStrings": ["[A-Z_]+=(?<depName>ghcr\\.io/ratifyr/[a-z0-9-]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
       "datasourceTemplate": "docker",
       "currentValueTemplate": "latest"
+    },
+    {
+      "customType": "regex",
+      "description": "The database images ci.yml's db and move jobs start with `docker run` (name:tag@sha256:..., the same pins as docker-compose.yml's).",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "matchStrings": ["(?<depName>postgres|mcr\\.microsoft\\.com/mssql/server):(?<currentValue>[a-z0-9.-]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
+      "datasourceTemplate": "docker"
     },
     {
       "customType": "regex",

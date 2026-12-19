@@ -85,9 +85,27 @@ AUTH_TRUST_HOST=
 PORT=8123                         # agent API listen port
 
 # ── Database ────────────────────────────────────────────────────────────────────────────────────
-# Three connection modes (agent/src/db.py). AIDW_SQL_AUTH picks one; unset = azure-token when
-# AZURE_SQL_SERVER is set, else sql-login when AIDW_SQL_USER is set, else windows. Never in Settings:
-# the settings themselves live in this database.
+# PostgreSQL (agent/src/db/conn.py). Boot values: read from the environment only, never in Settings,
+# because the settings themselves live in this database.
+AIDW_DB_HOST=postgres
+AIDW_DB_PORT=5432
+AIDW_DB_NAME=ratifyr
+AIDW_DB_USER=ratifyr_app          # the agent's role; it refuses to boot as a superuser, an owner or a member of the
+                                  # owner role (/healthz "refused", every route a 503 with the reason)
+AIDW_DB_PASSWORD=
+AIDW_DB_SSLMODE=prefer            # libpq sslmode; require or verify-full for a server across a network
+AIDW_DB_CONNECT_TIMEOUT_SECONDS=5 # how long one connection attempt may take (agent, migrate and the move)
+# Read only by the one-shot migrate service (agent/src/db_bootstrap.py) and the move, never by the agent.
+AIDW_DB_OWNER_USER=ratifyr_owner  # owns the database and its tables, and runs the migrations
+AIDW_DB_OWNER_PASSWORD=
+POSTGRES_PASSWORD=                # the superuser postgres: creates both roles and the database (migrate only)
+
+# SQL Server: only the source of the one-time move (src/move_from_sqlserver.py, compose's `move` service;
+# SELF_HOSTING.md "Upgrade"). While any of AIDW_SQL_SERVER, AIDW_SQL_USER or MSSQL_SA_PASSWORD is set, the agent
+# waits for the move and writes nothing until it is done: with AIDW_DB_PASSWORD unset, or while no moved table in
+# PostgreSQL holds a row. /healthz reports "needs-move" and every other route answers 503 with the steps.
+# Three connection modes. AIDW_SQL_AUTH picks one; unset = azure-token when AZURE_SQL_SERVER is set,
+# else sql-login when AIDW_SQL_USER is set, else windows.
 AIDW_SQL_AUTH=                    # windows | azure-token | sql-login
 # azure-token (hosted): Entra token from the managed identity (DefaultAzureCredential).
 AZURE_SQL_SERVER=
@@ -95,13 +113,13 @@ AZURE_SQL_DATABASE=
 # windows (local dev): trusted connection.
 AIDW_SQL_LOCAL_SERVER=localhost
 AIDW_SQL_LOCAL_DATABASE=Ai-Dev-Workflow
-# sql-login (self-host compose): the agent's own non-sa login, created by the migrate service.
+# sql-login (self-host compose): the non-sa login a SQL Server release's migrate service created.
 AIDW_SQL_SERVER=mssql             # host[,port]
 AIDW_SQL_DATABASE=ratifyr
 AIDW_SQL_USER=
 AIDW_SQL_PASSWORD=
 AIDW_SQL_TRUST_SERVER_CERTIFICATE=yes  # no = verify the server's TLS certificate (a CA-signed one)
-# Read only by the one-shot migrate service (agent/src/db_bootstrap.py), never by the agent.
+# Read only by a SQL Server release's migrate, never by the agent.
 MSSQL_SA_PASSWORD=
 
 # ── Sandbox ─────────────────────────────────────────────────────────────────────────────────────
@@ -110,6 +128,9 @@ AIDW_SANDBOX_IMAGE=               # empty = the published default, pinned by dig
                                   # needs @sha256:<digest> or provisioning refuses it; a bare local
                                   # name (ratifyr-sandbox:latest, which dev.ps1 sets) is used only if
                                   # present, never pulled. Environment only: it decides what code runs.
+AIDW_SCAN_IMAGE=                  # the image the full scan's boxes run (docs/SANDBOX.md "The scan box");
+                                  # empty = ratifyr/images' codescan, pinned by digest. Same rules as
+                                  # AIDW_SANDBOX_IMAGE. Environment only: it decides what the gates see.
 AIDW_TEMPLATES_DIR=templates      # the ratifyr/stacks checkout (stacks.json + files copied into repos);
                                   # relative = the agent directory (agent/templates, /app/templates in the
                                   # image). Checked at startup; see SELF_HOSTING "Bring your own stacks"
@@ -128,8 +149,8 @@ MAX_TEST_BODY_SIMILARITY=0.92
 MIN_DISTINCT_ASSERTIONS_PER_AC=2  # distinct assertion targets required once an AC has enough tests
 MIN_TESTS_BEFORE_ASSERTION_CHECK=3  # assertion-diversity check only kicks in at this many tests
 MIN_NON_E2E_TESTS_PER_AC=2        # sub-browser (unit/integration) tests per criterion at mctg
-AIDW_SEMGREP_RULES_DIR=/opt/aidw/semgrep-rules  # baked into the sandbox image
-AIDW_OSV_DB_DIR=/opt/aidw/osv-db                # baked into the sandbox image
+AIDW_SEMGREP_RULES_DIR=/opt/ratifyr/codescan/semgrep-rules  # a path in the scan image (the scan box)
+AIDW_OSV_DB_DIR=/opt/ratifyr/data/osv                       # a path in the scan image (the scan box)
 
 # ── E2E / headless test mode ────────────────────────────────────────────────────────────────────
 # 1 = frontend bypasses GitHub sign-in entirely (non-prod only). Never leave this on when verifying

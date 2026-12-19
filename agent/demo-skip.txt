@@ -1,14 +1,7 @@
-# Modules whose _demo() needs a database, network, credentials or an LLM, so CI skips them.
+# Modules whose _demo() needs network, credentials or an LLM, so CI skips them. A demo that needs only
+# a database goes in demo-db.txt instead (ci.yml's `db` job runs those).
 # One module basename per line; read by .github/actions/agent-demo-checks/action.yml and
 # tests/test_demos.py. Extend it only when a new demo legitimately cannot run offline.
-db_migrate
-session_store
-org_settings
-repo_test_users
-repo_test_config
-run_event_store
-verify_check_store
-deploy_drain
 sessions_api
 chat_model
 copilot_chat_model
@@ -16,4 +9,5 @@ telemetry
 graph
 e2e_nodes
 rebuild
-health_report_store
+# Its `python -m` moves a live SQL Server database; its offline _demo runs by import (test_demos.py, the action).
+move_from_sqlserver
