@@ -85,9 +85,26 @@ AUTH_TRUST_HOST=
 PORT=8123                         # agent API listen port
 
 # ── Database ────────────────────────────────────────────────────────────────────────────────────
-# Three connection modes (agent/src/db/conn.py). AIDW_SQL_AUTH picks one; unset = azure-token when
-# AZURE_SQL_SERVER is set, else sql-login when AIDW_SQL_USER is set, else windows. Never in Settings:
-# the settings themselves live in this database.
+# PostgreSQL (agent/src/db/conn.py). Boot values: read from the environment only, never in Settings,
+# because the settings themselves live in this database.
+AIDW_DB_ENGINE=postgres           # postgres | mssql (SQL Server, while it remains: local dev and CI)
+AIDW_DB_HOST=postgres
+AIDW_DB_PORT=5432
+AIDW_DB_NAME=ratifyr
+AIDW_DB_USER=ratifyr_app          # the agent's role; it refuses to boot as a superuser or an owner
+AIDW_DB_PASSWORD=
+AIDW_DB_SSLMODE=prefer            # libpq sslmode; require or verify-full for a server across a network
+# Read only by the one-shot migrate service (agent/src/db_bootstrap.py) and the move, never by the agent.
+AIDW_DB_OWNER_USER=ratifyr_owner  # owns the database and its tables, and runs the migrations
+AIDW_DB_OWNER_PASSWORD=
+POSTGRES_PASSWORD=                # the superuser postgres: creates both roles and the database (migrate only)
+
+# SQL Server: the source of the one-time move (src/move_from_sqlserver.py, compose's `move` service;
+# SELF_HOSTING.md "Upgrade"), and the engine while AIDW_DB_ENGINE=mssql. With AIDW_DB_ENGINE=postgres,
+# AIDW_DB_PASSWORD unset and any of AIDW_SQL_SERVER, AIDW_SQL_USER or MSSQL_SA_PASSWORD set, the agent
+# waits for the move: /healthz reports "needs-move" and every other route answers 503 with the steps.
+# Three connection modes. AIDW_SQL_AUTH picks one; unset = azure-token when AZURE_SQL_SERVER is set,
+# else sql-login when AIDW_SQL_USER is set, else windows.
 AIDW_SQL_AUTH=                    # windows | azure-token | sql-login
 # azure-token (hosted): Entra token from the managed identity (DefaultAzureCredential).
 AZURE_SQL_SERVER=
@@ -101,7 +118,7 @@ AIDW_SQL_DATABASE=ratifyr
 AIDW_SQL_USER=
 AIDW_SQL_PASSWORD=
 AIDW_SQL_TRUST_SERVER_CERTIFICATE=yes  # no = verify the server's TLS certificate (a CA-signed one)
-# Read only by the one-shot migrate service (agent/src/db_bootstrap.py), never by the agent.
+# Read only by SQL Server's migrate (agent/src/db_bootstrap.py), never by the agent.
 MSSQL_SA_PASSWORD=
 
 # ── Sandbox ─────────────────────────────────────────────────────────────────────────────────────

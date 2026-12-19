@@ -269,6 +269,8 @@ resource agentApp 'Microsoft.App/containerApps@2024-03-01' = {
             // set (vs. the local Trusted_Connection path for dev) -- see agent/src/db/conn.py.
             { name: 'AZURE_SQL_SERVER', value: '${sqlServer.name}.database.windows.net' }
             { name: 'AZURE_SQL_DATABASE', value: sqlDatabase.name }
+            // This template provisions Azure SQL Database, not PostgreSQL (docs/DEPLOY-AZURE.md, Option 2).
+            { name: 'AIDW_DB_ENGINE', value: 'mssql' }
           ])
           resources: {
             cpu: json('0.5')

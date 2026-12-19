@@ -232,8 +232,9 @@ from the `ratifyr/stacks` templates are MIT-licensed.
 small provenance record into your own repository (run count, dates, version, license status); it
 never sends it to us.
 
-**Do I need Azure?** No. Self-hosting needs a GitHub account, Docker and SQL Server Express. Azure
-appears only as an optional Azure SQL database backend, and in Bancroftway's own hosted deployment.
+**Do I need Azure?** No. Self-hosting needs a GitHub account and Docker; the compose stack brings its
+own PostgreSQL. Azure appears only in the optional Container Apps template and in Bancroftway's own
+hosted deployment.
 
 **What third-party software is inside?** Every component and its license is listed in
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), and inside each container image under

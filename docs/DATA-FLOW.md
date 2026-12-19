@@ -18,7 +18,7 @@ service and image takes them. ratifyr has no usage analytics and no online licen
 | `registry.npmjs.org`, `pypi.org`, `api.nuget.org`, `dot.net` and the mise registry | Dependency and SDK installs your repository declares (`bootstrap.sh`, builds, tests) | The sandbox |
 | `registry.npmjs.org` and `downloads.claude.ai`; `github.com` release downloads | The Claude Code CLI, and Azure Functions Core Tools for an Azure Functions repository: installed once per host and pinned version, on first use, checked against `tools.lock.json` | The agent host, through a short-lived helper container |
 | `mirror.gcr.io` and `ghcr.io` (trivy's database, with their redirect hosts), `osv-vulnerabilities.storage.googleapis.com` | Vulnerability databases for trivy and OSV-Scanner, refreshed at session start at most every `AIDW_SCAN_DATA_REFRESH_MAX_AGE_HOURS` (default 24; `0` = never, scans then use the copy the image ships, trivy's unpacked from its compressed archive into the volume). trivy 0.76.2 downloads from `mirror.gcr.io/aquasec/trivy-db:2` | The agent host, through a short-lived helper container |
-| Image registries (`ghcr.io` or Docker Hub, and `mcr.microsoft.com`) | Pulling the ratifyr, SQL Server and sandbox images | The agent host's Docker daemon |
+| Image registries (`ghcr.io` or Docker Hub, and `mcr.microsoft.com` for the move from SQL Server) | Pulling the ratifyr, PostgreSQL and sandbox images, and SQL Server's for the move | The agent host's Docker daemon |
 | Your OpenTelemetry endpoint | Traces, only if you set `OTEL_EXPORTER_OTLP_ENDPOINT` | The agent host |
 
 Nothing else. A sandbox cannot reach private address ranges, the cloud metadata address or the

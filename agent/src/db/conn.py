@@ -42,13 +42,22 @@ MODES = ("windows", "azure-token", "sql-login")
 
 
 def engine() -> Literal["mssql", "postgres"]:
-    """The database engine: AIDW_DB_ENGINE, `mssql` when unset (ValueError on any other value)."""
-    value = os.environ.get("AIDW_DB_ENGINE", "").strip().lower() or "mssql"
+    """The database engine: AIDW_DB_ENGINE, `postgres` when unset (ValueError on any other value)."""
+    value = os.environ.get("AIDW_DB_ENGINE", "").strip().lower() or "postgres"
     if value == "mssql":
         return "mssql"
     if value == "postgres":
         return "postgres"
     raise ValueError(f"AIDW_DB_ENGINE={value!r}: expected mssql or postgres")
+
+
+def needs_move() -> bool:
+    """Whether the environment still describes a SQL Server install from before PostgreSQL (E10): engine postgres,
+    AIDW_DB_PASSWORD unset, and any of AIDW_SQL_SERVER, AIDW_SQL_USER or MSSQL_SA_PASSWORD set. The agent then
+    explains the one-time move (main.NEEDS_MOVE_TEXT) and compose's migrate applies nothing, instead of retrying a
+    database they have no settings for."""
+    return (engine() == "postgres" and not os.environ.get("AIDW_DB_PASSWORD")
+            and any(os.environ.get(name) for name in ("AIDW_SQL_SERVER", "AIDW_SQL_USER", "MSSQL_SA_PASSWORD")))
 
 
 def pg_names() -> tuple[str, str, str]:
@@ -147,11 +156,11 @@ def connect_sql_login(*, user: str, password: str, database: str, timeout: int) 
 
 def _azure_access_token_struct() -> bytes:
     """An Entra access token for Azure SQL packed as the ODBC SQL_COPT_SS_ACCESS_TOKEN struct. Raises
-    RuntimeError when the optional azure-identity extra is not installed."""
+    RuntimeError when the optional `move` extra (azure-identity) is not installed."""
     try:
         from azure.identity import DefaultAzureCredential
-    except ImportError as exc:  # optional extra: pyproject [project.optional-dependencies] azure
-        raise RuntimeError("AZURE_SQL_SERVER is set but azure-identity is not installed: uv sync --extra azure") from exc
+    except ImportError as exc:  # optional extra: pyproject [project.optional-dependencies] move
+        raise RuntimeError("AZURE_SQL_SERVER is set but azure-identity is not installed: uv sync --extra move") from exc
 
     token = DefaultAzureCredential().get_token("https://database.windows.net/.default").token
     token_bytes = token.encode("utf-16-le")
@@ -230,8 +239,8 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
             raise AssertionError("sql-login without credentials must say so")
         except RuntimeError as exc:
             assert "AIDW_SQL_USER" in str(exc)
-    # The engine: mssql when unset or empty, either name in any case, anything else refused.
-    for raw, want in (("", "mssql"), ("mssql", "mssql"), (" Postgres ", "postgres")):
+    # The engine: postgres when unset or empty, either name in any case, anything else refused.
+    for raw, want in (("", "postgres"), (" MSSQL ", "mssql"), (" Postgres ", "postgres")):
         with patch.dict(os.environ, {"AIDW_DB_ENGINE": raw}):
             assert engine() == want, raw
     with patch.dict(os.environ, {"AIDW_DB_ENGINE": "sqlite"}):
@@ -240,6 +249,19 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
             raise AssertionError("an unknown engine must be refused")
         except ValueError as exc:
             assert "postgres" in str(exc)
+    # E10: an .env from before PostgreSQL (any SQL Server variable, no agent password) needs the move; PostgreSQL
+    # settings, or the mssql engine chosen on purpose, do not.
+    old = {"AIDW_DB_ENGINE": "", "AIDW_DB_PASSWORD": "", "AIDW_SQL_SERVER": "", "AIDW_SQL_USER": "",
+           "MSSQL_SA_PASSWORD": ""}
+    for name in ("AIDW_SQL_SERVER", "AIDW_SQL_USER", "MSSQL_SA_PASSWORD"):
+        with patch.dict(os.environ, {**old, name: "x"}):
+            assert needs_move(), name
+        with patch.dict(os.environ, {**old, name: "x", "AIDW_DB_PASSWORD": "p"}):
+            assert not needs_move(), name
+        with patch.dict(os.environ, {**old, name: "x", "AIDW_DB_ENGINE": "mssql"}):
+            assert not needs_move(), name
+    with patch.dict(os.environ, old):
+        assert not needs_move(), "a fresh PostgreSQL install that lacks its password is not a move"
     _demo_postgres()
     print("db.conn self-check: ok")
 

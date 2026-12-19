@@ -41,8 +41,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Azure SQL token auth only (src/db/conn.py, AZURE_SQL_SERVER set). The agent Dockerfile installs it.
-azure = ["azure-identity>=1.19.0"]
+# The one-time move from SQL Server (src/move_from_sqlserver.py, compose's `move` service), Azure SQL's token
+# auth included (src/db/conn.py, AZURE_SQL_SERVER set). The agent Dockerfile installs it. pyodbc is also a main
+# dependency until SQL Server support leaves the agent.
+move = ["pyodbc>=5.2.0", "azure-identity>=1.19.0"]
 
 [dependency-groups]
 dev = ["pytest>=8.4", "pytest-cov>=7.0", "pytest-timeout>=2.4", "ruff>=0.14", "mypy>=1.18", "deptry>=0.23", "vulture>=2.14"]
@@ -244,7 +246,7 @@ azure-identity = "azure"
 
 [tool.deptry.per_rule_ignores]
 # DEP002: aiohttp is a security floor for a transitive dependency (no direct import); azure-identity is
-# the optional `azure` extra, imported lazily by db/conn.py; pyjwt lost its last import when Phase 4 removed
+# the optional `move` extra, imported lazily by db/conn.py; pyjwt lost its last import when Phase 4 removed
 # the Entra assertion check (drop it from `dependencies` at the next lock bump, then this entry).
 DEP002 = ["aiohttp", "azure-identity", "pyjwt"]
 # DEP003: imported directly but installed through a direct dependency (ag-ui-langgraph brings ag_ui and

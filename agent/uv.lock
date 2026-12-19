@@ -2564,8 +2564,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-azure = [
+move = [
     { name = "azure-identity" },
+    { name = "pyodbc" },
 ]
 
 [package.dev-dependencies]
@@ -2584,7 +2585,7 @@ requires-dist = [
     { name = "ag-ui-langgraph", specifier = ">=0.0.42" },
     { name = "aiohttp", specifier = ">=3.14.3" },
     { name = "aioodbc", specifier = ">=0.5.0" },
-    { name = "azure-identity", marker = "extra == 'azure'", specifier = ">=1.19.0" },
+    { name = "azure-identity", marker = "extra == 'move'", specifier = ">=1.19.0" },
     { name = "copilotkit", specifier = ">=0.1.94" },
     { name = "cryptography", specifier = ">=46.0" },
     { name = "defusedxml", specifier = ">=0.7.1" },
@@ -2604,11 +2605,12 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.7" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10" },
     { name = "pyodbc", specifier = ">=5.2.0" },
+    { name = "pyodbc", marker = "extra == 'move'", specifier = ">=5.2.0" },
     { name = "python-dotenv", specifier = ">=1.2.2" },
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "uvicorn", specifier = ">=0.52.1" },
 ]
-provides-extras = ["azure"]
+provides-extras = ["move"]
 
 [package.metadata.requires-dev]
 dev = [

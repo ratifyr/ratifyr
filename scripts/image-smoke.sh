@@ -53,7 +53,7 @@ case "$name" in
     docker run --rm --network none --entrypoint /app/.venv/bin/python "$image" -m src.templates_check /app/templates
     cid=$(docker run -d "${common[@]}" --tmpfs /app/data:uid=10001,gid=10001,mode=0700 \
       --tmpfs /app/agent-work:uid=10001,gid=10001,mode=0700 -e HOME=/tmp -e AIDW_AGENT_SHARED_SECRET=smoke \
-      -e AIDW_SQL_AUTH=sql-login -e AIDW_SQL_SERVER=127.0.0.1 -e AIDW_SQL_PASSWORD=smoke "$image") ;;
+      -e AIDW_DB_HOST=127.0.0.1 -e AIDW_DB_PASSWORD=smoke "$image") ;;
   frontend)
     cid=$(docker run -d "${common[@]}" --tmpfs /app/.next/cache:uid=10001,gid=10001,mode=0700 \
       -e AUTH_SECRET=smoke-secret-for-the-image-smoke-test -e AUTH_URL=http://localhost:3000 \

@@ -164,8 +164,9 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc809
 ENV UV_PYTHON=/usr/local/bin/python3.12 UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
-# --extra azure: azure-identity for db.py's Azure SQL token mode (the hosted edition).
-RUN uv sync --frozen --no-dev --no-install-project --extra azure
+# --extra move: pyodbc and azure-identity for the one-time move from SQL Server (compose's `move` service), Azure
+# SQL's token mode included. msodbcsql18 above stays for it.
+RUN uv sync --frozen --no-dev --no-install-project --extra move
 COPY . .
 # No bytecode in the image (read-only root: Python compiles in memory); uv's lock file is world-writable,
 # and nothing in /app may be. data/ (checkpoints, run locks; a volume in compose) and agent-work/ are the

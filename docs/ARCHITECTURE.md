@@ -11,8 +11,8 @@ waiting on a person.
 |---|---|---|
 | Web app | [src/](../src/) (Next.js, AG-UI / CopilotKit) | Sign-in, the session tabs, the gates a person approves. Renders view models the agent builds. |
 | Agent | [agent/src/](../agent/src/) (Python, FastAPI, LangGraph) | Runs the graph ([graph.py](../agent/src/graph.py)), every gate and the scans. One process, one worker. |
-| Database | SQL Server | Sessions, Org Settings, sealed runtime secrets, Metrics Reports, the Code Health cache. |
-| Checkpoints | a SQLite file on the agent's data volume | LangGraph state, so an open gate survives an agent restart. |
+| Database | PostgreSQL | Sessions, Org Settings, sealed runtime secrets, Metrics Reports, the Code Health cache. |
+| Checkpoints | the same PostgreSQL database (LangGraph's saver tables) | LangGraph state, so an open gate survives an agent restart. |
 | Sandbox | one Docker container per session ([SANDBOX.md](SANDBOX.md)) | The clone, the toolchains, the agent CLIs, builds, tests, scans and the running app. |
 
 Every session on a repository works on one shared `ai-dev-workflow` branch. The branch picker in

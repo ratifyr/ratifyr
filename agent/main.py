@@ -63,7 +63,16 @@ _DB_UNAVAILABLE_DETAIL = "The database is not reachable right now; the agent rec
 _READINESS_EXEMPT = frozenset({("GET", "/healthz"), ("GET", "/openapi.json"), ("POST", "/admin/shutdown")})
 _RUNNING_LOCK_CHECK_SECONDS = 30  # how soon a running lock lost to a database restart is taken again
 _CHECKPOINT_MAINTENANCE_FIRST_SECONDS = 600  # the first checkpoint maintenance round, after a boot's busiest minutes
+# E10: the environment still describes a SQL Server install (db_conn.needs_move). Exiting would only make compose
+# restart the agent in a loop, so it stays up: /healthz says "needs-move" and every other route answers this.
+NEEDS_MOVE_TEXT = (
+    "ratifyr now stores its data in PostgreSQL, and this agent's settings still describe SQL Server only: the data "
+    "has to be moved once. Follow SELF_HOSTING.md, \"Upgrade\": back up; upgrade to the last SQL Server release "
+    "first if you have not (with the agent stopped); then `sh scripts/selfhost-init.sh` (it adds the PostgreSQL "
+    "passwords to .env), `docker compose --profile move run --rm move`, and `docker compose up -d`."
+)
 _db_ready = False
+_needs_move = False  # set by the lifespan from db_conn.needs_move(); the routes then answer NEEDS_MOVE_TEXT
 
 
 async def _await_database() -> None:
@@ -137,11 +146,13 @@ class _DatabaseReadiness:
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         """ASGI entry: until the database has been reached once, every HTTP route except the exempt ones
-        answers 503 with Retry-After; everything else passes through."""
+        answers 503 with Retry-After (NEEDS_MOVE_TEXT while the data waits for its move); everything else
+        passes through."""
         if scope["type"] != "http" or _db_ready or (scope.get("method"), scope.get("path")) in _READINESS_EXEMPT:
             await self.app(scope, receive, send)
             return
-        await JSONResponse(status_code=503, content={"detail": _DB_NOT_READY_DETAIL}, headers={"Retry-After": "5"})(scope, receive, send)
+        detail = NEEDS_MOVE_TEXT if _needs_move else _DB_NOT_READY_DETAIL
+        await JSONResponse(status_code=503, content={"detail": detail}, headers={"Retry-After": "5"})(scope, receive, send)
 
 
 def _require_templates() -> None:
@@ -157,8 +168,15 @@ def _require_templates() -> None:
 async def _lifespan(_app: FastAPI):
     """The app's lifespan: checks the templates checkout, starts the background database, running-lock
     and checkpoint-maintenance tasks, and on shutdown cancels graph runs, stops their sandbox CLI turns,
-    drains scheduled container teardowns and closes the checkpointer."""
+    drains scheduled container teardowns and closes the checkpointer. While the data waits for its move from
+    SQL Server (db_conn.needs_move) it starts nothing that needs the database and logs NEEDS_MOVE_TEXT once."""
+    global _needs_move
     _require_templates()
+    _needs_move = db_conn.needs_move()
+    if _needs_move:
+        logging.getLogger("app").error(NEEDS_MOVE_TEXT)
+        yield
+        return
     # Everything that needs the database runs in the background and retries (_await_database): the
     # rekey running lock, the durable checkpointer (src/checkpoint.py: open gates and in-flight thread
     # state then survive agent restarts) and the orphaned health-report reaper (a report job's own
@@ -211,8 +229,9 @@ app.add_middleware(_DatabaseReadiness)
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     """Liveness for the container HEALTHCHECK (exempt from the shared-secret guard and the readiness
-    gate): 200 whenever the process serves, with whether the database has been reached yet."""
-    return {"status": "ok", "database": "ready" if _db_ready else "connecting"}
+    gate): 200 whenever the process serves, with whether the database has been reached yet, or "needs-move"
+    while the data waits for its move from SQL Server."""
+    return {"status": "ok", "database": "needs-move" if _needs_move else "ready" if _db_ready else "connecting"}
 
 
 def _is_connectivity_error(exc: BaseException | None) -> bool:
@@ -795,11 +814,30 @@ def _demo_lifespan() -> None:
     with patch.object(sys.modules[__name__], "_await_database", AsyncMock()), \
             patch.object(sys.modules[__name__], "_keep_running_lock", AsyncMock()), \
             patch.object(sys.modules[__name__], "_maintain_checkpoints", AsyncMock()), \
+            patch.object(db_conn, "needs_move", lambda: False), \
             patch.object(run_activity, "cancel_all_tasks", AsyncMock(side_effect=lambda: order.append("cancel") or [])), \
             patch.object(sandbox_factory, "drain_teardowns", AsyncMock(side_effect=lambda: order.append("drain") or 0)), \
             patch.object(checkpoint, "close_checkpointer", AsyncMock(side_effect=lambda: order.append("close_checkpointer"))):
         asyncio.run(_start_and_stop())
     assert order == ["cancel", "drain", "close_checkpointer"], order
+
+    # E10: while the data waits for its move from SQL Server the lifespan starts nothing that needs the database
+    # and logs NEEDS_MOVE_TEXT once; /healthz says so and every other route answers it (503).
+    from fastapi.testclient import TestClient
+
+    module = sys.modules[__name__]
+    await_db = AsyncMock()
+    with patch.object(module, "_await_database", await_db), patch.object(db_conn, "needs_move", lambda: True), \
+            patch.object(module, "_needs_move", False), patch.object(module, "_db_ready", False), \
+            patch.object(logging.getLogger("app"), "error") as logged, \
+            patch.dict(os.environ, {"AIDW_AGENT_SHARED_SECRET": "s"}):
+        with TestClient(app) as client:
+            assert client.get("/healthz").json() == {"status": "ok", "database": "needs-move"}
+            refused = client.get("/sessions", headers={"x-aidw-secret": "s"})
+            assert refused.status_code == 503 and refused.json()["detail"] == NEEDS_MOVE_TEXT, refused.text
+        await_db.assert_not_called()
+        logged.assert_called_once_with(NEEDS_MOVE_TEXT)
+    assert "SELF_HOSTING.md" in NEEDS_MOVE_TEXT and "--profile move" in NEEDS_MOVE_TEXT
 
     # The lifespan refuses to start on a broken templates checkout, naming the directory and every
     # problem, before it attaches anything.

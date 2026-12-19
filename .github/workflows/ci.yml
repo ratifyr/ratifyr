@@ -297,6 +297,61 @@ jobs:
           label: database
           status: ${{ needs.db.result }}
 
+  # The move from SQL Server (agent/tests/test_move.py, SELF_HOSTING.md "Upgrade"): both servers at once, as the
+  # db job starts them. The test seeds its own scratch SQL Server database through the store APIs, moves it into
+  # its own scratch PostgreSQL database and reads it back there, so nothing is bootstrapped first. Same
+  # throwaway passwords and same-repo guard as the db job.
+  move:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: agent
+    env:
+      AIDW_SQL_AUTH: sql-login
+      AIDW_SQL_SERVER: localhost
+      AIDW_SQL_USER: ratifyr
+      AIDW_DB_HOST: localhost
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: passwords
+        run: |
+          for name in MSSQL_SA_PASSWORD AIDW_SQL_PASSWORD POSTGRES_PASSWORD AIDW_DB_OWNER_PASSWORD AIDW_DB_PASSWORD; do
+            value="$(openssl rand -hex 16)Aa1-"
+            echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
+      - name: servers
+        run: |
+          printf '[telemetry]\ncustomerfeedback = false\n' > "$RUNNER_TEMP/mssql.conf"
+          docker run -d --name mssql -p 1433:1433 -e ACCEPT_EULA=Y -e MSSQL_PID=Express -e MSSQL_SA_PASSWORD \
+            -v "$RUNNER_TEMP/mssql.conf:/var/opt/mssql/mssql.conf:ro" \
+            mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
+          docker run -d --name postgres -p 5432:5432 -e POSTGRES_PASSWORD \
+            postgres:18@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f
+      - name: ODBC Driver 18
+        run: |
+          odbcinst -q -d -n "ODBC Driver 18 for SQL Server" >/dev/null 2>&1 ||
+            { sudo apt-get update && sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18; }
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - run: sh fetch-templates.sh
+      - run: uv sync --frozen --extra move
+      - name: wait for both servers
+        run: |
+          for _ in $(seq 90); do
+            docker exec postgres pg_isready -h 127.0.0.1 -U postgres -q &&
+              docker exec mssql sh -c '/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -b -Q "SELECT 1" -o /dev/null' &&
+              exit 0
+            sleep 2
+          done
+          exit 1
+      - run: AIDW_DB_TESTS=1 uv run pytest -m db tests/test_move.py
+      - if: failure()
+        run: for c in mssql postgres; do docker logs "$c" 2>&1 | tail -50; done
+
   bicep:
     runs-on: ubuntu-latest
     permissions:

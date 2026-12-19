@@ -38,7 +38,7 @@
       "pinDigests": true
     },
     {
-      "description": "Base images and the compose SQL Server image are pinned by digest; digest, patch and minor updates merge on green checks.",
+      "description": "Base images and the compose database images are pinned by digest; digest, patch and minor updates merge on green checks.",
       "matchManagers": ["dockerfile", "docker-compose"],
       "matchUpdateTypes": ["digest", "pin", "pinDigest", "patch", "minor"],
       "automerge": true,

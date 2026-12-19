@@ -4,7 +4,8 @@
 #
 # The self-hosted runner (labels: self-hosted, linux, x64, ratifyr-l2) is the owner's machine: Docker
 # with room for the sandbox, and in its own environment the agent's database settings
-# (AIDW_SQL_*), AIDW_CONFIG_SECRET_KEY and the model credential the runs use. Repository variables
+# (AIDW_DB_*; or AIDW_SQL_* with AIDW_DB_ENGINE=mssql while SQL Server remains), AIDW_CONFIG_SECRET_KEY and
+# the model credential the runs use. Repository variables
 # L2_NODE_REPO and L2_DOTNET_REPO name the two owner/repo the runs push to (each its own repository,
 # since a run refuses while another ticket is open on its repository); secret E2E_GITHUB_TOKEN is a
 # token with contents and pull-request write on both. A run is hours long and costs real model spend:

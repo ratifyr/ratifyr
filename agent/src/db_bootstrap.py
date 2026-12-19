@@ -209,7 +209,11 @@ if __name__ == "__main__":  # pragma: no cover
     # so CI's demo loop (every module with a _demo runs as `python -m`) never connects.
     import sys
 
-    if sys.argv[1:] == ["--apply"]:
+    if sys.argv[1:] == ["--apply"] and conn.needs_move():
+        # E10: an install still on SQL Server, before selfhost-init added the PostgreSQL passwords. Succeeding lets
+        # the agent start and explain (main.NEEDS_MOVE_TEXT); failing would stop the whole stack with less said.
+        print("nothing applied: the data is still on SQL Server and has to be moved first (SELF_HOSTING.md, Upgrade)")
+    elif sys.argv[1:] == ["--apply"]:
         logging.basicConfig(level=logging.INFO)
         applied = run()
         print(f"applied {len(applied)} migration(s): {', '.join(applied)}" if applied else "schema up to date, nothing to apply")
