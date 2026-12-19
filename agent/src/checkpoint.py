@@ -35,6 +35,7 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import ConnectionPool
 
+from . import config
 from .db import conn, pool
 
 logger = logging.getLogger(__name__)
@@ -42,9 +43,6 @@ logger = logging.getLogger(__name__)
 # The saver's pooled connections, a fixed number; its executor has one thread for each, so a call never waits for a
 # connection inside a thread, and calls beyond them queue on the executor, with no timeout.
 _SAVER_CONNECTIONS = 4
-# attach's first login, before the pool opens: a refused login fails with the server's own reason (a wrong
-# password, no such database), not psycopg_pool's 30 s "pool initialization incomplete".
-_LOGIN_TIMEOUT_SECONDS = 5
 _CLOSE_SECONDS = 5  # close_checkpointer: how long psycopg_pool's close waits for its own workers
 
 # All but each (thread, namespace)'s newest %s checkpoints, with their pending writes, and the blobs that only they
@@ -165,10 +163,13 @@ class _Saver(PostgresSaver):
 def _open_saver(threads: ThreadPoolExecutor) -> _Saver:
     """The saver on its opened pool, once a login works and its tables are at the saver's own migration
     (db_bootstrap --apply sets them up); raises otherwise, the pool closed. Sync: runs in `threads`."""
-    pool.probe(_LOGIN_TIMEOUT_SECONDS)
+    # The first login, before the pool opens: a refused login fails with the server's own reason (a wrong password, no
+    # such database), not psycopg_pool's 30 s "pool initialization incomplete".
+    timeout = config.AIDW_DB_CONNECT_TIMEOUT_SECONDS
+    pool.probe(timeout)
     connections: ConnectionPool[psycopg.Connection[DictRow]] = ConnectionPool(
         conn.pg_conninfo(), min_size=_SAVER_CONNECTIONS, open=False, check=ConnectionPool.check_connection,
-        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row})
+        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row, "connect_timeout": timeout})
     try:
         connections.open(wait=True)
         saver = _Saver(connections, threads)
@@ -274,5 +275,6 @@ async def delete_orphans() -> int:
 def setup_postgres() -> None:
     """Creates or migrates the saver's tables, as the owner role (db_bootstrap --apply). Autocommit: its migrations
     create indexes CONCURRENTLY, which no transaction may hold."""
-    with psycopg.connect(conn.pg_conninfo(as_owner=True), autocommit=True, row_factory=dict_row) as connection:
+    with psycopg.connect(conn.pg_conninfo(as_owner=True), autocommit=True, row_factory=dict_row,
+                         connect_timeout=config.AIDW_DB_CONNECT_TIMEOUT_SECONDS) as connection:
         PostgresSaver(connection).setup()

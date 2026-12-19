@@ -55,8 +55,8 @@ from src.telemetry import setup as telemetry_setup
 
 # The agent serves HTTP before its database is reachable: compose starts postgres next to it, and any
 # deployment can see a database restart. Until _await_database has run once, /healthz answers and
-# every other route is a 503 -- never the driver's long login timeout and a crash at boot.
-_DB_PROBE_LOGIN_TIMEOUT_SECONDS = 5  # each boot probe fails fast instead of hanging on the driver default
+# every other route is a 503 -- never the driver's long login timeout and a crash at boot. Each probe gives up after
+# AIDW_DB_CONNECT_TIMEOUT_SECONDS.
 _DB_RETRY_MAX_SECONDS = 30  # exponential backoff between boot probes stops growing here
 _DB_NOT_READY_DETAIL = "The database is not reachable yet; the agent keeps retrying. Try again shortly."
 _DB_UNAVAILABLE_DETAIL = "The database is not reachable right now; the agent reconnects on its own. Try again shortly."
@@ -79,6 +79,7 @@ NEEDS_MOVE_TEXT = (
 )
 _db_ready = False
 _needs_move = False  # set by the lifespan (db_conn.needs_move) and _await_database; the routes then answer NEEDS_MOVE_TEXT
+_db_refusal = ""  # E11: pool.RoleRefused's reason once _await_database has met it; the routes then answer it
 
 
 async def _await_database() -> None:
@@ -91,13 +92,14 @@ async def _await_database() -> None:
     refusing to boot), the durable checkpointer (src/checkpoint.py: it raises until its tables are
     reachable, and no graph runs before it is attached, since every graph route is a 503 until this
     ends) and the orphaned health-report reaper. The reaper still runs before any request that could
-    create a job -- those are 503 until this ends."""
-    global _db_ready, _needs_move
+    create a job -- those are 503 until this ends. A role the agent must not run as (E11: pool.RoleRefused, from the
+    probe) ends the retries: no retry can fix it, so it is logged once and every route answers it."""
+    global _db_ready, _needs_move, _db_refusal
     log = logging.getLogger("app")
     delay = 1.0
     while True:
         try:
-            await asyncio.to_thread(pool.probe, _DB_PROBE_LOGIN_TIMEOUT_SECONDS)
+            await asyncio.to_thread(pool.probe, config.AIDW_DB_CONNECT_TIMEOUT_SECONDS)
             if db_conn.sql_server_signal() and not await pool.fetch_val(move_from_sqlserver.TARGET_HOLDS_ROWS):
                 if not _needs_move:
                     _needs_move = True
@@ -110,6 +112,10 @@ async def _await_database() -> None:
             await asyncio.to_thread(config_secrets.hold_running_lock)
             await checkpoint.attach_checkpointer(graph)
             await reap_orphaned_jobs()
+        except pool.RoleRefused as exc:
+            _db_refusal = str(exc)
+            log.error("the agent will not use this database role: %s", exc)
+            return
         except Exception as exc:  # noqa: BLE001 -- any failure here means "not ready yet"
             log.warning("database not ready (%s: %s); retrying in %.0fs", type(exc).__name__, exc, delay)
             await asyncio.sleep(delay)
@@ -164,12 +170,12 @@ class _DatabaseReadiness:
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         """ASGI entry: until the database has been reached once, every HTTP route except the exempt ones
-        answers 503 with Retry-After (NEEDS_MOVE_TEXT while the data waits for its move); everything else
-        passes through."""
+        answers 503 with Retry-After (NEEDS_MOVE_TEXT while the data waits for its move, the refusal of a role the
+        agent must not run as); everything else passes through."""
         if scope["type"] != "http" or _db_ready or (scope.get("method"), scope.get("path")) in _READINESS_EXEMPT:
             await self.app(scope, receive, send)
             return
-        detail = NEEDS_MOVE_TEXT if _needs_move else _DB_NOT_READY_DETAIL
+        detail = NEEDS_MOVE_TEXT if _needs_move else _db_refusal or _DB_NOT_READY_DETAIL
         await JSONResponse(status_code=503, content={"detail": detail}, headers={"Retry-After": "5"})(scope, receive, send)
 
 
@@ -208,9 +214,10 @@ async def _lifespan(_app: FastAPI):
     try:
         yield
     finally:
-        db_task.cancel()
-        lock_task.cancel()
-        maintenance_task.cancel()
+        for task in (db_task, lock_task, maintenance_task):
+            task.cancel()
+        # Each ends before the checkpointer closes under it; a task that already failed is not this shutdown's to raise.
+        await asyncio.gather(db_task, lock_task, maintenance_task, return_exceptions=True)
         # Background graph tasks (_ReattachStateAgent._drive_graph) are detached from any HTTP
         # request, so uvicorn's own graceful-shutdown drain (in-flight requests only) never waits
         # for them -- cancel them explicitly before the checkpointer connection underneath them
@@ -248,9 +255,10 @@ app.add_middleware(_DatabaseReadiness)
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     """Liveness for the container HEALTHCHECK (exempt from the shared-secret guard and the readiness
-    gate): 200 whenever the process serves, with whether the database has been reached yet, or "needs-move"
-    while the data waits for its move from SQL Server."""
-    return {"status": "ok", "database": "needs-move" if _needs_move else "ready" if _db_ready else "connecting"}
+    gate): 200 whenever the process serves, with whether the database has been reached yet, "needs-move" while the
+    data waits for its move from SQL Server, or "refused" for a role the agent must not run as (E11)."""
+    state = "needs-move" if _needs_move else "ready" if _db_ready else "refused" if _db_refusal else "connecting"
+    return {"status": "ok", "database": state}
 
 
 def _is_connectivity_error(exc: BaseException | None) -> bool:
@@ -820,24 +828,31 @@ def _demo_lifespan() -> None:
     from unittest.mock import AsyncMock, patch
 
     # R2: shutdown drains the scheduled container teardowns after cancelling the graph runs and
-    # before closing the checkpointer.
+    # before closing the checkpointer; the background tasks it cancels have ended before that.
 
     order: list[str] = []
 
     async def _start_and_stop() -> None:
-        """Enters and leaves the app's lifespan once."""
+        """Enters and leaves the app's lifespan once, letting its background tasks start."""
         async with _lifespan(app):
-            pass
+            await asyncio.sleep(0)
+
+    async def _maintaining() -> None:
+        """_maintain_checkpoints' stand-in: runs until cancelled, and records when its cancellation has ended it."""
+        try:
+            await asyncio.Event().wait()
+        finally:
+            order.append("maintenance stopped")
 
     with patch.object(sys.modules[__name__], "_await_database", AsyncMock()), \
             patch.object(sys.modules[__name__], "_keep_running_lock", AsyncMock()), \
-            patch.object(sys.modules[__name__], "_maintain_checkpoints", AsyncMock()), \
+            patch.object(sys.modules[__name__], "_maintain_checkpoints", _maintaining), \
             patch.object(db_conn, "needs_move", lambda: False), \
             patch.object(run_activity, "cancel_all_tasks", AsyncMock(side_effect=lambda: order.append("cancel") or [])), \
             patch.object(sandbox_factory, "drain_teardowns", AsyncMock(side_effect=lambda: order.append("drain") or 0)), \
             patch.object(checkpoint, "close_checkpointer", AsyncMock(side_effect=lambda: order.append("close_checkpointer"))):
         asyncio.run(_start_and_stop())
-    assert order == ["cancel", "drain", "close_checkpointer"], order
+    assert order == ["maintenance stopped", "cancel", "drain", "close_checkpointer"], order
 
     # E10: while the data waits for its move from SQL Server the lifespan starts nothing that needs the database
     # and logs NEEDS_MOVE_TEXT once; /healthz says so and every other route answers it (503).
@@ -893,7 +908,7 @@ def _demo_db_boot() -> None:
 
     def _flaky_probe(timeout: float) -> None:
         """pool.probe's stand-in: fails with a login timeout on its first two calls."""
-        assert timeout == _DB_PROBE_LOGIN_TIMEOUT_SECONDS, timeout
+        assert timeout == 7, timeout  # AIDW_DB_CONNECT_TIMEOUT_SECONDS, read at each probe
         calls.append("probe")
         if calls.count("probe") < 3:
             raise ConnectionResetError("Login timeout expired")
@@ -903,7 +918,8 @@ def _demo_db_boot() -> None:
         sleeps.append(seconds)
 
     no_signal = {"AIDW_SQL_SERVER": "", "AIDW_SQL_USER": "", "MSSQL_SA_PASSWORD": ""}
-    with patch.dict(os.environ, no_signal), patch.object(module, "_db_ready", False), \
+    with patch.dict(os.environ, {**no_signal, "AIDW_DB_CONNECT_TIMEOUT_SECONDS": "7"}), \
+            patch.object(module, "_db_ready", False), \
             patch.object(pool, "probe", _flaky_probe), \
             patch.object(pool, "fetch_val", AsyncMock(side_effect=lambda sql: calls.append("check") or True)), \
             patch.object(config_secrets, "hold_running_lock", lambda: calls.append("lock")), \
@@ -955,6 +971,33 @@ def _demo_db_boot() -> None:
         assert calls == expected, calls
         assert sleeps == [_DB_RETRY_MAX_SECONDS] * waits and states == ["needs-move"] * waits, (sleeps, states)
         assert logged.call_args_list == [call(NEEDS_MOVE_TEXT)] * min(waits, 1), logged.call_args_list
+    # E11: a role the agent must not run as (pool.RoleRefused, from the probe) ends the retries at once: logged once
+    # with the fix, /healthz says "refused" and every other route answers the reason (503).
+    calls.clear()
+    sleeps.clear()
+
+    class _Retried(BaseException):
+        """Raised by a second probe: a retry the loop's `except Exception` cannot swallow."""
+
+    def _refused(timeout: float) -> None:
+        """pool.probe's stand-in: the role check refuses; a second call means the refusal was retried."""
+        calls.append("probe")
+        if len(calls) > 1:
+            raise _Retried
+        raise pool.RoleRefused("is a member of the owner: set AIDW_DB_USER to ratifyr_app")
+
+    with patch.dict(os.environ, {**no_signal, "AIDW_AGENT_SHARED_SECRET": "s"}), \
+            patch.object(module, "_db_ready", False), patch.object(module, "_db_refusal", ""), \
+            patch.object(pool, "probe", _refused), \
+            patch.object(config_secrets, "hold_running_lock", lambda: calls.append("lock")), \
+            patch.object(module.asyncio, "sleep", _no_sleep), \
+            patch.object(logging.getLogger("app"), "error") as logged:
+        asyncio.run(_await_database())
+        assert calls == ["probe"] and sleeps == [] and not module._db_ready, (calls, sleeps)
+        assert len(logged.call_args_list) == 1 and "ratifyr_app" in str(logged.call_args), logged.call_args_list
+        assert client.get("/healthz").json() == {"status": "ok", "database": "refused"}
+        refused = client.get("/sessions", headers=secret)
+        assert refused.status_code == 503 and "set AIDW_DB_USER" in refused.json()["detail"], refused.text
     # PostgreSQL's checkpoint maintenance: the first round after _CHECKPOINT_MAINTENANCE_FIRST_SECONDS, then every
     # AIDW_CHECKPOINT_MAINTENANCE_HOURS, each reading its settings then; a failed prune is logged and the sweep still
     # runs.
@@ -988,19 +1031,20 @@ def _demo_db_boot() -> None:
     # After boot a connectivity error is a 503 that drops the pool (the next request reconnects). Which driver errors
     # are connectivity errors is pool.is_connectivity_error's (pool.py's self-check); here a stand-in, `lost`.
     assert app.exception_handlers[pool.Error] is _database_unavailable
-    assert not _is_connectivity_error(pool.Error("42S02", "Invalid object name"))  # a plain pool.Error: a SQL bug
+    sql_bug = pool.Error('relation "dbo.missing" does not exist')
+    assert not _is_connectivity_error(sql_bug)  # a plain pool.Error: a SQL bug
     lost = ConnectionResetError
     with patch.object(pool, "is_connectivity_error", lambda exc: isinstance(exc, lost)):
-        # The shape seen live: 08S01 on the dead connection, then the cursor close raises over it.
+        # A dead connection's error, then the cursor close raising over it: the cause is the first.
         try:
             try:
-                raise lost("08S01 Communication link failure")
+                raise lost("server closed the connection unexpectedly")
             except lost:
                 raise pool.Error("The cursor's connection has been closed.")  # noqa: B904
         except pool.Error as chained:
             assert _is_connectivity_error(chained)
         try:
-            asyncio.run(_database_unavailable(None, pool.Error("42S02", "Invalid object name")))  # type: ignore[arg-type]
+            asyncio.run(_database_unavailable(None, sql_bug))  # type: ignore[arg-type]
             raise AssertionError("a real SQL error must stay a 500")
         except pool.Error:
             pass
@@ -1010,7 +1054,7 @@ def _demo_db_boot() -> None:
             from starlette.requests import Request as _Request
 
             resp = asyncio.run(_database_unavailable(_Request({"type": "http", "path": "/sessions", "headers": []}),
-                                                     lost("08S01 Communication link failure")))
+                                                     lost("server closed the connection unexpectedly")))
     assert resp.status_code == 503 and resets == ["common"], (resp.status_code, resets)
 
 

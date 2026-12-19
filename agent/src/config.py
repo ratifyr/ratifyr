@@ -1469,6 +1469,16 @@ _SETTINGS: dict[str, _Setting] = {
         "integer, 1 or more (hours)",
         env_only=True,
     ),
+    # Every PostgreSQL connection the agent, migrate and the move open: the boot probe, the app pool, the checkpoint
+    # saver's pool, the lock and migration connections, the bootstrap's superuser login and the move's target. Read
+    # when a pool or a connection opens, before any session can be pinned: env-only.
+    "AIDW_DB_CONNECT_TIMEOUT_SECONDS": _Setting(
+        "pos_int", "AIDW_DB_CONNECT_TIMEOUT_SECONDS", "5", "runtime_misc",
+        "How long one attempt to open a PostgreSQL connection may take before it fails (libpq's connect_timeout).",
+        "Lower notices an unreachable database sooner (the agent answers 503 and retries, migrate retries its login); higher tolerates a slow network or a server across a VPN. Too low fails logins that would have worked. Environment variable only, read whenever a connection or a pool opens.",
+        "integer, 1 or more (seconds)",
+        env_only=True,
+    ),
 }
 
 

@@ -65,9 +65,28 @@ def is_connectivity_error(exc: BaseException) -> bool:
     return state is None or state.startswith("08") or state in _PG_SERVER_GONE
 
 # E11: the agent's role must not own a table nor bypass privileges, so a SQL injection can't drop or alter the
-# schema; the owner role (bootstrap, migrate) owns it.
+# schema; the owner role (bootstrap, migrate) owns it. A member of a table's owner role counts as its owner: it holds
+# the owner's rights (INHERIT) or can SET ROLE to it, and 'MEMBER' counts any membership, direct or not, either way.
 _PRIVILEGED = ("SELECT (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user) AS privileged,"
-               " (SELECT COUNT(*) FROM pg_tables WHERE tableowner = current_user) AS owned")
+               " (SELECT COUNT(*) FROM pg_tables WHERE pg_has_role(current_user, tableowner, 'MEMBER')) AS owned")
+
+
+class RoleRefused(RuntimeError):
+    """The agent's database role is one it must not run as (E11, _check_role). Retrying cannot change that: main.py
+    stops waiting for the database, logs this once and answers every route with it."""
+
+
+def _check_role(connection: psycopg.Connection[Any]) -> None:
+    """Raises RoleRefused when `connection`'s role is a superuser, bypasses row security, or owns a table or is a
+    member of a table's owner (E11)."""
+    privileged, owned = _values(connection.execute(_PRIVILEGED).fetchone())
+    if privileged or owned:
+        raise RoleRefused(f"AIDW_DB_USER {conn.pg_names()[2]!r} is a superuser, bypasses row security, or owns or is "
+                          f"a member of the owner of {owned} table(s): the agent connects as its own role "
+                          "(ratifyr_app), which the owner role grants rows to (db_bootstrap). Set AIDW_DB_USER and "
+                          "AIDW_DB_PASSWORD to that role, which must be no member of the owner role, and restart the "
+                          "agent")
+
 
 T = TypeVar("T")
 _pool: psycopg_pool.ConnectionPool[Any] | None = None
@@ -231,18 +250,19 @@ async def _shared_pool() -> psycopg_pool.ConnectionPool[Any]:
 
 
 def _open_postgres_pool() -> psycopg_pool.ConnectionPool[Any]:
-    """The pool, opened, once its role is known to be neither a superuser nor a table owner (E11):
-    raises RuntimeError otherwise, so the agent refuses to boot. Synchronous: _shared_pool runs it in a pool thread."""
+    """The pool, opened, once its role passes _check_role (E11): raises RoleRefused otherwise, so the agent refuses
+    to boot. Each connection opens within AIDW_DB_CONNECT_TIMEOUT_SECONDS and is checked as it is handed out
+    (check_connection: one empty round trip, in the pool thread that takes it), so a database restart while the pool
+    sat idle costs no request. Synchronous: _shared_pool runs it in a pool thread."""
+    from .. import config  # here, not at the top: config imports runtime_settings, which imports this module
+
     opened: psycopg_pool.ConnectionPool[Any] = psycopg_pool.ConnectionPool(
-        conn.pg_conninfo(), kwargs={"row_factory": dict_row}, max_size=_PG_POOL_MAX, open=False)
+        conn.pg_conninfo(), kwargs={"row_factory": dict_row, "connect_timeout": config.AIDW_DB_CONNECT_TIMEOUT_SECONDS},
+        max_size=_PG_POOL_MAX, open=False, check=psycopg_pool.ConnectionPool.check_connection)
     try:
         opened.open(wait=True)
         with opened.connection() as connection:
-            privileged, owned = _values(connection.execute(_PRIVILEGED).fetchone())
-        if privileged or owned:
-            raise RuntimeError(f"AIDW_DB_USER {conn.pg_names()[2]!r} is a superuser, bypasses row security or owns "
-                               f"{owned} table(s): the agent connects as its own role (ratifyr_app), which the "
-                               "owner role grants rows to (db_bootstrap)")
+            _check_role(connection)
     except BaseException:
         opened.close()
         raise
@@ -324,8 +344,9 @@ async def execute(sql: str, *params: Any) -> int:
 
 
 async def reset() -> None:
-    """Drops the pool after a connectivity error (main.py's 503 handler): a database restart leaves every pooled
-    connection dead and the pool never validates them, so the next caller opens a fresh one. Work already holding the
+    """Drops the pool after a connectivity error (main.py's 503 handler): a database restart while a statement ran
+    leaves that pool's connections suspect, so the next caller opens a fresh one; and at a process's end
+    (run_headless), so its connections log out instead of being dropped. Work already holding the
     old pool keeps it: a transaction on a checked-out connection runs to its end there (psycopg_pool's close leaves
     checked-out connections open; putconn closes them), and a task waiting on the old _gate gets the closed pool's
     PoolClosed, a connectivity error. So the old executor is not shut down: each transaction holds the one
@@ -347,8 +368,11 @@ async def reset() -> None:
 
 def _connect(*, timeout: int | None = None, as_owner: bool = False) -> psycopg.Connection[Any]:
     """A dedicated synchronous connection (autocommit off), as the agent's role, or the schema owner's with
-    `as_owner`."""
-    return psycopg.connect(conn.pg_conninfo(as_owner=as_owner), connect_timeout=timeout)  # None: libpq's
+    `as_owner`; it opens within `timeout` seconds, AIDW_DB_CONNECT_TIMEOUT_SECONDS by default."""
+    from .. import config  # see _open_postgres_pool
+
+    return psycopg.connect(conn.pg_conninfo(as_owner=as_owner),
+                           connect_timeout=timeout or config.AIDW_DB_CONNECT_TIMEOUT_SECONDS)
 
 
 class SyncTx:
@@ -396,9 +420,13 @@ def sync_tx(*, as_owner: bool = False) -> Iterator[SyncTx]:
 
 
 def probe(timeout: float) -> None:
-    """Opens and closes one connection with a `timeout`-second login timeout; raises when the database can't be
-    reached (main.py's boot probe)."""
-    _connect(timeout=max(1, math.ceil(timeout))).close()  # libpq reads a 0 s connect timeout as "none"
+    """Opens one connection with a `timeout`-second login timeout, checks its role (_check_role: RoleRefused) and
+    closes it; raises when the database can't be reached (main.py's boot probe, the saver's first login)."""
+    connection = _connect(timeout=max(1, math.ceil(timeout)))  # libpq reads a 0 s connect timeout as "none"
+    try:
+        _check_role(connection)
+    finally:
+        connection.close()
 
 
 class Lock:

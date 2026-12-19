@@ -90,9 +90,11 @@ PORT=8123                         # agent API listen port
 AIDW_DB_HOST=postgres
 AIDW_DB_PORT=5432
 AIDW_DB_NAME=ratifyr
-AIDW_DB_USER=ratifyr_app          # the agent's role; it refuses to boot as a superuser or an owner
+AIDW_DB_USER=ratifyr_app          # the agent's role; it refuses to boot as a superuser, an owner or a member of the
+                                  # owner role (/healthz "refused", every route a 503 with the reason)
 AIDW_DB_PASSWORD=
 AIDW_DB_SSLMODE=prefer            # libpq sslmode; require or verify-full for a server across a network
+AIDW_DB_CONNECT_TIMEOUT_SECONDS=5 # how long one connection attempt may take (agent, migrate and the move)
 # Read only by the one-shot migrate service (agent/src/db_bootstrap.py) and the move, never by the agent.
 AIDW_DB_OWNER_USER=ratifyr_owner  # owns the database and its tables, and runs the migrations
 AIDW_DB_OWNER_PASSWORD=

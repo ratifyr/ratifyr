@@ -19,8 +19,9 @@ from multiprocessing.connection import Connection
 from typing import Any, Awaitable, Callable, Iterator
 
 import pytest
+from psycopg.sql import SQL, Identifier, Literal
 
-from src.db import dialect, pool
+from src.db import conn, dialect, pool
 
 pytestmark = [
     pytest.mark.db,
@@ -394,11 +395,35 @@ def test_a_cancelled_or_deadlocked_statement_is_no_connectivity_error(table: str
 
 @pytest.mark.parametrize("as_role", ["owner", "superuser"])
 def test_app_role_cannot_own(monkeypatch: pytest.MonkeyPatch, as_role: str) -> None:
-    """E11: the agent refuses to boot (pool creation raises) as a role that owns the tables or is a superuser, so a
-    SQL injection through the agent cannot change the schema."""
+    """E11: the agent refuses to boot (the boot probe and pool creation raise RoleRefused) as a role that owns the
+    tables or is a superuser, so a SQL injection through the agent cannot change the schema."""
     user, password = {"owner": (os.environ.get("AIDW_DB_OWNER_USER") or "ratifyr_owner", "AIDW_DB_OWNER_PASSWORD"),
                       "superuser": ("postgres", "POSTGRES_PASSWORD")}[as_role]
     monkeypatch.setenv("AIDW_DB_USER", user)
     monkeypatch.setenv("AIDW_DB_PASSWORD", os.environ[password])
-    with pytest.raises(RuntimeError, match="the agent connects as its own role"):
+    with pytest.raises(pool.RoleRefused, match="the agent connects as its own role"):
+        pool.probe(5)
+    with pytest.raises(pool.RoleRefused, match="the agent connects as its own role"):
         _run(lambda: pool.fetch_val("SELECT 1"))
+
+
+@pytest.mark.parametrize("inherit", ["INHERIT", "NOINHERIT"])
+def test_app_role_cannot_be_a_member_of_the_owner(monkeypatch: pytest.MonkeyPatch, inherit: str) -> None:
+    """E11: a role in the owner role holds the owner's rights (INHERIT) or can SET ROLE to it (NOINHERIT), so the
+    boot probe and the pool refuse it as they refuse the owner itself."""
+    owner = os.environ.get("AIDW_DB_OWNER_USER") or "ratifyr_owner"
+    member, secret = f"ratifyr_member_{uuid.uuid4().hex[:12]}", uuid.uuid4().hex
+    create = SQL("CREATE ROLE {} LOGIN {} PASSWORD {} IN ROLE {}").format(
+        Identifier(member), SQL(inherit), Literal(secret), Identifier(owner))
+    with conn.connect_postgres_superuser(timeout=5) as admin:
+        admin.execute(create)
+    try:
+        monkeypatch.setenv("AIDW_DB_USER", member)
+        monkeypatch.setenv("AIDW_DB_PASSWORD", secret)
+        with pytest.raises(pool.RoleRefused, match="member of the owner"):
+            pool.probe(5)
+        with pytest.raises(pool.RoleRefused, match="member of the owner"):
+            _run(lambda: pool.fetch_val("SELECT 1"))
+    finally:
+        with conn.connect_postgres_superuser(timeout=5) as admin:
+            admin.execute(SQL("DROP ROLE {}").format(Identifier(member)))

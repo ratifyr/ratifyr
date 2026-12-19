@@ -32,7 +32,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from . import checkpoint, config_secrets, db_migrate
+from . import checkpoint, config, config_secrets, db_migrate
 from .db import conn, dialect, pool
 
 logger = logging.getLogger(__name__)
@@ -59,7 +59,7 @@ def _bootstrap_postgres() -> None:
     database, owner, app = conn.pg_names()
     superuser, create_database, owner_statements = dialect.bootstrap_sql(
         database, owner, app, os.environ.get("AIDW_DB_OWNER_PASSWORD", ""), os.environ.get("AIDW_DB_PASSWORD", ""))
-    connection = _retrying(lambda: conn.connect_postgres_superuser(timeout=5))
+    connection = _retrying(lambda: conn.connect_postgres_superuser(timeout=config.AIDW_DB_CONNECT_TIMEOUT_SECONDS))
     try:
         for statement in superuser:
             connection.execute(statement)

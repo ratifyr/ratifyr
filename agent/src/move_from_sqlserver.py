@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 import psycopg
 from psycopg import sql
 
+from . import config
 from .db import conn
 
 if TYPE_CHECKING:
@@ -284,7 +285,8 @@ def run(*, source_conn: Any, target_conninfo: str) -> dict[str, int]:
     count. MoveRefused, with nothing written, for a source or target the module docstring's rules refuse, or when a
     table's count differs from the source's."""
     _check_source(source_conn)
-    with psycopg.connect(target_conninfo) as target:  # one transaction: committed on a clean exit, else rolled back
+    # One transaction: committed on a clean exit, else rolled back.
+    with psycopg.connect(target_conninfo, connect_timeout=config.AIDW_DB_CONNECT_TIMEOUT_SECONDS) as target:
         _check_target(target)
         for table in MOVE_ORDER:
             _copy(source_conn, target, table)
