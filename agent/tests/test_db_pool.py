@@ -29,11 +29,13 @@ pytestmark = [
 
 AGENT = Path(__file__).resolve().parents[1]
 LOCK_WAIT = 0.6  # seconds a refused hold_lock waits before it answers None
-# Per engine: the test table's identity and timestamp types, and a UUID cast.
+# Per engine: the test table's identity and timestamp types, a UUID cast, and a one-second statement.
 DDL = {
-    "mssql": ("INT IDENTITY(1,1)", "DATETIME2", "CAST(%s AS UNIQUEIDENTIFIER)"),
-    "postgres": ("INT GENERATED ALWAYS AS IDENTITY", "TIMESTAMP", "CAST(%s AS UUID)"),
+    "mssql": ("INT IDENTITY(1,1)", "DATETIME2", "CAST(%s AS UNIQUEIDENTIFIER)", "WAITFOR DELAY '00:00:01'"),
+    "postgres": ("INT GENERATED ALWAYS AS IDENTITY", "TIMESTAMP", "CAST(%s AS UUID)", "SELECT pg_sleep(1)"),
 }
+CANCEL_AFTER = 0.2  # seconds into the body (or into its one-second statement) the task is cancelled
+LEFTOVER_WAIT = 5  # a read that waits longer is blocked by a transaction left open
 # A subprocess (argv: lock name) that tries the exclusive lock once and prints whether it got it.
 TRY_EXCLUSIVE = "import sys; from src.db import pool; print(pool.hold_lock(sys.argv[1], shared=False, wait_seconds=0) is not None)"
 
@@ -52,7 +54,7 @@ def _run(case: Callable[[], Awaitable[Any]]) -> Any:
 def table() -> Iterator[str]:
     """A fresh table (k, v, id identity, updated_at) for the module, dropped afterwards."""
     name = f"dbo.pool_test_{uuid.uuid4().hex[:12]}"
-    identity, stamp, _ = DDL[db.engine()]
+    identity, stamp, _, _ = DDL[db.engine()]
     with pool.sync_tx(as_owner=True) as tx:
         tx.execute(f"CREATE TABLE {name} (k VARCHAR(64) NOT NULL PRIMARY KEY, v VARCHAR(64) NULL, "
                    f"id {identity} NOT NULL, updated_at {stamp} NULL)")
@@ -94,6 +96,70 @@ def test_fetch_normalizes_rows_and_execute_counts_rows(table: str) -> None:
         assert await pool.execute(f"UPDATE {table} SET v = %s WHERE k = %s", "new", "none") == 0
     _run(case)
 
+
+def test_fetch_refuses_unaliased_or_repeated_columns(table: str) -> None:
+    """An unaliased expression (named '' on SQL Server, `count` on PostgreSQL) or a repeated name is refused by
+    fetch_one/fetch_all; fetch_val still reads a single unaliased value."""
+    async def case() -> None:
+        for sql in (f"SELECT COUNT(*) FROM {table}", f"SELECT k, K FROM {table}"):
+            with pytest.raises(ValueError, match="alias"):
+                await pool.fetch_one(sql)
+            with pytest.raises(ValueError, match="alias"):
+                await pool.fetch_all(sql)
+        assert isinstance(await pool.fetch_val(f"SELECT COUNT(*) FROM {table}"), int)
+        assert await pool.fetch_one(f"SELECT COUNT(*) AS n FROM {table} WHERE k = %s", "none") == {"n": 0}
+    _run(case)
+
+
+async def _leftover_rows(table: str, key: str) -> int:
+    """Rows under `key` as a new transaction sees them; a transaction left open on a pooled connection either shows
+    its own row or blocks this read past LEFTOVER_WAIT."""
+    return await asyncio.wait_for(pool.fetch_val(f"SELECT COUNT(*) FROM {table} WHERE k = %s", key), LEFTOVER_WAIT)
+
+
+def test_acquire_closes_the_connection_when_commit_fails(table: str) -> None:
+    """A commit that raises leaves the connection closed and out of the pool, and its write is gone."""
+    async def case() -> None:
+        async def lost_commit() -> None:
+            raise RuntimeError("commit lost")
+        with pytest.raises(RuntimeError, match="commit lost"):
+            async with pool.acquire() as tx:
+                await tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "cf1", "a")
+                connection = tx._conn
+                connection.commit = lost_commit
+        aio_pool = await pool._get_pool()
+        assert connection.closed and connection not in aio_pool._free and connection not in aio_pool._used
+        assert await _leftover_rows(table, "cf1") == 0
+    _run(case)
+
+
+@pytest.mark.parametrize("during", ["await", "statement"])
+def test_acquire_closes_the_connection_when_cancelled(table: str, during: str) -> None:
+    """A task cancelled inside its block (between statements, or while one runs) leaves the connection closed, and
+    the next transaction sees no row and no lock from it."""
+    key, slow = f"cx-{during}", DDL[db.engine()][3]
+    async def case() -> None:
+        held: list[Any] = []
+        async def body() -> None:
+            async with pool.acquire() as tx:
+                await tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", key, "a")
+                held.append(tx._conn)
+                if during == "await":
+                    await asyncio.sleep(LEFTOVER_WAIT * 6)
+                else:
+                    await tx.execute(slow)
+        task = asyncio.create_task(body())
+        while not held:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(CANCEL_AFTER)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert held[0].closed
+        assert await _leftover_rows(table, key) == 0
+        await pool.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", key, "b")
+        assert await _leftover_rows(table, key) == 1
+    _run(case)
 
 def test_dialect_statements_run(table: str) -> None:
     """upsert inserts then updates (stamping updated_at both times), insert_if_absent keeps the first row, and

@@ -19,8 +19,8 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator, Sequence
-from typing import Any
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from typing import Any, TypeVar
 
 import aioodbc
 import pyodbc
@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 _CLOSE_SECONDS = 5  # reset(): a dead pool may never close; it is unreferenced either way
 _LOCK_RETRY_SECONDS = 0.25  # hold_lock: the pause between try-locks while it waits
 
+T = TypeVar("T")
 _pool: aioodbc.Pool | None = None
 _pool_lock = asyncio.Lock()
 
@@ -49,9 +50,19 @@ def _value(value: Any) -> Any:
     return str(value) if isinstance(value, uuid.UUID) else value
 
 
-def _row(description: Sequence[Sequence[Any]], values: Sequence[Any]) -> dict[str, Any]:
-    """One row as a dict: lowercase column names, normalized values."""
-    return {col[0].lower(): _value(v) for col, v in zip(description, values)}
+def _columns(description: Sequence[Sequence[Any]]) -> list[str]:
+    """A result's column names, lowercased. A blank or repeated name raises ValueError: the engines name an
+    unaliased expression differently (SQL Server '', PostgreSQL `count`), so every fetch_one/fetch_all column
+    needs its own alias (fetch_val reads a single unaliased value)."""
+    names = [col[0].lower() for col in description]
+    if "" in names or len(set(names)) < len(names):
+        raise ValueError(f"alias every selected column with its own name (SELECT COUNT(*) AS n): got {names}")
+    return names
+
+
+def _row(names: Sequence[str], values: Sequence[Any]) -> dict[str, Any]:
+    """One row as a dict keyed by `names` (_columns), with normalized values."""
+    return {name: _value(v) for name, v in zip(names, values)}
 
 
 def _guid(raw: bytes | None) -> uuid.UUID | None:
@@ -61,44 +72,85 @@ def _guid(raw: bytes | None) -> uuid.UUID | None:
     return None if raw is None else uuid.UUID(bytes_le=raw)
 
 
+async def _settle(work: Awaitable[T]) -> T:
+    """Awaits `work` to its end even if the task is cancelled meanwhile, then re-raises the cancellation. A pyodbc
+    call cannot be stopped once its executor thread runs it, and touching the same connection from another thread
+    before it returns can crash the driver (measured: an access violation from a cursor closed mid-statement)."""
+    inner = asyncio.ensure_future(work)
+    cancelled = False
+    while not inner.done():
+        try:
+            await asyncio.shield(inner)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:  # noqa: BLE001, S110 -- inner's own error, raised by inner.result() below
+            pass
+    if cancelled:
+        if not inner.cancelled():
+            inner.exception()  # retrieved: the cancellation wins
+        raise asyncio.CancelledError
+    return inner.result()
+
+
+async def _one(cur: Any) -> dict[str, Any] | None:
+    """fetch_one's read: the first row, or None."""
+    names = _columns(cur.description)
+    row = await cur.fetchone()
+    return _row(names, row) if row else None
+
+
+async def _all(cur: Any) -> list[dict[str, Any]]:
+    """fetch_all's read: every row."""
+    names = _columns(cur.description)
+    return [_row(names, r) for r in await cur.fetchall()]
+
+
+async def _val(cur: Any) -> Any:
+    """fetch_val's read: the first column of the first row, or None."""
+    row = await cur.fetchone()
+    return _value(row[0]) if row else None
+
+
+async def _count(cur: Any) -> int:
+    """execute's read: the number of rows the statement changed."""
+    return int(cur.rowcount)
+
+
 class Tx:
     """One transaction on a pooled connection (acquire())."""
 
     def __init__(self, connection: aioodbc.Connection) -> None:
         self._conn = connection
 
-    @contextlib.asynccontextmanager
-    async def _cursor(self, sql: str, params: tuple[Any, ...]) -> AsyncIterator[Any]:
-        """A cursor that has run `sql`, closed afterwards."""
+    async def _run(self, sql: str, params: tuple[Any, ...], read: Callable[[Any], Awaitable[T]]) -> T:
+        """Runs `sql` on its own cursor and returns read(cursor). The call, the cursor's close included, runs to its
+        end even if the task is cancelled (_settle), so acquire() never touches a connection that is still busy."""
         sql = _qmarks(sql)
-        cur = await self._conn.cursor()
-        try:
-            await cur.execute(sql, *params)
-            yield cur
-        finally:
-            await cur.close()
+
+        async def call() -> T:
+            cur = await self._conn.cursor()
+            try:
+                await cur.execute(sql, *params)
+                return await read(cur)
+            finally:
+                await cur.close()
+        return await _settle(call())
 
     async def fetch_one(self, sql: str, *params: Any) -> dict[str, Any] | None:
         """The first row, or None."""
-        async with self._cursor(sql, params) as cur:
-            row = await cur.fetchone()
-            return _row(cur.description, row) if row else None
+        return await self._run(sql, params, _one)
 
     async def fetch_all(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         """Every row."""
-        async with self._cursor(sql, params) as cur:
-            return [_row(cur.description, r) for r in await cur.fetchall()]
+        return await self._run(sql, params, _all)
 
     async def fetch_val(self, sql: str, *params: Any) -> Any:
         """The first column of the first row, or None."""
-        async with self._cursor(sql, params) as cur:
-            row = await cur.fetchone()
-            return _value(row[0]) if row else None
+        return await self._run(sql, params, _val)
 
     async def execute(self, sql: str, *params: Any) -> int:
         """Runs a statement; the number of rows it changed."""
-        async with self._cursor(sql, params) as cur:
-            return int(cur.rowcount)
+        return await self._run(sql, params, _count)
 
 
 async def _get_pool() -> aioodbc.Pool:
@@ -109,26 +161,46 @@ async def _get_pool() -> aioodbc.Pool:
     if _pool is None:
         async with _pool_lock:
             if _pool is None:
-                _pool = await aioodbc.create_pool(autocommit=False, **(await asyncio.to_thread(conn.connection_kwargs)))
+                _pool = await aioodbc.create_pool(autocommit=False, after_created=_after_created,
+                                                  **(await asyncio.to_thread(conn.connection_kwargs)))
     return _pool
+
+
+async def _after_created(connection: pyodbc.Connection) -> None:
+    """aioodbc's hook on each new pooled connection: read GUIDs as uuid.UUID (_guid)."""
+    connection.add_output_converter(pyodbc.SQL_GUID, _guid)
+
+
+async def _discard(connection: aioodbc.Connection) -> None:
+    """Closes a connection whose transaction did not end cleanly, so the pool drops it rather than hand an open
+    transaction to the next caller (pyodbc rolls back on close). The close runs to its end even through a
+    cancellation (_settle): a half-closed connection would go back to the pool."""
+    try:
+        await _settle(connection.close())
+    except Exception:  # noqa: BLE001 -- the close failed; nothing more can be done for this connection
+        logger.warning("could not close a database connection after a failed transaction", exc_info=True)
 
 
 @contextlib.asynccontextmanager
 async def acquire() -> AsyncIterator[Tx]:
-    """One transaction: committed on a clean exit, rolled back on an exception, which is re-raised."""
+    """One transaction: committed on a clean exit, rolled back on an exception, which is re-raised. When the
+    commit or the rollback does not complete (it raised, or the task was cancelled), the connection is closed
+    instead of going back to the pool."""
     pool = await _get_pool()
     async with pool.acquire() as connection:
-        await connection.add_output_converter(pyodbc.SQL_GUID, _guid)
+        settled = False
         try:
-            yield Tx(connection)
-        except BaseException:
             try:
-                await connection.rollback()
-            except Exception:  # noqa: BLE001 -- a dead connection: close it so the pool never hands it out again
-                with contextlib.suppress(Exception):
-                    await connection.close()
-            raise
-        await connection.commit()
+                yield Tx(connection)
+            except Exception:
+                await _settle(connection.rollback())
+                settled = True
+                raise
+            await _settle(connection.commit())
+            settled = True
+        finally:
+            if not settled:
+                await _discard(connection)
 
 
 async def fetch_one(sql: str, *params: Any) -> dict[str, Any] | None:
@@ -189,13 +261,15 @@ class SyncTx:
     def fetch_one(self, sql: str, *params: Any) -> dict[str, Any] | None:
         """The first row, or None."""
         cur = self._cursor(sql, params)
+        names = _columns(cur.description)
         row = cur.fetchone()
-        return _row(cur.description, row) if row else None
+        return _row(names, row) if row else None
 
     def fetch_all(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         """Every row."""
         cur = self._cursor(sql, params)
-        return [_row(cur.description, r) for r in cur.fetchall()]
+        names = _columns(cur.description)
+        return [_row(names, r) for r in cur.fetchall()]
 
     def fetch_val(self, sql: str, *params: Any) -> Any:
         """The first column of the first row, or None."""
@@ -274,16 +348,22 @@ def hold_lock(name: str, *, shared: bool, wait_seconds: float) -> Lock | None:
 
 
 def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db.pool` (offline, never connects)
-    """Offline self-check: placeholder conversion and row normalization."""
-    assert _qmarks("a = %s AND b = %s") == "a = ? AND b = ?"
-    for bad in ("x LIKE '5%'", "a = ?"):
+    """Offline self-check: placeholder conversion, column names and row normalization."""
+    def refused(call: Any, arg: Any) -> bool:
+        """Whether call(arg) raises ValueError."""
         try:
-            _qmarks(bad)
-            raise AssertionError(f"{bad!r} must be refused")
+            call(arg)
         except ValueError:
-            pass
+            return True
+        return False
+
+    assert _qmarks("a = %s AND b = %s") == "a = ? AND b = ?"
+    assert refused(_qmarks, "x LIKE '5%'") and refused(_qmarks, "a = ?")
     sid = uuid.UUID("6F9619FF-8B86-D011-B42D-00C04FC964FF")
-    assert _row([("Session_Id",), ("N",)], (sid, 3)) == {"session_id": "6f9619ff-8b86-d011-b42d-00c04fc964ff", "n": 3}
+    names = _columns([("Session_Id",), ("N",)])
+    assert _row(names, (sid, 3)) == {"session_id": "6f9619ff-8b86-d011-b42d-00c04fc964ff", "n": 3}
+    # SELECT COUNT(*) is '' on SQL Server and `count` on PostgreSQL; a repeated name would lose a value.
+    assert refused(_columns, [("",)]) and refused(_columns, [("id",), ("ID",)])
     assert _guid(sid.bytes_le) == sid and _guid(None) is None
     print("db.pool self-check: ok")
 

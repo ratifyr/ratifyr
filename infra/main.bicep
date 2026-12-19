@@ -265,8 +265,8 @@ resource agentApp 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'AZURE_ACI_VNET_NAME', value: sandboxVnet.name }
             { name: 'AZURE_ACI_SUBNET_NAME', value: 'aci-subnet' }
             { name: 'AZURE_ACI_IDENTITY', value: sandboxIdentity.id }
-            // session_store.py's db.py picks the Azure AD token connection path whenever this is
-            // set (vs. the local Trusted_Connection path for dev) -- see agent/src/db.py.
+            // session_store.py's db/conn.py picks the Azure AD token connection path whenever this is
+            // set (vs. the local Trusted_Connection path for dev) -- see agent/src/db/conn.py.
             { name: 'AZURE_SQL_SERVER', value: '${sqlServer.name}.database.windows.net' }
             { name: 'AZURE_SQL_DATABASE', value: sqlDatabase.name }
           ])
