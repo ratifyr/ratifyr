@@ -197,6 +197,61 @@ jobs:
           name: tests
           status: ${{ job.status }}
 
+  # The database contract (Postgres step 1, E5): agent/tests/test_db_contract.py's characterization cases
+  # and the database-only _demo()s (agent/demo-db.txt) against a throwaway SQL Server, the image
+  # docker-compose.yml pins. Its passwords are generated here and die with the job, so they are no secret;
+  # that is also why mssql is a `docker run` step, not a `services:` entry (a service starts before any
+  # step, and its env cannot read one). openssl's hex is all lowercase and digits, so a fixed "Aa1-" meets
+  # SQL Server's password policy. It runs a container, so it has the same-repo guard.
+  db:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: agent
+    env:
+      AIDW_SQL_AUTH: sql-login
+      AIDW_SQL_SERVER: localhost
+      AIDW_SQL_USER: ratifyr
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: passwords
+        run: |
+          for name in MSSQL_SA_PASSWORD AIDW_SQL_PASSWORD; do
+            value="$(openssl rand -hex 16)Aa1-"
+            echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
+      # SQL Server Express; its usage data (CEIP) off, as compose's mssql-conf does.
+      - name: mssql
+        run: |
+          printf '[telemetry]\ncustomerfeedback = false\n' > "$RUNNER_TEMP/mssql.conf"
+          docker run -d --name mssql -p 1433:1433 -e ACCEPT_EULA=Y -e MSSQL_PID=Express -e MSSQL_SA_PASSWORD \
+            -v "$RUNNER_TEMP/mssql.conf:/var/opt/mssql/mssql.conf:ro" \
+            mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
+      # pyodbc's driver; installed only if the runner image lacks it.
+      - name: ODBC Driver 18
+        run: |
+          odbcinst -q -d -n "ODBC Driver 18 for SQL Server" >/dev/null 2>&1 ||
+            { sudo apt-get update && sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18; }
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - run: sh fetch-templates.sh
+      - run: uv sync --frozen
+      # Creates the database and the agent's login as sa (retrying while mssql starts), then migrates.
+      - run: uv run python -m src.db_bootstrap --apply
+      - run: AIDW_DB_TESTS=1 uv run pytest -m db tests/test_db_contract.py tests/test_demos.py
+      - if: failure()
+        run: docker logs mssql 2>&1 | tail -50
+      - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/badge
+        with:
+          name: db
+          label: database
+          status: ${{ job.status }}
+
   bicep:
     runs-on: ubuntu-latest
     permissions:
@@ -702,7 +757,7 @@ jobs:
   # Commits every badge artifact this run produced to the `badges` branch: pushes to main only. The
   # `badges` ruleset admits pushes from GitHub Actions alone; `main`'s blocks GITHUB_TOKEN pushes.
   publish-badges:
-    needs: [frontend, agent, tests, bicep, sast, quality, oss, license, secrets, dogfood, images]
+    needs: [frontend, agent, tests, db, bicep, sast, quality, oss, license, secrets, dogfood, images]
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

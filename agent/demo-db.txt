@@ -1,0 +1,11 @@
+# Modules whose _demo() needs a database and nothing else (no network, credentials or LLM). The offline
+# demo loop skips them; ci.yml's `db` job runs them against its SQL Server (tests/test_demos.py
+# test_db_demo, AIDW_DB_TESTS=1). db_migrate's `python -m` applies pending migrations (none after the
+# job's bootstrap); its offline _demo runs by import in test_demos.py and the composite action.
+# One module basename per line, same format as demo-skip.txt.
+db_migrate
+session_store
+run_event_store
+verify_check_store
+deploy_drain
+health_report_store

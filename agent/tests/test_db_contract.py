@@ -1,0 +1,913 @@
+"""Characterization of the database store modules on a live database (step 1 safety net, E5).
+
+Each case records TODAY's behaviour of a store module through its public API only, never SQL, so a later
+task can port the module and run these cases unchanged on another engine. The one exception is `_reset()`,
+which drops the store pools between cases, as main.py's 503 handler does after a database error.
+
+Point AIDW_DB_TESTS=1 at a THROWAWAY database only (ci.yml's `db` job): `AIDW_DB_TESTS=1 uv run pytest -m db
+tests/test_db_contract.py`, with the AIDW_SQL_* connection variables set. Cases use unique ids and delete what
+they created where the module has a delete; tables with none keep their rows under unique repo names. Some
+cases act on the whole database: the running-lock case rekeys every sealed secret (and back), deploy_drain
+fails every in-progress session, and the org_settings case rewrites the one org row (restoring what it can).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Coroutine, Iterator
+
+import pytest
+
+from src import (
+    access_matrix, code_health_cache, config_secrets, deploy_drain, health_report_store, metrics_report_store,
+    org_settings, repo_auth_settings, repo_design_settings, repo_scan_policy, repo_test_config, repo_test_users,
+    run_event_store, runtime_settings, seats, secret_store, session_store, verify_check_store,
+)
+from src.run_events import RunEvent, RunEventType
+
+pytestmark = [
+    pytest.mark.db,
+    pytest.mark.skipif(os.environ.get("AIDW_DB_TESTS") != "1", reason="needs a live database (AIDW_DB_TESTS=1)"),
+]
+
+AGENT = Path(__file__).resolve().parents[1]
+CONCURRENT_CALLS = 10
+ROW_SECONDS = 1.1  # DATETIME2(0) keeps whole seconds: rows ordered by time are created this far apart
+CLOCK_SKEW = timedelta(minutes=5)  # a "naive UTC" value read back is this close to utcnow()
+IO_BYTES = 1 << 20
+DRAIN_SECONDS = 5
+LOCK_RELEASE_SECONDS = 15  # a killed holder's lock goes when the server notices its connection is gone
+SHA = "0123456789abcdef" * 2 + "01234567"
+BY = "contract-tester"
+# A subprocess that takes the agents' shared running lock, says so, and sleeps until it is killed.
+HOLD_LOCK = "from src import config_secrets; config_secrets.hold_running_lock(); print('held', flush=True); " \
+            "import time; time.sleep(600)"
+UTCNOW_WARNING = "ignore:datetime.datetime.utcnow:DeprecationWarning"
+
+
+def _key(n: int) -> str:
+    """A throwaway AES key: urlsafe base64 of 32 bytes all equal to `n`."""
+    return base64.urlsafe_b64encode(bytes([n]) * 32).decode()
+
+
+def _repo() -> str:
+    """A repository name no other case or run shares."""
+    return f"contract-{uuid.uuid4().hex[:12]}"
+
+
+def _session(owner: str = "acme", repo: str | None = None) -> dict[str, Any]:
+    """create_session's arguments for a fresh session id."""
+    sid = str(uuid.uuid4())
+    return {"session_id": sid, "owner": owner, "repo": repo or _repo(), "user_login": "octocat",
+            "source_branch": "main", "work_branch": f"ai-dev-workflow/{sid}", "title": "Contract case",
+            "provider": "claude", "code_gen_mode": "mission_critical"}
+
+
+def _changed(before: dict[str, Any], after: dict[str, Any]) -> set[str]:
+    """The keys whose values differ between two reads of one row."""
+    return {k for k in before if before[k] != after[k]}
+
+
+async def _reset() -> None:
+    """Drops the store pools (Task 2 retargets this)."""
+    await session_store.reset_pool()
+    await health_report_store.reset_pool()
+
+
+@pytest.fixture(scope="module")
+def _loop() -> Iterator[asyncio.Runner]:
+    """One event loop for the module, as the agent has one per process: the stores' module-level asyncio locks
+    bind to the first loop that contends for them, so a second loop would fail on them."""
+    with asyncio.Runner() as runner:
+        yield runner
+
+
+@pytest.fixture
+def run(_loop: asyncio.Runner) -> Iterator[Callable[[Coroutine[Any, Any, Any]], Any]]:
+    """Runs a case's coroutines on the module's loop (asyncio.run's own runner); `_reset()` after the case."""
+    yield _loop.run
+    _loop.run(_reset())
+
+
+@pytest.fixture(autouse=True)
+def _secret_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every case seals under throwaway key 1 (config_secrets reads the key at each call)."""
+    monkeypatch.setenv("AIDW_CONFIG_SECRET_KEY", _key(1))
+
+
+# ---- session_store -------------------------------------------------------------------------------------------
+
+def test_session_create_round_trips_and_repeats_as_no_op(run):
+    """create_session then get_session round-trips every argument; a second create with the same id changes
+    nothing."""
+    args = _session()
+    sid = args["session_id"]
+
+    async def case():
+        """Create, read, create again with other values, read."""
+        try:
+            await session_store.create_session(**args)
+            row = await session_store.get_session(sid)
+            assert {k: row[k] for k in args} == args, row
+            assert row["status"] == "in_progress" and row["run_id"] is None and row["ended_at"] is None, row
+            assert row["current_stage"] is None and row["awaiting_gate"] is None, row
+            await session_store.create_session(**{**args, "owner": "other", "title": "Changed", "provider": "copilot",
+                                                  "code_gen_mode": "yolo"})
+            assert await session_store.get_session(sid) == row
+        finally:
+            await session_store.delete_session(sid)
+    run(case())
+
+
+def test_session_list_honours_limit_newest_first(run):
+    """list_sessions returns newest first and at most `limit` rows."""
+    repo = _repo()
+    sessions = [_session(repo=repo) for _ in range(3)]
+    ids = [s["session_id"] for s in sessions]
+
+    async def case():
+        """Three sessions a second apart, listed whole and with limit 2."""
+        try:
+            for i, args in enumerate(sessions):
+                if i:
+                    await asyncio.sleep(ROW_SECONDS)
+                await session_store.create_session(**args)
+            assert [r["session_id"] for r in await session_store.list_sessions("acme", repo)] == ids[::-1]
+            assert [r["session_id"] for r in await session_store.list_sessions("acme", repo, limit=2)] == ids[:0:-1]
+        finally:
+            for sid in ids:
+                await session_store.delete_session(sid)
+    run(case())
+
+
+def test_session_updates_change_only_their_fields(run):
+    """update_current_stage, set_awaiting_gate and close_session each change only their own columns."""
+    args = _session()
+    sid = args["session_id"]
+
+    async def case():
+        """Each update, compared with the read before it."""
+        try:
+            await session_store.create_session(**args)
+            row = await session_store.get_session(sid)
+            await session_store.update_current_stage(sid, "plan")
+            after = await session_store.get_session(sid)
+            assert after["current_stage"] == "plan" and after["awaiting_gate"] is False, after
+            assert _changed(row, after) <= {"current_stage", "awaiting_gate", "updated_at"}, _changed(row, after)
+
+            row = after
+            await session_store.set_awaiting_gate(sid, True)
+            after = await session_store.get_session(sid)
+            assert after["awaiting_gate"] is True, after
+            assert _changed(row, after) <= {"awaiting_gate", "updated_at"}, _changed(row, after)
+
+            row = after
+            await session_store.close_session(
+                sid, run_id="r1", status="failed", failure={"stage": "plan", "type": "boom", "feedback": "it broke"},
+                merge_ready=False, pr_title="Title", pr_url="https://example.invalid/pull/1", keep_sandbox=True,
+            )
+            after = await session_store.get_session(sid)
+            assert {k: after[k] for k in ("status", "run_id", "failure_stage", "failure_type", "failure_message",
+                                          "merge_ready", "pr_title", "pr_url", "awaiting_gate")} == {
+                "status": "failed", "run_id": "r1", "failure_stage": "plan", "failure_type": "boom",
+                "failure_message": "it broke", "merge_ready": False, "pr_title": "Title",
+                "pr_url": "https://example.invalid/pull/1", "awaiting_gate": True}, after
+            assert after["ended_at"] is not None, after
+            assert _changed(row, after) <= {"status", "ended_at", "run_id", "failure_stage", "failure_type",
+                                            "failure_message", "merge_ready", "pr_title", "pr_url",
+                                            "updated_at"}, _changed(row, after)
+        finally:
+            await session_store.delete_session(sid)
+    run(case())
+
+
+def test_session_other_open_ticket_ignores_case(run):
+    """other_open_ticket("Acme", "Repo-x...") sees a session created as acme/repo-x... (E1); a thread is never
+    blocked by its own row."""
+    args = _session(repo=f"repo-x-{uuid.uuid4().hex[:8]}")
+    sid, repo = args["session_id"], args["repo"]
+
+    async def case():
+        """One open session, asked about in other cases."""
+        try:
+            await session_store.create_session(**args)
+            assert await session_store.other_open_ticket(str(uuid.uuid4()), "Acme", repo.upper()) == sid
+            assert await session_store.other_open_ticket(sid.upper(), "ACME", "Repo" + repo[4:]) is None
+        finally:
+            await session_store.delete_session(sid)
+    run(case())
+
+
+def test_session_by_ids_returns_lowercase_ids(run):
+    """sessions_by_ids returns lowercase session ids, whatever case it was asked in."""
+    args = _session()
+    sid = args["session_id"]
+
+    async def case():
+        """Asked with the uppercase id."""
+        try:
+            await session_store.create_session(**args)
+            assert await session_store.sessions_by_ids([sid.upper()]) == [
+                {"session_id": sid, "owner": "acme", "repo": args["repo"]}]
+        finally:
+            await session_store.delete_session(sid)
+    run(case())
+
+
+def test_session_delete_removes_the_row(run):
+    """delete_session removes the row."""
+    args = _session()
+
+    async def case():
+        """Create, delete, read."""
+        await session_store.create_session(**args)
+        await session_store.delete_session(args["session_id"])
+        assert await session_store.get_session(args["session_id"]) is None
+    run(case())
+
+
+@pytest.mark.filterwarnings(UTCNOW_WARNING)
+def test_session_datetimes_are_naive_utc(run):
+    """Every datetime in a session row is naive, and `datetime.utcnow() - value` is a small timedelta (E8)."""
+    args = _session()
+    sid = args["session_id"]
+
+    async def case():
+        """A closed session, so ended_at is set too."""
+        try:
+            await session_store.create_session(**args)
+            await session_store.close_session(sid, run_id="r1", status="completed", keep_sandbox=True)
+            row = await session_store.get_session(sid)
+            stamps = {k: v for k, v in row.items() if isinstance(v, datetime)}
+            assert set(stamps) == {"started_at", "ended_at", "updated_at"}, row
+            for name, value in stamps.items():
+                assert value.tzinfo is None, (name, value)
+                age = datetime.utcnow() - value
+                assert isinstance(age, timedelta) and abs(age) < CLOCK_SKEW, (name, age)
+        finally:
+            await session_store.delete_session(sid)
+    run(case())
+
+
+# ---- run_event_store -----------------------------------------------------------------------------------------
+
+def _event(sid: str, i: int, **kw: Any) -> RunEvent:
+    """A NODE_FINISHED event of session `sid` numbered `i` in its payload."""
+    return RunEvent(run_id="run1", session_id=sid, type=RunEventType.NODE_FINISHED, stage="plan", node="draft",
+                    summary=f"event {i}", payload={"i": i}, **kw)
+
+
+def test_run_events_keep_order(run):
+    """append_events keeps the given order, and list_events_by_session returns it; delete_events_by_session
+    empties the session."""
+    args = _session()
+    sid = args["session_id"]
+
+    async def case():
+        """Five events in one batch, listed, deleted."""
+        try:
+            await session_store.create_session(**args)
+            appended = await run_event_store.append_events([_event(sid, i) for i in range(5)])
+            assert all(e.seq is not None and e.ts is not None for e in appended), appended  # fail-soft: None = not stored
+            assert [e.payload["i"] for e in appended] == list(range(5)), appended
+            listed = await run_event_store.list_events_by_session(sid)
+            assert [e.seq for e in listed] == [e.seq for e in appended], listed
+            assert [e.payload["i"] for e in listed] == list(range(5)), listed
+            assert all(e.ts.tzinfo is None for e in listed), listed
+            await run_event_store.delete_events_by_session(sid)
+            assert await run_event_store.list_events_by_session(sid) == []
+        finally:
+            await run_event_store.delete_events_by_session(sid)
+            await session_store.delete_session(sid)
+    run(case())
+
+
+def test_run_event_io_round_trips_a_megabyte(run):
+    """get_event_io returns a 1 MB input and output exactly as appended."""
+    args = _session()
+    sid = args["session_id"]
+    input_text, output_text = os.urandom(IO_BYTES), b"o" * IO_BYTES
+
+    async def case():
+        """One event carrying both texts."""
+        try:
+            await session_store.create_session(**args)
+            event = await run_event_store.append_event(_event(sid, 0, input_text=input_text, output_text=output_text,
+                                                              input_size=IO_BYTES, output_size=IO_BYTES))
+            assert event.seq is not None, "append_event fails soft: no seq means nothing was stored"
+            assert await run_event_store.get_event_io(sid, event.seq) == (input_text, output_text)
+        finally:
+            await run_event_store.delete_events_by_session(sid)
+            await session_store.delete_session(sid)
+    run(case())
+
+
+# ---- verify_check_store --------------------------------------------------------------------------------------
+
+def test_verify_check_history(run):
+    """append_results -> list_attempts -> check_stats -> delete_by_session."""
+    args = _session()
+    sid, repo = args["session_id"], args["repo"]
+    lap1 = [{"id": "spec.cites", "status": "failed", "detail": "missing", "source": "gate"},
+            {"id": "spec.lint", "status": "passed"}]
+    lap2 = [{"id": "spec.cites", "status": "passed"}, {"id": "spec.lint", "status": "passed"}]
+
+    async def case():
+        """Two verify attempts, the second passing."""
+        try:
+            await session_store.create_session(**args)
+            for attempt, checks in ((1, lap1), (2, lap2)):
+                written = await verify_check_store.append_results(
+                    sid, "run1", "specification", attempt, "after_submit", "yolo", "blocking", attempt == 2, checks)
+                assert written == 2, written
+            attempts = await verify_check_store.list_attempts(sid)
+            assert [(a["run_id"], a["attempt"], a["stage_passed"]) for a in attempts] == [
+                ("run1", 1, False), ("run1", 2, True)], attempts
+            assert attempts[0]["checks"] == [
+                {"id": "spec.cites", "status": "failed", "detail": "missing", "source": "gate", "uncatalogued": False},
+                {"id": "spec.lint", "status": "passed", "detail": None, "source": None, "uncatalogued": False},
+            ], attempts[0]
+            assert attempts[0]["created_at"].tzinfo is None, attempts[0]
+
+            stats = await verify_check_store.check_stats("acme", repo)
+            by_id = {c["check_id"]: c for c in stats["checks"]}
+            cites, lint = by_id["spec.cites"], by_id["spec.lint"]
+            assert (cites["runs"], cites["fails"], cites["infra"], cites["fail_rate"]) == (2, 1, 0, 0.5), cites
+            assert cites["last_failed"].tzinfo is None, cites
+            assert (lint["runs"], lint["fails"], lint["fail_rate"], lint["last_failed"]) == (2, 0, 0.0, None), lint
+            assert stats["stages"] == [{"stage": "specification", "avg_attempts_to_pass": 2.0, "sessions": 1}], stats
+
+            await verify_check_store.delete_by_session(sid)
+            assert await verify_check_store.list_attempts(sid) == []
+        finally:
+            await verify_check_store.delete_by_session(sid)
+            await session_store.delete_session(sid)
+    run(case())
+
+
+# ---- health_report_store -------------------------------------------------------------------------------------
+
+def test_health_report_job_lifecycle(run):
+    """create_job -> has_active_job -> mark_running -> mark_completed -> no longer active; a second job ->
+    mark_failed. (No delete: the rows stay, under a unique repo.)"""
+    repo = _repo()
+    done, failed = str(uuid.uuid4()), str(uuid.uuid4())
+
+    async def active_ids() -> set[str]:
+        """The ids list_active_jobs returns."""
+        return {job["job_id"] for job in await health_report_store.list_active_jobs()}
+
+    async def case():
+        """Two jobs, one completed, one failed."""
+        await health_report_store.create_job(done, owner="acme", repo=repo, branch="main", user_login="octocat")
+        assert await health_report_store.has_active_job("acme", repo)
+        assert done in await active_ids()
+        await health_report_store.mark_running(done)
+        assert (await health_report_store.get_job(done))["status"] == "running"
+        await health_report_store.mark_completed(done, {"summary": {"health_score": 87}})
+        row = await health_report_store.get_job(done)
+        assert row["status"] == "completed" and row["report_json"] == {"summary": {"health_score": 87}}, row
+        assert row["completed_at"].tzinfo is None and row["created_at"].tzinfo is None, row
+        assert done not in await active_ids()
+        assert not await health_report_store.has_active_job("acme", repo)
+
+        await health_report_store.create_job(failed, owner="acme", repo=repo, branch="main", user_login="octocat")
+        await health_report_store.mark_failed(failed, "scan crashed")
+        row = await health_report_store.get_job(failed)
+        assert (row["status"], row["error_message"], row["report_json"]) == ("failed", "scan crashed", None), row
+        assert failed not in await active_ids()
+        assert not await health_report_store.has_active_job("acme", repo)
+    run(case())
+
+
+# ---- metrics_report_store ------------------------------------------------------------------------------------
+
+def test_metrics_report_second_put_replaces_the_first(run):
+    """put_run_report twice for one thread and run keeps one report, the second; delete_by_thread removes it."""
+    thread, repo = str(uuid.uuid4()), _repo()
+
+    async def case():
+        """Two puts, two reads, a delete."""
+        try:
+            for n in (1, 2):
+                await metrics_report_store.put_run_report(thread_id=thread, run_id="r1", owner="acme", repo=repo,
+                                                          sha=SHA, report={"n": n})
+            assert await metrics_report_store.get_run_report(thread) == {"n": 2}
+            assert await metrics_report_store.get_run_report(thread, "r1") == {"n": 2}
+            await metrics_report_store.delete_by_thread(thread)
+            assert await metrics_report_store.get_run_report(thread) is None
+        finally:
+            await metrics_report_store.delete_by_thread(thread)
+    run(case())
+
+
+# ---- org_settings --------------------------------------------------------------------------------------------
+
+async def _restore_org(before: org_settings.OrgSettings | None) -> None:
+    """Puts back what can be put back of the org row read before a case: provider, credential name, design
+    and last validation result. A row that did not exist stays (there is no delete)."""
+    if before is None:
+        return
+    await org_settings.set_org_settings(before.provider, before.credential_secret_name, before.updated_by or BY)
+    await org_settings.set_design_md(before.design_md, before.updated_by or BY, fallback_provider=before.provider)
+    if before.last_validation_ok is not None:
+        await org_settings.record_validation_result(before.last_validation_ok)
+
+
+@pytest.mark.filterwarnings(UTCNOW_WARNING)
+def test_org_settings_round_trip(run):
+    """set_org_settings -> get_org_settings; record_validation_result stores a naive datetime (E8); set_design_md
+    round-trips text holding a NUL, compared with NULs removed (Task 6 strips them)."""
+    design = "# Design\x00 tokens"
+
+    async def case():
+        """Write each field, read it back, restore the row."""
+        before = await org_settings.get_org_settings()
+        try:
+            await org_settings.set_org_settings("claude", "contract-credential", BY)
+            got = await org_settings.get_org_settings()
+            assert (got.provider, got.credential_secret_name, got.updated_by) == ("claude", "contract-credential", BY)
+            assert got.updated_at.tzinfo is None, got
+
+            await org_settings.record_validation_result(True)
+            got = await org_settings.get_org_settings()
+            assert got.last_validation_ok is True and got.last_validated_at.tzinfo is None, got
+            age = datetime.utcnow() - got.last_validated_at
+            assert isinstance(age, timedelta) and abs(age) < CLOCK_SKEW, age
+
+            await org_settings.set_design_md(design, BY, fallback_provider="claude")
+            got = await org_settings.get_org_settings()
+            assert got.design_md.replace("\x00", "") == design.replace("\x00", ""), got.design_md
+        finally:
+            await _restore_org(before)
+    run(case())
+
+
+# ---- runtime_settings ----------------------------------------------------------------------------------------
+
+def test_runtime_settings_override(run):
+    """set_value twice keeps one override, the second; get_raw reads the pinned snapshot; list_overrides and
+    delete_value. A key in another case reaches the same row (E1), which keeps its first spelling; get_raw
+    looks the pinned key up exactly, so the other spelling reads None (R4: not the same row)."""
+    key = f"CONTRACT_TEST_{uuid.uuid4().hex[:8].upper()}"
+
+    async def ours() -> dict[str, dict[str, Any]]:
+        """The overrides whose key is `key` in any case."""
+        return {k: v for k, v in (await runtime_settings.list_overrides()).items() if k.lower() == key.lower()}
+
+    async def case():
+        """Set, set again, set in another case, delete in another case."""
+        try:
+            await runtime_settings.set_value(key, "1", "alice")
+            await runtime_settings.set_value(key, "2", "bob")
+            overrides = await ours()
+            assert list(overrides) == [key] and overrides[key]["value"] == "2" and overrides[key]["updated_by"] == "bob"
+            assert datetime.fromisoformat(overrides[key]["updated_at"]).tzinfo is None, overrides
+            await runtime_settings.pin_for_session()
+            assert runtime_settings.get_raw(key) == "2"
+
+            await runtime_settings.set_value(key.lower(), "3", "carol")
+            overrides = await ours()
+            assert list(overrides) == [key] and overrides[key]["value"] == "3", overrides
+            await runtime_settings.pin_for_session()
+            assert runtime_settings.get_raw(key) == "3" and runtime_settings.get_raw(key.lower()) is None
+
+            await runtime_settings.delete_value(key.lower(), "carol")
+            assert await ours() == {}
+            await runtime_settings.pin_for_session()
+            assert runtime_settings.get_raw(key) is None
+        finally:
+            await runtime_settings.delete_value(key, BY)
+    run(case())
+
+
+# ---- seats ---------------------------------------------------------------------------------------------------
+
+def test_seats_count_a_user_once_a_month(run):
+    """record_use twice for one user in one month counts once in monthly_counts. (No delete: the row stays.)"""
+    user = f"contract-{uuid.uuid4().hex[:12]}"
+
+    async def case():
+        """Two uses, one seat."""
+        used = await seats.used_this_month()
+        await seats.record_use(user)
+        await seats.record_use(user)
+        assert await seats.used_this_month() == used + 1
+        assert {"month": seats.current_month(), "seats_used": used + 1} in await seats.monthly_counts()
+    run(case())
+
+
+# ---- secret_store, config_secrets ----------------------------------------------------------------------------
+
+def test_secret_store_put_get_delete(run):
+    """put -> get -> delete; saved_at is naive (E8)."""
+    scope, name = "contract-test", str(uuid.uuid4())
+
+    async def case():
+        """One secret's life."""
+        try:
+            assert await secret_store.get(scope, name) is None
+            await secret_store.put(scope, name, "contract-value", set_by=BY)
+            assert await secret_store.get(scope, name) == "contract-value"
+            assert (await secret_store.saved_at(scope, name)).tzinfo is None
+            await secret_store.delete(scope, name)
+            assert await secret_store.get(scope, name) is None and await secret_store.saved_at(scope, name) is None
+        finally:
+            await secret_store.delete(scope, name)
+    run(case())
+
+
+def test_config_secret_names_ignore_case(run):
+    """set_secret("Acme", "Repo-x...") is listed by secret_names_set("acme", "repo-x...") (E1) and opens under
+    any case; secret_set_times' values are naive (R4: as text, str(datetime), not datetimes)."""
+    repo = f"Repo-x-{uuid.uuid4().hex[:8]}"
+
+    async def case():
+        """Set in one case, read in others, clear."""
+        try:
+            await config_secrets.set_secret("Acme", repo, "API_TOKEN", "contract-value", set_by=BY)
+            assert await config_secrets.secret_names_set("acme", repo.lower()) == {"API_TOKEN"}
+            times = await config_secrets.secret_set_times("acme", repo.lower())
+            assert set(times) == {"API_TOKEN"} and isinstance(times["API_TOKEN"], str), times
+            assert datetime.fromisoformat(times["API_TOKEN"]).tzinfo is None, times
+            loaded = await config_secrets.load_secrets("ACME", repo.upper(), thread_id=str(uuid.uuid4()))
+            assert loaded == {"API_TOKEN": "contract-value"}, loaded
+            await config_secrets.clear_secret("acme", repo.lower(), "API_TOKEN", set_by=BY)
+            assert await config_secrets.secret_names_set("Acme", repo) == set()
+        finally:
+            await config_secrets.clear_secret("Acme", repo, "API_TOKEN", set_by=BY)
+    run(case())
+
+
+# ---- repo_auth_settings --------------------------------------------------------------------------------------
+
+def test_repo_auth_settings_and_roles_ignore_case(run):
+    """set_settings / get_settings and set_roles / get_roles reach one row whatever the owner/repo case (E1)."""
+    repo = _repo()
+    settings = {"auth_mode": "anonymous_list", "anonymous_routes": ["/public"]}
+    roles = [{"value": "admin", "display_name": "Admin", "description": "runs the shop"}]
+
+    async def case():
+        """Write in one case, read and overwrite in others."""
+        await repo_auth_settings.set_settings("Acme", repo.upper(), settings, BY)
+        assert await repo_auth_settings.get_settings("acme", repo) == repo_auth_settings.normalize(settings)
+        await repo_auth_settings.set_settings("acme", repo, {"auth_mode": "required"}, BY)
+        assert await repo_auth_settings.get_settings("ACME", repo.upper()) == {"auth_mode": "required",
+                                                                              "anonymous_routes": []}
+        await repo_auth_settings.set_roles("Acme", repo.upper(), roles)
+        assert await repo_auth_settings.get_roles("acme", repo) == repo_auth_settings.normalize_roles(roles)
+    run(case())
+
+
+def test_detected_auth_compare_and_swap_has_one_winner(run):
+    """Two concurrent set_detected_auth calls with the same expected seq: exactly one writes (E9), for the
+    first detection (expected None) and for a later one."""
+    repo = _repo()
+
+    async def race(seq: int, expected: int | None, writers: str) -> str:
+        """Both writers at once; the one that won."""
+        results = await asyncio.gather(*(repo_auth_settings.set_detected_auth(
+            "acme", repo, {"seq": seq, "writer": w}, expected_seq=expected) for w in writers))
+        assert sorted(results) == [False, True], results
+        winner = writers[results.index(True)]
+        assert await repo_auth_settings.get_detected_auth("acme", repo) == {"seq": seq, "writer": winner}
+        return winner
+
+    async def case():
+        """The first detection, then the next."""
+        await race(1, None, "ab")
+        await race(2, 1, "cd")
+    run(case())
+
+
+def test_posture_decision_with_a_stale_seq_writes_nothing(run):
+    """set_posture_decision against a detection seq that is no longer stored returns None and writes nothing;
+    against the stored one it writes."""
+    repo = _repo()
+    decision = {"posture": "enforce", "reason": "contract", "decided_by": "contract-admin",
+                "detected_fingerprint": "fp"}
+
+    async def case():
+        """Detection 1, then 2; a decision for each."""
+        assert await repo_auth_settings.set_detected_auth("acme", repo, {"seq": 1}, expected_seq=None)
+        assert await repo_auth_settings.set_detected_auth("acme", repo, {"seq": 2}, expected_seq=1)
+        assert await repo_auth_settings.set_posture_decision("acme", repo, detection_seq=1, **decision) is None
+        assert await repo_auth_settings.get_posture_decision("acme", repo) is None
+        written = await repo_auth_settings.set_posture_decision("acme", repo, detection_seq=2, **decision)
+        assert written is not None and await repo_auth_settings.get_posture_decision("acme", repo) == written
+    run(case())
+
+
+def test_auth_history_latest(run):
+    """append_history twice; latest_history returns the second row. (Append-only: the rows stay.)"""
+    repo = _repo()
+
+    async def case():
+        """Two rows in the same second: the later id wins."""
+        assert await repo_auth_settings.latest_history("acme", repo) is None
+        await repo_auth_settings.append_history("acme", repo, changed_by="contract-admin", section="auth_mode",
+                                                before={"auth_mode": "required"}, after={"auth_mode": "none"},
+                                                loosening=True)
+        await repo_auth_settings.append_history("acme", repo, changed_by="platform", section="roles", before=None,
+                                                after=[{"value": "admin"}])
+        latest = await repo_auth_settings.latest_history("acme", repo)
+        assert {k: latest[k] for k in ("section", "changed_by", "before", "after", "loosening")} == {
+            "section": "roles", "changed_by": "platform", "before": None, "after": [{"value": "admin"}],
+            "loosening": False}, latest
+        assert datetime.fromisoformat(latest["changed_at"]).tzinfo is None, latest
+    run(case())
+
+
+# ---- repo_test_users, repo_test_config, repo_design_settings, repo_scan_policy ------------------------------
+
+def _policy(rule_id: str) -> dict[str, Any]:
+    """A valid one-scope scan policy."""
+    return {"version": 1, "scopes": [{"tool": "bandit", "rule_id": rule_id, "paths": ["agent"], "reason": "contract"}]}
+
+
+# name -> (setter(owner, repo, value, updated_by), getter(owner, repo), expected(value), first value, second value)
+REPO_SETTINGS: dict[str, tuple[Any, ...]] = {
+    "repo_test_users": (
+        repo_test_users.set_users, repo_test_users.get_users, repo_test_users.normalize_users,
+        [{"name": "Ann", "email": "ann@example.com", "roles": ["admin"]}], [{"name": "Bob", "roles": ["viewer"]}]),
+    "repo_test_config": (
+        repo_test_config.set_config, repo_test_config.get_config, repo_test_config.normalize_entries,
+        [{"key": "FEATURE_FLAG", "value": "on"}], [{"key": "FEATURE_FLAG", "value": "off"}, {"key": "API_TOKEN"}]),
+    "repo_design_settings": (
+        repo_design_settings.set_design_md, repo_design_settings.get_design_md, str.strip,
+        "# Design one\n", "# Design two\n"),
+    "repo_scan_policy": (
+        repo_scan_policy.set_policy, repo_scan_policy.read_policy,
+        lambda policy: repo_scan_policy.normalize_policy(policy)["scopes"], _policy("B603"), _policy("B404")),
+}
+
+
+@pytest.mark.parametrize("name", sorted(REPO_SETTINGS))
+def test_repo_setting_upserts_ignore_case(run, name):
+    """Set then get with owner/repo case variants (E1); a second set replaces the first. (No delete.)"""
+    setter, getter, expected, first, second = REPO_SETTINGS[name]
+    repo = _repo()
+
+    async def case():
+        """Set, get, set again, get, each in a different case."""
+        await setter("Acme", repo.upper(), first, BY)
+        assert await getter("acme", repo) == expected(first)
+        await setter("acme", repo, second, BY)
+        assert await getter("ACME", repo.upper()) == expected(second)
+    run(case())
+
+
+# ---- access_matrix -------------------------------------------------------------------------------------------
+
+def test_access_matrix_rows(run):
+    """append_row twice returns increasing ids; recent_rows lists them newest first; baseline is known-empty
+    with no rows and, with rows but no push token to ask GitHub, BaselineUnavailable. (Append-only.)"""
+    repo = _repo()
+    rules = [{"id": "AR-1", "level": "approved", "origin": "app", "method": "GET", "route": "/reports"}]
+    key = ["app", "GET", "/reports"]
+
+    async def append(work_branch: str, base: list[int]) -> int:
+        """One matrix row on `work_branch` naming `base`."""
+        return await access_matrix.append_row(
+            "acme", repo, verified_sha=SHA, source_branch="main", work_branch=work_branch, run_id="r1", rules=rules,
+            base_row_ids=base, changed_keys=[key], retired_keys=[], acked_keys=[])
+
+    async def baseline() -> Any:
+        """The baseline for work branch wb-1, on a thread with no push token."""
+        return await access_matrix.baseline(str(uuid.uuid4()), owner="acme", repo=repo, source_branch="main",
+                                            work_branch="wb-1")
+
+    async def case():
+        """Empty baseline, two rows, listed, baseline needs GitHub."""
+        assert await baseline() == {"row_ids": [], "newest_row_id": None, "verified_sha": None, "rules": [],
+                                    "change_sets": [], "own_change_sets": []}
+        first = await append("wb-1", [])
+        second = await append("wb-2", [first])
+        assert second > first, (first, second)
+        rows = await access_matrix.recent_rows("acme", repo, 10)
+        assert [r["id"] for r in rows] == [second, first], rows
+        assert (rows[1]["rules"], rows[1]["changed_keys"], rows[0]["base_row_ids"]) == (rules, [key], [first]), rows
+        assert datetime.fromisoformat(rows[0]["verified_at"]).tzinfo is None, rows
+        assert [r["id"] for r in await access_matrix.recent_rows("acme", repo, 10, work_branch="wb-1")] == [first]
+        with pytest.raises(access_matrix.BaselineUnavailable):
+            await baseline()
+    run(case())
+
+
+# ---- code_health_cache ---------------------------------------------------------------------------------------
+
+def test_code_health_cache_first_writer_wins(run):
+    """put_section twice for one key keeps the FIRST (R4: the module's documented first-writer-wins, not the
+    second); get_section reads it. (No delete.)"""
+    key = ("acme", _repo(), SHA, "t" * 64, "s" * 64)
+
+    async def case():
+        """Miss, two puts, hit."""
+        assert await code_health_cache.get_section(*key) is None
+        await code_health_cache.put_section(*key, {"score": 1})
+        await code_health_cache.put_section(*key, {"score": 2})
+        assert await code_health_cache.get_section(*key) == {"score": 1}
+    run(case())
+
+
+# ---- concurrency ---------------------------------------------------------------------------------------------
+
+def _is_duplicate_key(exc: BaseException) -> bool:
+    """A key violation, from either driver: pyodbc's and psycopg's both derive from a class named IntegrityError."""
+    return any(cls.__name__ == "IntegrityError" for cls in type(exc).__mro__)
+
+
+async def _concurrently(call: Callable[[int], Awaitable[Any]], *, racy: bool = False) -> None:
+    """CONCURRENT_CALLS calls at once, none raising. `racy` (R4, today's behaviour): the upsert has no lock hint
+    today (a MERGE or IF NOT EXISTS without HOLDLOCK), so concurrent first writes can lose the insert race and
+    fail on the primary key; such failures are tolerated, nothing else is. A port onto dialect.upsert (HOLDLOCK
+    on mssql, ON CONFLICT on postgres) ends the race: then drop `racy` from its call."""
+    results = await asyncio.gather(*(call(i) for i in range(CONCURRENT_CALLS)), return_exceptions=True)
+    unexpected = [r for r in results if isinstance(r, BaseException) and not (racy and _is_duplicate_key(r))]
+    if unexpected:
+        raise unexpected[0]
+
+
+async def _ten_sessions() -> None:
+    """create_session: one row."""
+    args = _session()
+    try:
+        await _concurrently(lambda _i: session_store.create_session(**args), racy=True)
+        assert [r["session_id"] for r in await session_store.list_sessions("acme", args["repo"])] == [args["session_id"]]
+    finally:
+        await session_store.delete_session(args["session_id"])
+
+
+async def _ten_metrics_reports() -> None:
+    """put_run_report: one report."""
+    thread = str(uuid.uuid4())
+    try:
+        await _concurrently(lambda _i: metrics_report_store.put_run_report(
+            thread_id=thread, run_id="r1", owner="acme", repo="contract", sha=SHA, report={"n": 1}))
+        assert await metrics_report_store.get_run_report(thread, "r1") == {"n": 1}
+    finally:
+        await metrics_report_store.delete_by_thread(thread)
+
+
+async def _ten_org_settings() -> None:
+    """set_org_settings: the one row."""
+    before = await org_settings.get_org_settings()
+    try:
+        await _concurrently(lambda _i: org_settings.set_org_settings("claude", "contract-credential", BY), racy=True)
+        got = await org_settings.get_org_settings()
+        assert (got.provider, got.credential_secret_name) == ("claude", "contract-credential"), got
+    finally:
+        await _restore_org(before)
+
+
+async def _ten_runtime_settings() -> None:
+    """set_value: one override."""
+    key = f"CONTRACT_TEST_{uuid.uuid4().hex[:8].upper()}"
+    try:
+        await _concurrently(lambda i: runtime_settings.set_value(key, "1", f"writer-{i}"), racy=True)
+        overrides = await runtime_settings.list_overrides()
+        assert [k for k in overrides if k.lower() == key.lower()] == [key], overrides
+    finally:
+        await runtime_settings.delete_value(key, BY)
+
+
+async def _ten_seat_uses() -> None:
+    """record_use: one seat (it fails soft, so a lost write shows as a missing seat)."""
+    user, used = f"contract-{uuid.uuid4().hex[:12]}", await seats.used_this_month()
+    await _concurrently(lambda _i: seats.record_use(user))
+    assert await seats.used_this_month() == used + 1
+
+
+async def _ten_platform_secrets() -> None:
+    """secret_store.put: one secret."""
+    scope, name = "contract-test", str(uuid.uuid4())
+    try:
+        await _concurrently(lambda _i: secret_store.put(scope, name, "contract-value", set_by=BY))
+        assert await secret_store.get(scope, name) == "contract-value"
+    finally:
+        await secret_store.delete(scope, name)
+
+
+async def _ten_config_secrets() -> None:
+    """set_secret: one secret."""
+    repo = _repo()
+    try:
+        await _concurrently(lambda _i: config_secrets.set_secret("acme", repo, "API_TOKEN", "contract-value", set_by=BY))
+        assert await config_secrets.secret_names_set("acme", repo) == {"API_TOKEN"}
+    finally:
+        await config_secrets.clear_secret("acme", repo, "API_TOKEN", set_by=BY)
+
+
+async def _ten_auth_settings() -> None:
+    """repo_auth_settings.set_settings: one row."""
+    repo = _repo()
+    await _concurrently(lambda _i: repo_auth_settings.set_settings("acme", repo, {"auth_mode": "none"}, BY))
+    assert await repo_auth_settings.get_settings("acme", repo) == {"auth_mode": "none", "anonymous_routes": []}
+
+
+async def _ten_roles() -> None:
+    """repo_auth_settings.set_roles: one row."""
+    repo, roles = _repo(), [{"value": "admin", "display_name": "Admin", "description": ""}]
+    await _concurrently(lambda _i: repo_auth_settings.set_roles("acme", repo, roles))
+    assert await repo_auth_settings.get_roles("acme", repo) == repo_auth_settings.normalize_roles(roles)
+
+
+async def _ten_health_sections() -> None:
+    """code_health_cache.put_section: one row."""
+    key = ("acme", _repo(), SHA, "t" * 64, "s" * 64)
+    await _concurrently(lambda _i: code_health_cache.put_section(*key, {"score": 1}))
+    assert await code_health_cache.get_section(*key) == {"score": 1}
+
+
+def _ten_repo_setting(name: str) -> Callable[[], Awaitable[None]]:
+    """The REPO_SETTINGS setter `name`: one row. All four are a MERGE without HOLDLOCK today."""
+    setter, getter, expected, value, _second = REPO_SETTINGS[name]
+
+    async def case() -> None:
+        """Ten sets of one value, one read."""
+        repo = _repo()
+        await _concurrently(lambda i: setter("acme", repo, value, f"writer-{i}"), racy=True)
+        assert await getter("acme", repo) == expected(value)
+    return case
+
+
+UPSERTS: dict[str, Callable[[], Awaitable[None]]] = {
+    "session_store.create_session": _ten_sessions,
+    "metrics_report_store.put_run_report": _ten_metrics_reports,
+    "org_settings.set_org_settings": _ten_org_settings,
+    "runtime_settings.set_value": _ten_runtime_settings,
+    "seats.record_use": _ten_seat_uses,
+    "secret_store.put": _ten_platform_secrets,
+    "config_secrets.set_secret": _ten_config_secrets,
+    "repo_auth_settings.set_settings": _ten_auth_settings,
+    "repo_auth_settings.set_roles": _ten_roles,
+    "code_health_cache.put_section": _ten_health_sections,
+    **{f"{name}.set": _ten_repo_setting(name) for name in REPO_SETTINGS},
+}
+
+
+@pytest.mark.parametrize("name", sorted(UPSERTS))
+def test_concurrent_upserts_leave_one_row(run, name):
+    """CONCURRENT_CALLS concurrent calls of one upsert on one key raise nothing (but today's racy upserts' key
+    violations) and leave one row."""
+    run(UPSERTS[name]())
+
+
+# ---- the running lock (E3) -----------------------------------------------------------------------------------
+
+def test_running_lock_blocks_rekey_until_its_holder_dies(run, capsys):
+    """While a process holds the agents' shared running lock, rekey is refused (R4: it returns 2 and says so on
+    stderr; it does not raise) and changes nothing; once the holder is killed, rekey takes the lock and runs.
+    Throwaway keys 1 -> 2, then back."""
+    old, new = _key(1), _key(2)
+    scope, name = "contract-test", str(uuid.uuid4())
+    run(secret_store.put(scope, name, "contract-value", set_by=BY))
+    holder = subprocess.Popen([sys.executable, "-c", HOLD_LOCK], cwd=AGENT, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held", holder.stderr.read() if holder.poll() is not None else ""
+        assert config_secrets.rekey(old, new) == 2
+        assert "an agent or run_headless process is running" in capsys.readouterr().err
+        assert run(secret_store.get(scope, name)) == "contract-value", "a refused rekey changes nothing"
+    finally:
+        holder.kill()
+        holder.communicate()
+    try:
+        deadline = time.monotonic() + LOCK_RELEASE_SECONDS
+        while (status := config_secrets.rekey(old, new)) == 2 and time.monotonic() < deadline:
+            time.sleep(0.5)
+        assert status == 0, capsys.readouterr().err
+        assert config_secrets.rekey(new, old) == 0, capsys.readouterr().err
+        assert run(secret_store.get(scope, name)) == "contract-value"
+    finally:
+        run(secret_store.delete(scope, name))
+
+
+# ---- deploy_drain --------------------------------------------------------------------------------------------
+
+def test_deploy_drain_returns_promptly(run):
+    """drain, with no agent running, returns within DRAIN_SECONDS and fails an orphaned in-progress session with
+    the interrupted-by-deploy reason."""
+    args = _session()
+    sid = args["session_id"]
+
+    async def case():
+        """One orphaned session, one drain."""
+        try:
+            await session_store.create_session(**args)
+            marked = await asyncio.wait_for(deploy_drain.drain(), DRAIN_SECONDS)
+            assert sid in marked, marked
+            row = await session_store.get_session(sid)
+            assert (row["status"], row["failure_type"], row["failure_message"]) == (
+                "failed", "interrupted_by_deploy", deploy_drain.INTERRUPTED_BY_DEPLOY_MESSAGE), row
+        finally:
+            await session_store.delete_session(sid)
+    run(case())

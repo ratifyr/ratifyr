@@ -41,7 +41,9 @@ dev = ["pytest>=8.4", "pytest-cov>=7.0", "pytest-timeout>=2.4", "ruff>=0.14", "m
 [tool.pytest.ini_options]
 # Only tests/: the agent root also holds production modules named test_*.py (live-run harnesses).
 testpaths = ["tests"]
+pythonpath = ["."]  # tests/test_db_contract.py imports src
 timeout = 180  # a guard above the per-demo subprocess timeout (tests/test_demos.py)
+markers = ["db: needs a live database (AIDW_DB_TESTS=1)"]
 
 [tool.coverage.run]
 source = ["src", "main"]
