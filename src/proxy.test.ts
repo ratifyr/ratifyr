@@ -15,14 +15,14 @@ describe("AIDW_COMING_SOON", () => {
 
   it("rewrites every route to /coming-soon, signed in or not", () => {
     vi.stubEnv("AIDW_COMING_SOON", "1");
-    for (const path of ["/select", "/", "/api/sessions", "/tickets/a/b"]) {
+    for (const path of ["/select", "/", "/api/sessions", "/tickets/a/b", "/tickets/org/my.repo", "/api/x.json"]) {
       expect(rewriteTarget(run(path, { user: {} }))).toBe("http://localhost/coming-soon");
     }
   });
 
   it("leaves /coming-soon, Next assets, public files and /api/health alone", () => {
     vi.stubEnv("AIDW_COMING_SOON", "1");
-    for (const path of ["/coming-soon", "/_next/static/a.js", "/favicon.ico", "/third-party-notices.txt", "/api/health"]) {
+    for (const path of ["/coming-soon", "/_next/static/a.js", "/favicon.ico", "/third-party-notices.txt", "/fonts/OFL.txt", "/brand/logo.svg", "/api/health"]) {
       expect(rewriteTarget(run(path))).toBeNull();
     }
   });
