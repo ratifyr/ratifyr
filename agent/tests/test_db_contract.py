@@ -105,10 +105,8 @@ def _changed(before: dict[str, Any], after: dict[str, Any]) -> set[str]:
 
 
 async def _reset() -> None:
-    """Drops the store pools: the common pool, and the two legacy ones until their modules are ported."""
+    """Drops the store pools (src.db.pool's, which takes the unported stores' legacy pool with it)."""
     await pool.reset()
-    await session_store.reset_pool()
-    await health_report_store.reset_pool()
 
 
 @pytest.fixture(scope="module")
@@ -858,7 +856,7 @@ async def _ten_sessions() -> None:
     """create_session: one row."""
     args = _session()
     try:
-        await _concurrently(lambda _i: session_store.create_session(**args), racy=True)
+        await _concurrently(lambda _i: session_store.create_session(**args))
         assert [r["session_id"] for r in await session_store.list_sessions("acme", args["repo"])] == [args["session_id"]]
     finally:
         await session_store.delete_session(args["session_id"])

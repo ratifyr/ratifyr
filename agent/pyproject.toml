@@ -158,7 +158,6 @@ module = [
     "src.git_ops",
     "src.graph",
     "src.health_report",
-    "src.health_report_store",
     "src.metrics_nodes",
     "src.metrics_report",
     "src.model_config",

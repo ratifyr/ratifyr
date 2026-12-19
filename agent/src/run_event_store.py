@@ -5,12 +5,12 @@ lives only inside the sandbox's own workspace and is gone once that sandbox is t
 verify nodes call `append_event` right alongside their existing `append_ledger_entry` call, same
 data, second destination -- additive, the ledger write is untouched.
 
-Mirrors session_store.py's shape: plain async module-level functions over a shared aioodbc pool,
-a `_COLUMNS` list, no class. `seq`/`ts` are DB-assigned (IDENTITY + SYSUTCDATETIME default, see the
+Mirrors session_store.py's shape: plain async module-level functions over the shared src.db pool,
+a `_COLUMNS` list, no class. `seq`/`ts` are DB-assigned (IDENTITY + UTC-now default, see the
 migration's own comment for why seq is a table-wide counter and not reset per run_id) -- callers
 never set them; `append_event` returns a copy of the given RunEvent with both filled in.
 
-Self-check runs against a real DB (local or Azure, whichever `db.py` resolves to): `cd agent &&
+Self-check runs against a real DB (local or Azure, whichever `src.db` resolves to): `cd agent &&
 uv run python -m src.run_event_store`.
 """
 
@@ -23,15 +23,10 @@ import uuid
 from dataclasses import replace
 from typing import Any
 
-from . import session_store
+from .db import dialect, pool
 from .run_events import RunEvent, RunEventType, mask_event
 
 logger = logging.getLogger(__name__)
-
-# Borrows session_store's shared aioodbc pool (the sandbox_env.py convention)
-# instead of opening a second one against the same DB. Kept as a module-level name rather than
-# inlined at each call site because _demo() swaps it out to prove the fail-soft paths.
-_get_pool = session_store._get_pool  # noqa: SLF001 -- same package; one shared pool, not a second one
 
 
 async def append_event(event: RunEvent) -> RunEvent:
@@ -53,20 +48,9 @@ async def append_event(event: RunEvent) -> RunEvent:
     """
     event = mask_event(event)
     try:
-        pool = await _get_pool()
-        async with pool.acquire() as conn, conn.cursor() as cur:
-            await cur.execute(
-                """
-                INSERT INTO dbo.run_events
-                    (run_id, session_id, stage, node, type, summary, payload, token_usage,
-                     input_text, output_text, input_size, output_size)
-                OUTPUT INSERTED.seq, INSERTED.ts
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                *_event_row_params(event),
-            )
-            seq, ts = await cur.fetchone()
-        return replace(event, seq=seq, ts=ts)
+        (row,) = await pool.fetch_all(dialect.insert_returning("dbo.run_events", _EVENT_COLUMNS, "seq", "ts"),
+                                      *_event_row_params(event))
+        return replace(event, seq=row["seq"], ts=row["ts"])
     except Exception:  # noqa: BLE001 -- best-effort instrumentation; never abort the node/run over this
         logger.warning(
             "append_event failed for run_id=%s stage=%s node=%s -- continuing without it",
@@ -75,7 +59,7 @@ async def append_event(event: RunEvent) -> RunEvent:
         return event
 
 
-# Each event row binds 12 params (run_id, session_id, stage, node, type, summary, payload,
+# Each event row binds 12 params (_EVENT_COLUMNS: run_id, session_id, stage, node, type, summary, payload,
 # token_usage, input_text, output_text, input_size, output_size -- the last 4 added for Workstream
 # 3's Overview-tab redraft history; every row binds all 12 regardless of whether a given event
 # actually carries I/O text, since the parameter COUNT is structural, not data-dependent). SQL
@@ -86,15 +70,16 @@ async def append_event(event: RunEvent) -> RunEvent:
 # below, silently losing the ENTIRE turn's log past the ceiling while run_event_stream.emit_live
 # kept firing live regardless (rows visible in the live view that vanish on refresh) -- strictly
 # worse than the serial append_event loop it replaced. 150 keeps real headroom below the 175
-# ceiling, not tuned to hug it exactly.
-_PARAMS_PER_EVENT_ROW = 12
+# ceiling, not tuned to hug it exactly. (PostgreSQL's cap is 65535 parameters.)
+_EVENT_COLUMNS = ["run_id", "session_id", "stage", "node", "type", "summary", "payload", "token_usage",
+                  "input_text", "output_text", "input_size", "output_size"]
 _MAX_ROWS_PER_INSERT = 150
 
 
 def _event_row_params(event: RunEvent) -> list[Any]:
-    """The _PARAMS_PER_EVENT_ROW values one dbo.run_events row binds, in the INSERT's column order
-    (run_id, session_id, stage, node, type, summary, payload, token_usage, input_text, output_text,
-    input_size, output_size); payload and token_usage as JSON text, NULL when absent."""
+    """The values one dbo.run_events row binds, in _EVENT_COLUMNS order; payload and token_usage as JSON text,
+    NULL when absent. A NULL input/output text is fine in this plain INSERT, which the driver types from the
+    target column (unlike dialect.upsert's MERGE row on SQL Server)."""
     return [
         event.run_id,
         event.session_id,
@@ -111,18 +96,23 @@ def _event_row_params(event: RunEvent) -> list[Any]:
     ]
 
 
-async def _insert_demo_session_row(cur: Any, session_id: str, owner: str, repo: str) -> None:
+async def _insert_demo_session_row(session_id: str, owner: str, repo: str) -> None:
     """Self-check helper (this module's and verify_check_store's): a throwaway dbo.sessions parent row
     for rows whose session_id is a real FK to it. Raw SQL, so neither self-check depends on
     session_store's own create API."""
-    await cur.execute(
+    await pool.execute(
         """
         INSERT INTO dbo.sessions
             (session_id, owner, repo, user_login, title, source_branch, work_branch, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'in_progress')
+        VALUES (%s, %s, %s, %s, %s, %s, %s, 'in_progress')
         """,
         session_id, owner, repo, "octocat", "t", "main", f"ai-dev-workflow/{session_id}",
     )
+
+
+async def _delete_demo_session_row(session_id: str) -> None:
+    """Self-check cleanup (this module's and verify_check_store's): _insert_demo_session_row's row."""
+    await pool.execute("DELETE FROM dbo.sessions WHERE session_id = %s", session_id)
 
 
 async def append_events(events: list[RunEvent]) -> list[RunEvent]:
@@ -174,25 +164,14 @@ async def _append_events_chunk(events: list[RunEvent]) -> list[RunEvent]:
     already-observed-correct behavior, not a defense against an observed failure.
     """
     try:
-        pool = await _get_pool()
-        placeholders = ", ".join([f"({', '.join(['?'] * _PARAMS_PER_EVENT_ROW)})"] * len(events))
         params: list[Any] = []
         for event in events:
             params += _event_row_params(event)
-        async with pool.acquire() as conn, conn.cursor() as cur:
-            await cur.execute(
-                f"""
-                INSERT INTO dbo.run_events
-                    (run_id, session_id, stage, node, type, summary, payload, token_usage,
-                     input_text, output_text, input_size, output_size)
-                OUTPUT INSERTED.seq, INSERTED.ts
-                VALUES {placeholders}
-                """,
-                *params,
-            )
-            rows = await cur.fetchall()
-        ordered = sorted(rows, key=lambda row: row[0])  # by seq -- see docstring for why
-        return [replace(event, seq=row[0], ts=row[1]) for event, row in zip(events, ordered)]
+        rows = await pool.fetch_all(
+            dialect.insert_returning("dbo.run_events", _EVENT_COLUMNS, "seq", "ts", rows=len(events)), *params,
+        )
+        ordered = sorted(rows, key=lambda row: row["seq"])  # see docstring for why
+        return [replace(event, seq=row["seq"], ts=row["ts"]) for event, row in zip(events, ordered)]
     except Exception:  # noqa: BLE001 -- best-effort instrumentation; never abort the node/run over this
         logger.warning(
             "append_events failed for a %d-event chunk starting run_id=%s -- continuing without it",
@@ -212,14 +191,12 @@ _COLUMNS = [
 ]
 
 
-def _row_to_event(row: Any) -> RunEvent:
-    """A RunEvent from a selected row in _COLUMNS order, the session id lowercased and the JSON columns parsed."""
-    values = dict(zip(_COLUMNS, row))
+def _row_to_event(values: dict[str, Any]) -> RunEvent:
+    """A RunEvent from a selected row of _COLUMNS (the pool reads session_id as a lowercase string), the JSON
+    columns parsed."""
     return RunEvent(
         run_id=values["run_id"],
-        # UNIQUEIDENTIFIER comes back an uppercase string -- normalize like session_store._row_to_dict
-        # does, so it matches the lowercase uuid4() every caller (frontend included) compares against.
-        session_id=str(values["session_id"]).lower(),
+        session_id=values["session_id"],
         type=RunEventType(values["type"]),
         stage=values["stage"],
         node=values["node"],
@@ -236,14 +213,10 @@ def _row_to_event(row: Any) -> RunEvent:
 async def list_events(run_id: str) -> list[RunEvent]:
     """Oldest-first. Ordering by seq is correct for a single run_id even though seq itself is a
     table-wide IDENTITY, not reset per run -- see the migration's own comment."""
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            f"SELECT {', '.join(_COLUMNS)} FROM dbo.run_events WHERE run_id = ? ORDER BY seq ASC",
-            run_id,
-        )
-        rows = await cur.fetchall()
-        return [_row_to_event(row) for row in rows]
+    rows = await pool.fetch_all(
+        f"SELECT {', '.join(_COLUMNS)} FROM dbo.run_events WHERE run_id = %s ORDER BY seq ASC", run_id,
+    )
+    return [_row_to_event(row) for row in rows]
 
 
 async def list_events_by_session(session_id: str, since_seq: int = 0) -> list[RunEvent]:
@@ -272,20 +245,16 @@ async def list_events_by_session(session_id: str, since_seq: int = 0) -> list[Ru
     each tick into "only the new rows" instead of re-fetching and re-serializing the whole history
     every time. Default 0 keeps the original "everything" behavior for the plain REST endpoint.
     """
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        if since_seq:
-            await cur.execute(
-                f"SELECT {', '.join(_COLUMNS)} FROM dbo.run_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC",
-                session_id, since_seq,
-            )
-        else:
-            await cur.execute(
-                f"SELECT {', '.join(_COLUMNS)} FROM dbo.run_events WHERE session_id = ? ORDER BY seq ASC",
-                session_id,
-            )
-        rows = await cur.fetchall()
-        return [_row_to_event(row) for row in rows]
+    if since_seq:
+        rows = await pool.fetch_all(
+            f"SELECT {', '.join(_COLUMNS)} FROM dbo.run_events WHERE session_id = %s AND seq > %s ORDER BY seq ASC",
+            session_id, since_seq,
+        )
+    else:
+        rows = await pool.fetch_all(
+            f"SELECT {', '.join(_COLUMNS)} FROM dbo.run_events WHERE session_id = %s ORDER BY seq ASC", session_id,
+        )
+    return [_row_to_event(row) for row in rows]
 
 
 async def get_event_io(session_id: str, seq: int) -> tuple[bytes | None, bytes | None] | None:
@@ -300,16 +269,12 @@ async def get_event_io(session_id: str, seq: int) -> tuple[bytes | None, bytes |
     exist), the same "absent, not an error" shape get_resume_state (chat_model.py) already uses
     for an unseen key.
     """
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute(
-            "SELECT input_text, output_text FROM dbo.run_events WHERE session_id = ? AND seq = ?",
-            session_id, seq,
-        )
-        row = await cur.fetchone()
+    row = await pool.fetch_one(
+        "SELECT input_text, output_text FROM dbo.run_events WHERE session_id = %s AND seq = %s", session_id, seq,
+    )
     if row is None:
         return None
-    return row[0], row[1]
+    return row["input_text"], row["output_text"]
 
 
 async def delete_events_by_session(session_id: str) -> None:
@@ -325,9 +290,7 @@ async def delete_events_by_session(session_id: str) -> None:
     already deletes in this same run_events-before-sessions order for exactly this reason, but that
     discipline had never been carried into the actual production "Delete session" endpoint.
     """
-    pool = await _get_pool()
-    async with pool.acquire() as conn, conn.cursor() as cur:
-        await cur.execute("DELETE FROM dbo.run_events WHERE session_id = ?", session_id)
+    await pool.execute("DELETE FROM dbo.run_events WHERE session_id = %s", session_id)
 
 
 async def _demo() -> None:
@@ -335,29 +298,23 @@ async def _demo() -> None:
     appended_big: Any
     batch_run_id: Any
     big_run_id: Any
-    conn: Any
-    cur: Any
     event: Any
-    pool: Any
     run_id: Any
     session_id: Any
     async def _s01_dbo_run_events_session_id_is() -> None:
         """Self-check setup: a fresh session and run id, and a throwaway dbo.sessions parent row for the events'
         foreign key."""
-        nonlocal conn, cur, pool, run_id, session_id
+        nonlocal run_id, session_id
         session_id = str(uuid.uuid4())
         run_id = uuid.uuid4().hex[:8]
-        pool = await _get_pool()
         # dbo.run_events.session_id is a real FK to dbo.sessions.
-        async with pool.acquire() as conn, conn.cursor() as cur:
-            await _insert_demo_session_row(cur, session_id, "octocat", "demo-repo-run-event-store-selfcheck")
+        await _insert_demo_session_row(session_id, "octocat", "demo-repo-run-event-store-selfcheck")
     await _s01_dbo_run_events_session_id_is()
     try:
         async def _s02_round_trips_unchanged_every() -> None:
             """Self-check: an event round-trips unchanged but for seq and ts, input and output text come back
             only through get_event_io for the right session, list queries by run and by session (with
             since_seq), append_event fails soft, and 5- and 300-row batches persist in order."""
-            global _get_pool
             nonlocal appended_big, batch_run_id, big_run_id, event
             event = RunEvent(
                 run_id=run_id,
@@ -443,7 +400,6 @@ async def _demo() -> None:
             async def _s02_round_trips_unchanged_every_rest() -> None:
                 """Checks listing by session across runs, the since_seq tail, the fail-soft append on a DB failure, and batched appends."""
                 nonlocal appended_big, batch_run_id, big_run_id
-                global _get_pool
                 assert {e.run_id for e in by_session} == {run_id, other_run_id}, by_session
 
                 # since_seq (SSE tail support): passing the middle event's seq must return only what came
@@ -454,24 +410,14 @@ async def _demo() -> None:
                 # Fail-soft contract (coordinator review fix): a DB failure inside append_event must never
                 # raise into the caller -- it logs a warning and hands back the original event unchanged, so
                 # a transient blip can never abort the LLM-cost-incurring node that called it. Simulated by
-                # swapping _get_pool for one that always raises, same "plain global reassignment" technique
-                # sessions_api._demo() uses for its own monkeypatches.
-                real_get_pool = _get_pool
-
-                async def _broken_pool():
-                    """Stand-in for the pool getter that always raises, simulating a DB outage."""
-                    raise RuntimeError("simulated DB outage")
-
-                _get_pool = _broken_pool
-                try:
+                # a pool whose reads always raise (_db_outage).
+                with _db_outage():
                     broken = RunEvent(
                         run_id=run_id, session_id=session_id, type=RunEventType.NODE_FINISHED,
                         stage="specification", node="draft", summary="should not persist",
                     )
                     result = await append_event(broken)
                     assert result == broken, result  # unchanged, not raised
-                finally:
-                    _get_pool = real_get_pool
 
                 # --- Phase E audit finding 5: append_events batch counterpart + Verification 11 ---
                 #
@@ -522,7 +468,6 @@ async def _demo() -> None:
             """Self-check: the 300-row batch kept order and real seq and ts across the chunk boundary,
             append_events fails soft and short-circuits on empty input, and one 200-event batch is faster than
             200 serial appends."""
-            global _get_pool
             nonlocal event
             assert all(e.seq is not None and e.ts is not None for e in appended_big), (
                 "every row across both chunks must come back with a real seq/ts"
@@ -540,19 +485,10 @@ async def _demo() -> None:
             )
 
             # Same fail-soft contract as append_event's own check just above.
-            real_get_pool_for_batch = _get_pool
-
-            async def _broken_pool_batch():
-                """Stand-in for the pool getter that always raises, simulating a DB outage for the batch append."""
-                raise RuntimeError("simulated DB outage")
-
-            _get_pool = _broken_pool_batch
-            try:
+            with _db_outage():
                 unwritten = [RunEvent(run_id=batch_run_id, session_id=session_id, type=RunEventType.TOOL_CALL, summary="x")]
                 broken_result = await append_events(unwritten)
                 assert broken_result == unwritten, broken_result  # unchanged, not raised
-            finally:
-                _get_pool = real_get_pool_for_batch
             assert await append_events([]) == [], "empty input must short-circuit -- no query issued"
 
             # Verification 11 (the Spec's own throughput/batching requirement -- "confirm the chosen
@@ -596,21 +532,22 @@ async def _demo() -> None:
             print("run_event_store self-check: ok")
         await _s03_same_fail_soft_contract_as_a()
     finally:
-        async def _s04() -> None:
-            """Self-check cleanup: deletes the throwaway session's events and its sessions row."""
-            nonlocal conn, cur
-            async with pool.acquire() as conn, conn.cursor() as cur:
-                await cur.execute("DELETE FROM dbo.run_events WHERE session_id = ?", session_id)
-                await cur.execute("DELETE FROM dbo.sessions WHERE session_id = ?", session_id)
-        await _s04()
+        # Self-check cleanup: the throwaway session's events, then its sessions row.
+        await delete_events_by_session(session_id)
+        await _delete_demo_session_row(session_id)
+
+
+def _db_outage() -> Any:
+    """Self-check helper: a context manager under which every pool read raises, as in a database outage."""
+    from unittest.mock import AsyncMock, patch
+
+    return patch.object(pool, "fetch_all", AsyncMock(side_effect=RuntimeError("simulated DB outage")))
 
 
 async def _demo_and_close() -> None:
     """Runs the self-check, then closes the shared pool so the process exits cleanly."""
     await _demo()
-    pool = await _get_pool()
-    pool.close()
-    await pool.wait_closed()
+    await pool.reset()
 
 
 if __name__ == "__main__":  # pragma: no cover -- cd agent && uv run python -m src.run_event_store

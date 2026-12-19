@@ -32,8 +32,14 @@ logger = logging.getLogger(__name__)
 _CLOSE_SECONDS = 5  # reset(): a dead pool may never close; it is unreferenced either way
 _LOCK_RETRY_SECONDS = 0.25  # hold_lock: the pause between try-locks while it waits
 
+# The driver's errors, for main.py's 503 handler: Error is any database error, CONNECTIVITY_ERRORS the ones that
+# mean the server could not be reached or a pooled connection died.
+Error = pyodbc.Error
+CONNECTIVITY_ERRORS: tuple[type[Exception], ...] = (pyodbc.OperationalError, pyodbc.InterfaceError)
+
 T = TypeVar("T")
 _pool: aioodbc.Pool | None = None
+_legacy: aioodbc.Pool | None = None
 _pool_lock = asyncio.Lock()
 
 
@@ -166,6 +172,19 @@ async def _get_pool() -> aioodbc.Pool:
     return _pool
 
 
+async def legacy_autocommit_pool() -> aioodbc.Pool:
+    """The autocommit aioodbc pool the not-yet-ported repo-settings stores run their own `?` SQL on (through
+    session_store._get_pool), with GUIDs read as the driver gives them; reset() drops it with the main pool."""
+    # ponytail: a bridge for the stores still on raw cursors; it goes when the last of them is ported.
+    global _legacy
+    if _legacy is None:
+        async with _pool_lock:
+            if _legacy is None:
+                _legacy = await aioodbc.create_pool(autocommit=True,
+                                                    **(await asyncio.to_thread(conn.connection_kwargs)))
+    return _legacy
+
+
 async def _after_created(connection: pyodbc.Connection) -> None:
     """aioodbc's hook on each new pooled connection: read GUIDs as uuid.UUID (_guid)."""
     connection.add_output_converter(pyodbc.SQL_GUID, _guid)
@@ -229,11 +248,14 @@ async def execute(sql: str, *params: Any) -> int:
 
 async def reset() -> None:
     """Drops the pool after a connectivity error (main.py's 503 handler): a database restart leaves every pooled
-    connection dead and the pool never validates them, so the next caller opens a fresh one."""
-    global _pool
+    connection dead and the pool never validates them, so the next caller opens a fresh one. The legacy
+    autocommit pool goes with it."""
+    global _pool, _legacy
     async with _pool_lock:
-        pool, _pool = _pool, None
-    if pool is not None:
+        pools, _pool, _legacy = (_pool, _legacy), None, None
+    for pool in pools:
+        if pool is None:
+            continue
         pool.close()
         try:
             await asyncio.wait_for(pool.wait_closed(), timeout=_CLOSE_SECONDS)

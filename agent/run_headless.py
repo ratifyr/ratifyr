@@ -1051,7 +1051,7 @@ def _demo() -> None:
             patch.object(run_activity, "heartbeat", _beat), patch.object(run_activity, "driven_elsewhere", lambda _t: False), \
             patch.object(checkpoint, "attach_sqlite_checkpointer", AsyncMock()), \
             patch.object(checkpoint, "close_checkpointer", AsyncMock(side_effect=lambda: order.append("close_checkpointer"))), \
-            patch.object(session_store, "_get_pool", AsyncMock(return_value=_FakeDb())), \
+            _FakeDb().patched(), \
             patch.object(sandbox_factory, "schedule_teardown", _schedule), patch.object(sandbox_factory, "drain_teardowns", _drain), \
             patch.object(module, "get_sandbox_provider", lambda: failing), patch.object(sandbox_factory, "_provider", failing):
         args.requirements_file = str(Path(tmp) / "req.md")

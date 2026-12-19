@@ -17,7 +17,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-import pyodbc
 from ag_ui.core import EventType, RunAgentInput, RunFinishedEvent, RunStartedEvent, StateSnapshotEvent
 from ag_ui_langgraph import add_langgraph_fastapi_endpoint
 from copilotkit import LangGraphAGUIAgent
@@ -29,7 +28,7 @@ from fastapi.responses import JSONResponse
 # actually visible -- Python's root logger defaults to WARNING, which silently drops them.
 logging.basicConfig(level=logging.INFO)
 
-from src import agent_api_guard, checkpoint, cli_agent_exec, config, config_secrets, health_report_store, run_activity, runtime_settings, session_store
+from src import agent_api_guard, checkpoint, cli_agent_exec, config, config_secrets, run_activity, runtime_settings
 from src import template_loader, templates_check
 from src.db import pool
 from src.graph import graph
@@ -193,7 +192,7 @@ def _is_connectivity_error(exc: BaseException | None) -> bool:
     """An OperationalError/InterfaceError anywhere in the chain. A dead pooled connection fails with
     08S01, then closing its cursor raises ProgrammingError over it -- the outer error is not the cause."""
     while exc is not None:
-        if isinstance(exc, (pyodbc.OperationalError, pyodbc.InterfaceError)):
+        if isinstance(exc, pool.CONNECTIVITY_ERRORS):
             return True
         exc = exc.__cause__ or exc.__context__
     return False
@@ -201,18 +200,16 @@ def _is_connectivity_error(exc: BaseException | None) -> bool:
 
 async def _database_unavailable(request: Request, exc: Exception) -> JSONResponse:
     """A connectivity error after boot (the database restarted or is down): a 503, and the pools are
-    dropped so the next request reconnects instead of reusing dead connections. Any other pyodbc error
+    dropped so the next request reconnects instead of reusing dead connections. Any other database error
     (a real SQL bug) is re-raised: a 500 with its traceback, as before."""
     if not _is_connectivity_error(exc):
         raise exc
     logging.getLogger("app").warning("database unavailable on %s: %s", request.url.path, exc)
     await pool.reset()
-    await session_store.reset_pool()
-    await health_report_store.reset_pool()
     return JSONResponse(status_code=503, content={"detail": _DB_UNAVAILABLE_DETAIL}, headers={"Retry-After": "5"})
 
 
-app.add_exception_handler(pyodbc.Error, _database_unavailable)
+app.add_exception_handler(pool.Error, _database_unavailable)
 
 app.include_router(sessions_router)
 app.include_router(health_reports_router)
@@ -815,7 +812,7 @@ def _demo_db_boot() -> None:
         assert timeout == _DB_PROBE_LOGIN_TIMEOUT_SECONDS, timeout
         calls.append("probe")
         if calls.count("probe") < 3:
-            raise pyodbc.OperationalError("HYT00", "Login timeout expired")
+            raise pool.CONNECTIVITY_ERRORS[0]("HYT00", "Login timeout expired")
 
     async def _no_sleep(seconds: float) -> None:
         """Stand-in for asyncio.sleep that records the requested delay without waiting."""
@@ -829,32 +826,31 @@ def _demo_db_boot() -> None:
         assert module._db_ready is True
     assert calls == ["probe", "probe", "probe", "lock", "reap"], calls
     assert sleeps == [1.0, 2.0], "exponential backoff"
-    # After boot a connectivity error is a 503 that drops both pools (the next request reconnects).
-    assert app.exception_handlers[pyodbc.Error] is _database_unavailable
+    # After boot a connectivity error is a 503 that drops the pool (the next request reconnects).
+    assert app.exception_handlers[pool.Error] is _database_unavailable
+    lost = pool.CONNECTIVITY_ERRORS[0]  # pyodbc's OperationalError; a plain pool.Error stands for a SQL bug
     # The shape seen live: 08S01 on the dead connection, then the cursor close raises over it.
     try:
         try:
-            raise pyodbc.OperationalError("08S01", "Communication link failure")
-        except pyodbc.OperationalError:
-            raise pyodbc.ProgrammingError("The cursor's connection has been closed.")  # noqa: B904
-    except pyodbc.ProgrammingError as chained:
+            raise lost("08S01", "Communication link failure")
+        except lost:
+            raise pool.Error("The cursor's connection has been closed.")  # noqa: B904
+    except pool.Error as chained:
         assert _is_connectivity_error(chained)
-    assert not _is_connectivity_error(pyodbc.ProgrammingError("42S02", "Invalid object name"))
+    assert not _is_connectivity_error(pool.Error("42S02", "Invalid object name"))
     try:
-        asyncio.run(_database_unavailable(None, pyodbc.ProgrammingError("42S02", "Invalid object name")))  # type: ignore[arg-type]
+        asyncio.run(_database_unavailable(None, pool.Error("42S02", "Invalid object name")))  # type: ignore[arg-type]
         raise AssertionError("a real SQL error must stay a 500")
-    except pyodbc.ProgrammingError:
+    except pool.Error:
         pass
     assert any(m.cls is _DatabaseReadiness for m in app.user_middleware)
     resets: list[str] = []
-    with patch.object(pool, "reset", AsyncMock(side_effect=lambda: resets.append("common"))), \
-            patch.object(session_store, "reset_pool", AsyncMock(side_effect=lambda: resets.append("session"))), \
-            patch.object(health_report_store, "reset_pool", AsyncMock(side_effect=lambda: resets.append("health"))):
+    with patch.object(pool, "reset", AsyncMock(side_effect=lambda: resets.append("common"))):
         from starlette.requests import Request as _Request
 
         resp = asyncio.run(_database_unavailable(_Request({"type": "http", "path": "/sessions", "headers": []}),
-                                                 pyodbc.OperationalError("08S01", "Communication link failure")))
-    assert resp.status_code == 503 and resets == ["common", "session", "health"], (resp.status_code, resets)
+                                                 lost("08S01", "Communication link failure")))
+    assert resp.status_code == 503 and resets == ["common"], (resp.status_code, resets)
 
 
 def _demo() -> None:

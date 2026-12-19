@@ -3592,11 +3592,9 @@ def _demo_empty_repo_commits_has():
                 # Defensive only, not the normal path: delete_session_full's own success path above
                 # already removes the session row and its run_events -- this only fires anything if
                 # that call raised (e.g. a mutation-tested regression) and left rows behind.
-                pool = await session_store._get_pool()  # noqa: SLF001 -- same package, one shared pool
-                async with pool.acquire() as conn, conn.cursor() as cur:
-                    await cur.execute("DELETE FROM dbo.run_events WHERE session_id = ?", session_id)
-                    await cur.execute("DELETE FROM dbo.verify_check_results WHERE session_id = ?", session_id)
-                    await cur.execute("DELETE FROM dbo.sessions WHERE session_id = ?", session_id)
+                await run_event_store.delete_events_by_session(session_id)
+                await verify_check_store.delete_by_session(session_id)
+                await session_store.delete_session(session_id)
 
         asyncio.run(_check_delete_survives_real_run_events())
         return _FakeRequest

@@ -55,12 +55,15 @@ def insert_if_absent(table: str, cols: Sequence[str], key_cols: Sequence[str]) -
     return f"{_merge_head(table, cols, key_cols)} WHEN NOT MATCHED THEN INSERT ({', '.join(cols)}) VALUES ({values});"
 
 
-def insert_returning(table: str, cols: Sequence[str], returning: str) -> str:
-    """Insert one row and return its `returning` column (fetch_val). Parameters in `cols` order."""
-    names, values = ", ".join(cols), ", ".join(["%s"] * len(cols))
+def insert_returning(table: str, cols: Sequence[str], *returning: str, rows: int = 1) -> str:
+    """Insert `rows` rows and return each one's `returning` columns (fetch_val for one value, fetch_one or
+    fetch_all for more). Parameters in `cols` order, row after row. Neither engine promises the returned rows'
+    order for several rows: sort them by an identity column."""
+    names = ", ".join(cols)
+    values = ", ".join([f"({', '.join(['%s'] * len(cols))})"] * rows)
     if _postgres():
-        return f"INSERT INTO {table} ({names}) VALUES ({values}) RETURNING {returning}"
-    return f"INSERT INTO {table} ({names}) OUTPUT INSERTED.{returning} VALUES ({values})"
+        return f"INSERT INTO {table} ({names}) VALUES {values} RETURNING {', '.join(returning)}"
+    return f"INSERT INTO {table} ({names}) OUTPUT {', '.join(f'INSERTED.{c}' for c in returning)} VALUES {values}"
 
 
 def now() -> str:
@@ -115,6 +118,9 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
             " WHEN NOT MATCHED THEN INSERT (a, b, c) VALUES (s.a, s.b, s.c);"
         )
         assert insert_returning("dbo.t", ["a", "b"], "id") == "INSERT INTO dbo.t (a, b) OUTPUT INSERTED.id VALUES (%s, %s)"
+        assert insert_returning("dbo.t", ["a"], "id", "ts", rows=2) == (
+            "INSERT INTO dbo.t (a) OUTPUT INSERTED.id, INSERTED.ts VALUES (%s), (%s)"
+        )
         assert now() == "SYSUTCDATETIME()"
         assert try_lock_sql(shared=True) == (
             "DECLARE @r int; EXEC @r = sp_getapplock @Resource = %s, @LockMode = 'Shared', @LockOwner = 'Session',"
@@ -137,6 +143,9 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
             "INSERT INTO dbo.t (a, b, c) VALUES (%s, %s, %s) ON CONFLICT (a, b) DO NOTHING"
         )
         assert insert_returning("dbo.t", ["a", "b"], "id") == "INSERT INTO dbo.t (a, b) VALUES (%s, %s) RETURNING id"
+        assert insert_returning("dbo.t", ["a"], "id", "ts", rows=2) == (
+            "INSERT INTO dbo.t (a) VALUES (%s), (%s) RETURNING id, ts"
+        )
         assert now() == "timezone('utc', now())"
         assert try_lock_sql(shared=True) == "SELECT CASE WHEN pg_try_advisory_lock_shared(%s) THEN 1 ELSE 0 END"
         assert try_lock_sql(shared=False) == "SELECT CASE WHEN pg_try_advisory_lock(%s) THEN 1 ELSE 0 END"
