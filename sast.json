@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
   "label": "sast",
-  "message": "passing",
-  "color": "brightgreen"
+  "message": "failing",
+  "color": "red"
 }
