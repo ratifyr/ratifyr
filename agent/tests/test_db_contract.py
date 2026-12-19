@@ -32,6 +32,7 @@ from src import (
     org_settings, repo_auth_settings, repo_design_settings, repo_scan_policy, repo_test_config, repo_test_users,
     run_event_store, runtime_settings, seats, secret_store, session_store, verify_check_store,
 )
+from src.db import pool
 from src.run_events import RunEvent, RunEventType
 
 pytestmark = [
@@ -99,7 +100,8 @@ def _changed(before: dict[str, Any], after: dict[str, Any]) -> set[str]:
 
 
 async def _reset() -> None:
-    """Drops the store pools (Task 2 retargets this)."""
+    """Drops the store pools: the common pool, and the two legacy ones until their modules are ported."""
+    await pool.reset()
     await session_store.reset_pool()
     await health_report_store.reset_pool()
 

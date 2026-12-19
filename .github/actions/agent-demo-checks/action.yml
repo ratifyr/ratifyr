@@ -29,7 +29,7 @@ runs:
       run: |
         SKIP=" $(grep -hv '^[[:space:]]*#' demo-skip.txt demo-db.txt | tr -s '[:space:]' ' ') "
         fail=0
-        for f in $(git ls-files 'src/*.py' 'src/gates/*.py' 'src/sandbox/*.py'); do
+        for f in $(git ls-files 'src/*.py' 'src/db/*.py' 'src/gates/*.py' 'src/sandbox/*.py'); do
           grep -q 'def _demo' "$f" || continue
           base=$(basename "$f" .py)
           case " $SKIP " in *" $base "*) continue ;; esac

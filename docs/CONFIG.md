@@ -85,7 +85,7 @@ AUTH_TRUST_HOST=
 PORT=8123                         # agent API listen port
 
 # ── Database ────────────────────────────────────────────────────────────────────────────────────
-# Three connection modes (agent/src/db.py). AIDW_SQL_AUTH picks one; unset = azure-token when
+# Three connection modes (agent/src/db/conn.py). AIDW_SQL_AUTH picks one; unset = azure-token when
 # AZURE_SQL_SERVER is set, else sql-login when AIDW_SQL_USER is set, else windows. Never in Settings:
 # the settings themselves live in this database.
 AIDW_SQL_AUTH=                    # windows | azure-token | sql-login

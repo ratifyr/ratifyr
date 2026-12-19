@@ -32,7 +32,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Azure SQL token auth only (src/db.py, AZURE_SQL_SERVER set). The agent Dockerfile installs it.
+# Azure SQL token auth only (src/db/conn.py, AZURE_SQL_SERVER set). The agent Dockerfile installs it.
 azure = ["azure-identity>=1.19.0"]
 
 [dependency-groups]
@@ -97,7 +97,7 @@ files = ["src", "main.py", "run_headless.py"]
 # which the gates import by bare name inside the sandbox image (pipeline_layout lists them).
 [[tool.mypy.overrides]]
 module = [
-    "azure.*", "defusedxml", "defusedxml.*", "pyodbc", "yaml",
+    "aioodbc", "azure.*", "defusedxml", "defusedxml.*", "pyodbc", "yaml",
     "failure_classification", "probe_schema", "sast_parsers", "suppression_checks", "test_quality_checks",
     "text_truncate", "wireframe_linkage_checks", "write_scope_checks",
 ]
@@ -128,7 +128,6 @@ module = [
     "src.config_inventory",
     "src.copilot_chat_model",
     "src.custom_agent_loader",
-    "src.db",
     "src.db_bootstrap",
     "src.deploy_drain",
     "src.e2e_nodes",
@@ -224,7 +223,7 @@ azure-identity = "azure"
 
 [tool.deptry.per_rule_ignores]
 # DEP002: aiohttp is a security floor for a transitive dependency (no direct import); azure-identity is
-# the optional `azure` extra, imported lazily by db.py; pyjwt lost its last import when Phase 4 removed
+# the optional `azure` extra, imported lazily by db/conn.py; pyjwt lost its last import when Phase 4 removed
 # the Entra assertion check (drop it from `dependencies` at the next lock bump, then this entry).
 DEP002 = ["aiohttp", "azure-identity", "pyjwt"]
 # DEP003: imported directly but installed through a direct dependency (ag-ui-langgraph brings ag_ui and

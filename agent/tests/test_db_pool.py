@@ -1,0 +1,166 @@
+"""The common layer (src/db/pool.py, src/db/dialect.py) on a live database: transactions, row normalization,
+the dialect's statements, sync transactions, session locks and the probe.
+
+THROWAWAY database only (ci.yml's `db` job): `AIDW_DB_TESTS=1 uv run pytest -m db tests/test_db_pool.py`. The
+module creates one uniquely named table and drops it afterwards.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Iterator
+
+import pytest
+
+from src import db
+from src.db import dialect, pool
+
+pytestmark = [
+    pytest.mark.db,
+    pytest.mark.skipif(os.environ.get("AIDW_DB_TESTS") != "1", reason="needs a live database (AIDW_DB_TESTS=1)"),
+]
+
+AGENT = Path(__file__).resolve().parents[1]
+LOCK_WAIT = 0.6  # seconds a refused hold_lock waits before it answers None
+# Per engine: the test table's identity and timestamp types, and a UUID cast.
+DDL = {
+    "mssql": ("INT IDENTITY(1,1)", "DATETIME2", "CAST(%s AS UNIQUEIDENTIFIER)"),
+    "postgres": ("INT GENERATED ALWAYS AS IDENTITY", "TIMESTAMP", "CAST(%s AS UUID)"),
+}
+# A subprocess (argv: lock name) that tries the exclusive lock once and prints whether it got it.
+TRY_EXCLUSIVE = "import sys; from src.db import pool; print(pool.hold_lock(sys.argv[1], shared=False, wait_seconds=0) is not None)"
+
+
+def _run(case: Callable[[], Awaitable[Any]]) -> Any:
+    """Runs an async case on its own loop, then drops the pool (it is bound to that loop)."""
+    async def main() -> Any:
+        try:
+            return await case()
+        finally:
+            await pool.reset()
+    return asyncio.run(main())
+
+
+@pytest.fixture(scope="module")
+def table() -> Iterator[str]:
+    """A fresh table (k, v, id identity, updated_at) for the module, dropped afterwards."""
+    name = f"dbo.pool_test_{uuid.uuid4().hex[:12]}"
+    identity, stamp, _ = DDL[db.engine()]
+    with pool.sync_tx(as_owner=True) as tx:
+        tx.execute(f"CREATE TABLE {name} (k VARCHAR(64) NOT NULL PRIMARY KEY, v VARCHAR(64) NULL, "
+                   f"id {identity} NOT NULL, updated_at {stamp} NULL)")
+    yield name
+    with pool.sync_tx(as_owner=True) as tx:
+        tx.execute(f"DROP TABLE {name}")
+
+
+def test_acquire_commits_a_clean_block_and_rolls_back_a_failed_one(table: str) -> None:
+    """Both writes of a clean block land; a block that raises leaves nothing, and its error comes out."""
+    async def case() -> None:
+        async with pool.acquire() as tx:
+            await tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "c1", "a")
+            await tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "c2", "b")
+        with pytest.raises(RuntimeError, match="boom"):
+            async with pool.acquire() as tx:
+                await tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "r1", "a")
+                raise RuntimeError("boom")
+        keys = await pool.fetch_all(f"SELECT k FROM {table} WHERE k IN (%s, %s, %s) ORDER BY k", "c1", "c2", "r1")
+        assert keys == [{"k": "c1"}, {"k": "c2"}]
+    _run(case)
+
+
+def test_fetch_normalizes_rows_and_execute_counts_rows(table: str) -> None:
+    """Lowercase keys and lowercase UUID strings from every fetch; None for no row; execute's rowcount."""
+    sid = uuid.uuid4()
+    cast = DDL[db.engine()][2]
+    async def case() -> None:
+        row = await pool.fetch_one(f"SELECT %s AS Mixed_Name, {cast} AS Session_Id", "x", str(sid).upper())
+        assert row == {"mixed_name": "x", "session_id": str(sid)}
+        assert await pool.fetch_val(f"SELECT {cast}", str(sid).upper()) == str(sid)
+        assert await pool.fetch_all(f"SELECT {cast} AS ID", str(sid)) == [{"id": str(sid)}]
+        assert await pool.fetch_one(f"SELECT k FROM {table} WHERE k = %s", "none") is None
+        assert await pool.fetch_val(f"SELECT k FROM {table} WHERE k = %s", "none") is None
+        assert await pool.fetch_all(f"SELECT k FROM {table} WHERE k = %s", "none") == []
+        await pool.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "n1", "old")
+        await pool.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "n2", "old")
+        assert await pool.execute(f"UPDATE {table} SET v = %s WHERE k IN (%s, %s)", "new", "n1", "n2") == 2
+        assert await pool.execute(f"UPDATE {table} SET v = %s WHERE k = %s", "new", "none") == 0
+    _run(case)
+
+
+def test_dialect_statements_run(table: str) -> None:
+    """upsert inserts then updates (stamping updated_at both times), insert_if_absent keeps the first row, and
+    insert_returning returns the new identity."""
+    async def case() -> None:
+        upsert = dialect.upsert(table, ["k"], ["v"], set_now=["updated_at"])
+        await pool.execute(upsert, "u1", "first")
+        first = await pool.fetch_one(f"SELECT v, updated_at FROM {table} WHERE k = %s", "u1")
+        await pool.execute(upsert, "u1", "second")
+        second = await pool.fetch_one(f"SELECT v, updated_at FROM {table} WHERE k = %s", "u1")
+        assert first and second and first["v"] == "first" and second["v"] == "second"
+        assert isinstance(first["updated_at"], datetime) and second["updated_at"] >= first["updated_at"]
+        absent = dialect.insert_if_absent(table, ["k", "v"], ["k"])
+        await pool.execute(absent, "i1", "first")
+        await pool.execute(absent, "i1", "second")
+        assert await pool.fetch_val(f"SELECT v FROM {table} WHERE k = %s", "i1") == "first"
+        new_id = await pool.fetch_val(dialect.insert_returning(table, ["k", "v"], "id"), "ret1", "x")
+        assert new_id == await pool.fetch_val(f"SELECT id FROM {table} WHERE k = %s", "ret1")
+    _run(case)
+
+
+def test_sync_tx_commits_and_rolls_back(table: str) -> None:
+    """A clean sync block commits; one that raises leaves nothing."""
+    with pool.sync_tx() as tx:
+        assert tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "s1", "a") == 1
+    with pytest.raises(RuntimeError), pool.sync_tx() as tx:
+        tx.execute(f"INSERT INTO {table} (k, v) VALUES (%s, %s)", "s2", "a")
+        raise RuntimeError("boom")
+    with pool.sync_tx() as tx:
+        assert tx.fetch_all(f"SELECT k, v FROM {table} WHERE k IN (%s, %s)", "s1", "s2") == [{"k": "s1", "v": "a"}]
+        assert tx.fetch_one(f"SELECT v FROM {table} WHERE k = %s", "s1") == {"v": "a"}
+        assert tx.fetch_val(f"SELECT v FROM {table} WHERE k = %s", "s2") is None
+
+
+def _other_process_gets_exclusive(name: str) -> bool:
+    """Whether a separate process (its own sessions) is granted the exclusive lock right now."""
+    out = subprocess.run([sys.executable, "-c", TRY_EXCLUSIVE, name], cwd=AGENT, capture_output=True, text=True,
+                         check=True).stdout.split()
+    return out[-1] == "True"
+
+
+def test_hold_lock_shared_exclusive_and_timeout() -> None:
+    """Shared holders coexist; an exclusive try waits wait_seconds and answers None; release() frees the lock for
+    another process (a pooled ODBC session would otherwise keep it)."""
+    name = f"pool-test-{uuid.uuid4().hex[:12]}"
+    a = pool.hold_lock(name, shared=True, wait_seconds=0)
+    b = pool.hold_lock(name, shared=True, wait_seconds=0)
+    assert a and b and a.alive() and b.alive()
+    started = time.monotonic()
+    assert pool.hold_lock(name, shared=False, wait_seconds=LOCK_WAIT) is None
+    assert time.monotonic() - started >= LOCK_WAIT
+    a.release()
+    assert not a.alive() and not _other_process_gets_exclusive(name), "one shared holder is left"
+    b.release()
+    assert _other_process_gets_exclusive(name)
+    x = pool.hold_lock(name, shared=False, wait_seconds=0)
+    assert x and x.alive()
+    assert pool.hold_lock(name, shared=True, wait_seconds=0) is None
+    x.release()
+    assert _other_process_gets_exclusive(name)
+
+
+def test_probe_connects_and_raises_when_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """probe() returns on a reachable database and raises within its timeout on an unreachable one."""
+    pool.probe(5)
+    monkeypatch.setenv("AIDW_SQL_SERVER", "127.0.0.1,1")
+    monkeypatch.setenv("AIDW_DB_HOST", "127.0.0.1")
+    monkeypatch.setenv("AIDW_DB_PORT", "1")
+    with pytest.raises(Exception):  # noqa: B017 -- the driver's own connection error
+        pool.probe(2)

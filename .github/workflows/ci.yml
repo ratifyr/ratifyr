@@ -251,7 +251,7 @@ jobs:
       - run: uv sync --frozen
       # Creates the database and the agent's login as sa (retrying while mssql starts), then migrates.
       - run: uv run python -m src.db_bootstrap --apply
-      - run: AIDW_DB_TESTS=1 uv run pytest -m db tests/test_db_contract.py tests/test_demos.py
+      - run: AIDW_DB_TESTS=1 uv run pytest -m db tests/test_db_contract.py tests/test_db_pool.py tests/test_demos.py
       - if: failure()
         run: docker logs mssql 2>&1 | tail -50
       - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -360,6 +360,12 @@ jobs:
       # One telemetry opt-out list (telemetry-optouts.env); every consumer (the three Dockerfiles, this
       # workflow's env) must carry every key with the same value.
       - run: node scripts/check-telemetry-env.mjs
+      # Database drivers and engine-specific SQL stay in agent/src/db/ (step 1, PostgreSQL). Warn-only until the
+      # store modules are ported; then it blocks.
+      - name: database portability
+        run: |
+          node --test scripts/check-db-portability.test.mjs
+          node scripts/check-db-portability.mjs --warn
       # The score's scan policy (.github/scan-policy.json) must equal the one the owner approved. The
       # approval record is private (ratifyr/ops), so ops CI runs scripts/check-scan-policy.mjs against
       # this repository's main and dev.

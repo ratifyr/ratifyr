@@ -32,12 +32,12 @@ def _listed(name: str) -> set[str]:
 
 
 def _modules_with_demo(*, db: bool = False) -> list[str]:
-    """Every tracked agent module under src/ (src/gates, src/sandbox) that defines a `_demo`, as dotted module
-    names: those on demo-db.txt when `db`, else those on neither demo-skip.txt nor demo-db.txt."""
+    """Every tracked agent module under src/ (src/db, src/gates, src/sandbox) that defines a `_demo`, as dotted
+    module names: those on demo-db.txt when `db`, else those on neither demo-skip.txt nor demo-db.txt."""
     git = shutil.which("git")
     assert git, "git is not on PATH"
     tracked = subprocess.run(
-        [git, "ls-files", "src/*.py", "src/gates/*.py", "src/sandbox/*.py"],
+        [git, "ls-files", "src/*.py", "src/db/*.py", "src/gates/*.py", "src/sandbox/*.py"],
         cwd=AGENT, capture_output=True, text=True, check=True,
     ).stdout.split()
     on_db = _listed("demo-db.txt")

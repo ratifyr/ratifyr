@@ -1,6 +1,6 @@
-"""SQL Server connection helper -- single place that knows how to reach the sessions DB. Used by
-db_migrate.py, db_bootstrap.py, session_store.py and health_report_store.py so none of them
-reinvents the auth-mode branch.
+"""Connection settings -- single place that knows how to reach the sessions DB, and which engine it
+is (`engine()`, AIDW_DB_ENGINE). Used by db/pool.py, db_migrate.py, db_bootstrap.py, session_store.py
+and health_report_store.py so none of them reinvents the auth-mode branch.
 
 Three modes, chosen by AIDW_SQL_AUTH (when unset: `azure-token` if AZURE_SQL_SERVER is set, else
 `sql-login` if AIDW_SQL_USER is set, else `windows` -- exactly what existing deployments infer today):
@@ -24,12 +24,23 @@ from __future__ import annotations
 
 import os
 import struct
+from typing import Literal
 
 import pyodbc
 
 _DRIVER = "{ODBC Driver 18 for SQL Server}"
 _SQL_COPT_SS_ACCESS_TOKEN = 1256
 MODES = ("windows", "azure-token", "sql-login")
+
+
+def engine() -> Literal["mssql", "postgres"]:
+    """The database engine: AIDW_DB_ENGINE, `mssql` when unset (ValueError on any other value)."""
+    value = os.environ.get("AIDW_DB_ENGINE", "").strip().lower() or "mssql"
+    if value == "mssql":
+        return "mssql"
+    if value == "postgres":
+        return "postgres"
+    raise ValueError(f"AIDW_DB_ENGINE={value!r}: expected mssql or postgres")
 
 
 def _odbc_value(value: str) -> str:
@@ -127,7 +138,7 @@ def connect(*, timeout: int | None = None) -> pyodbc.Connection:
     return pyodbc.connect(kwargs["dsn"], attrs_before=kwargs.get("attrs_before"), **extra)
 
 
-def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db` (offline, never connects)
+def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db.conn` (offline, never connects)
     """Offline self-check of mode selection and every connection string; never connects."""
     from unittest.mock import patch
 
@@ -172,7 +183,17 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
             raise AssertionError("sql-login without credentials must say so")
         except RuntimeError as exc:
             assert "AIDW_SQL_USER" in str(exc)
-    print("db self-check: ok")
+    # The engine: mssql when unset or empty, either name in any case, anything else refused.
+    for raw, want in (("", "mssql"), ("mssql", "mssql"), (" Postgres ", "postgres")):
+        with patch.dict(os.environ, {"AIDW_DB_ENGINE": raw}):
+            assert engine() == want, raw
+    with patch.dict(os.environ, {"AIDW_DB_ENGINE": "sqlite"}):
+        try:
+            engine()
+            raise AssertionError("an unknown engine must be refused")
+        except ValueError as exc:
+            assert "postgres" in str(exc)
+    print("db.conn self-check: ok")
 
 
 if __name__ == "__main__":
