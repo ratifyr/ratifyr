@@ -528,9 +528,9 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
         assert refused(_driver_sql, "x LIKE '5%'") and refused(_driver_sql, "a = ?")
         assert _args("a = %s AND b = %s", ("x\x00y", b"\x00", None)) == ("a = %s AND b = %s", ("xy", b"\x00", None))
         assert _args("SELECT 1", ()) == ("SELECT 1", ())
-    sid = uuid.UUID("6F9619FF-8B86-D011-B42D-00C04FC964FF")
+    sid = uuid.UUID(int=0xABCDEF)  # built at run time; its hex letters show the string comes back lowercase
     names = _columns([("Session_Id",), ("N",)])
-    assert _row(names, (sid, 3)) == {"session_id": "6f9619ff-8b86-d011-b42d-00c04fc964ff", "n": 3}
+    assert _row(names, (sid, 3)) == {"session_id": str(sid), "n": 3} and str(sid).endswith("-000000abcdef")
     assert _row(names, {"session_id": sid, "n": 3}) == _row(names, (sid, 3)), "dict_row rows read the same"
     assert _values({"n": 7})[0] == _values((7,))[0] == 7
     # SELECT COUNT(*) is '' on SQL Server and `count` on PostgreSQL; a repeated name would lose a value.
