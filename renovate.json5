@@ -13,6 +13,12 @@
   // How many PRs Renovate may open per hour; 0 = no limit (owner decision 2026-12-19).
   "prHourlyLimit": 0,
 
+  // The tool versions Renovate installs to update lock files. npm: Renovate otherwise takes the newest
+  // npm (12), whose allow-remote=none default refuses even a registry tarball when it unpacks a package
+  // with bundled dependencies (tailwindcss 4.3.5's @tailwindcss/oxide-wasm32-wasi: EALLOWREMOTE,
+  // 2026-12-19). npm 11 writes the same lock file as npm 10, which CI's Node 22 uses.
+  "constraints": {"npm": "^11"},
+
   // Never propose a pre-release (alpha, beta, rc), unless the current version already is one.
   "ignoreUnstable": true,
 
@@ -52,6 +58,7 @@
   //                      customManagers at the end of this file)
   //   matchFileNames     the file the dependency is in
   //   matchPackageNames  the package (or image, or action) name
+  //   matchDepTypes      where in the file it sits (for npm: dependencies, devDependencies, overrides, ...)
   //   matchUpdateTypes   major, minor, patch; digest (same tag, new image digest or action commit);
   //                      pin / pinDigest (adding a digest pin where there was none)
   //   enabled            false: never propose updates for these
@@ -62,11 +69,19 @@
   //   pinDigests         pin images and actions to an exact digest or commit, the version kept as a comment
   //   followTag          propose only the version this npm dist-tag points to
   //   allowedVersions    propose only versions matching this range or /regex/
+  //   rangeStrategy      how a range like ^6.16.0 moves: bump (rewrite it to ^6.17.2) or update-lockfile
+  //                      (leave it, move only the lock file)
   "packageRules": [
     {
       "description": "aquasecurity/trivy-action: updated by hand (owner decision 2026-12-19). The aquasecurity organization's IP allow list refuses the Renovate App's token from an Actions runner, so Renovate cannot look its versions up.",
       "matchPackageNames": ["aquasecurity/trivy-action"],
       "enabled": false
+    },
+    {
+      "description": "package.json overrides (qs, katex, ...): Renovate raises the override's range and regenerates package-lock.json. Its default for them, a lock-file-only `npm install qs@<version>`, makes the package a direct dependency for that command, and npm refuses because the override's range differs (EOVERRIDE, qs 6.17.2 on 2026-12-19).",
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["overrides"],
+      "rangeStrategy": "bump"
     },
     {
       "description": "npm (package.json / package-lock.json) and the agent's Python dependencies (agent/pyproject.toml / agent/uv.lock): patch and minor merge on green checks.",
