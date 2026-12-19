@@ -243,8 +243,9 @@ async def run(args: argparse.Namespace) -> int:
     returns the process exit code, 2 when another process already drives the thread."""
     # Full canonical uuid4 string, not a truncated .hex -- session_store's `sessions.session_id`
     # column is SQL Server `uniqueidentifier`; a short hex-only string fails that conversion
-    # (matches the format session_store.create_session mints for API-driven sessions).
-    thread_id = args.thread or str(uuid.uuid4())
+    # (matches the format session_store.create_session mints for API-driven sessions). Lowercase,
+    # as a uuid reads back from dbo.sessions: the server and the checkpoint orphan sweep find it.
+    thread_id = (args.thread or str(uuid.uuid4())).lower()
     # Same durable checkpointing the server process gets (src/checkpoint.py) -- a crashed
     # headless run's thread can then be resumed instead of redrafting its gated stage. On
     # PostgreSQL a saver that can't reach its tables raises here: no run without it.

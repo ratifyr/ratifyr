@@ -81,7 +81,11 @@ WITH ranked AS (
 SELECT COUNT(*) AS deleted FROM deleted
 """
 _THREADS = "SELECT DISTINCT thread_id FROM checkpoints"
-_ORPHANS = "SELECT thread_id FROM checkpoints EXCEPT SELECT session_id::text FROM dbo.sessions"
+# A uuid's text is lowercase; a thread id may not be (run_headless's --thread once kept the case it was given).
+_ORPHANS = """
+SELECT DISTINCT thread_id FROM checkpoints c
+WHERE NOT EXISTS (SELECT 1 FROM dbo.sessions s WHERE s.session_id::text = lower(c.thread_id))
+"""
 _COUNT = "SELECT COUNT(*) AS n FROM checkpoints"
 _MIGRATED = "SELECT MAX(v) AS v FROM checkpoint_migrations"
 
@@ -90,18 +94,48 @@ _saver: Any | None = None  # the attached saver: _Saver on PostgreSQL, AsyncSqli
 _conn: Any | None = None  # SQL Server: the aiosqlite connection under AsyncSqliteSaver
 
 
+class _Blob:
+    """A str channel value with a NUL in it, which the checkpoint's jsonb refuses inline: wrapped, upstream's put
+    sends it to checkpoint_blobs like any non-primitive, and _Saver._dump_blobs stores the str itself there."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+
 class _Saver(PostgresSaver):
     """The sync PostgresSaver with the async methods LangGraph calls (aget_tuple, alist, aput, aput_writes) and the
     ones this module calls (adelete_thread, aprune). Each runs its sync twin in the saver's own executor (`threads`,
     never asyncio's default one, which db/pool.py saw deadlock when blocked statements filled it), to its end even
     when the caller is cancelled (pool._settle): the call returns its pooled connection itself, idle, and the
     cancellation goes on after it. No lock: each call takes its own pooled connection, as AsyncPostgresSaver does on a
-    pool, where the sync saver's lock would serialise every call."""
+    pool, where the sync saver's lock would serialise every call.
+
+    NUL: upstream keeps str, int, float, bool and None channel values inline in the checkpoint's jsonb, which refuses
+    \\u0000, and command, test and model output can carry one. put sends such a str to checkpoint_blobs instead, as
+    the serde's bytes, and get loads it back exactly (a blob at the checkpoint's channel version wins over inline).
+    Metadata needs nothing: upstream strips NUL from its top-level strings and from the config's it copies there."""
 
     def __init__(self, connections: ConnectionPool[psycopg.Connection[DictRow]], threads: ThreadPoolExecutor) -> None:
         super().__init__(connections)
         self.lock = contextlib.nullcontext()  # type: ignore[assignment]  # a duck-typed lock that never waits
         self.connections, self.threads = connections, threads
+
+    def put(self, config: RunnableConfig, checkpoint: Checkpoint, metadata: CheckpointMetadata,
+            new_versions: ChannelVersions) -> RunnableConfig:
+        """Upstream's put, a str with a NUL in it wrapped (_Blob) so that it goes to checkpoint_blobs."""
+        values = checkpoint["channel_values"]
+        if nul := {k: _Blob(v) for k, v in values.items() if isinstance(v, str) and "\x00" in v}:
+            checkpoint = checkpoint.copy()
+            checkpoint["channel_values"] = {**values, **nul}
+        return super().put(config, checkpoint, metadata, new_versions)
+
+    def _dump_blobs(self, thread_id: str, checkpoint_ns: str, values: dict[str, Any],
+                    versions: ChannelVersions) -> list[tuple[str, str, str, str, str, bytes | None]]:
+        """Upstream's, a _Blob unwrapped: the blob is the str itself."""
+        return super()._dump_blobs(thread_id, checkpoint_ns,
+                                   {k: v.value if isinstance(v, _Blob) else v for k, v in values.items()}, versions)
 
     async def sync(self, call: Callable[[], T]) -> T:
         """call() in the saver's executor, settled."""
@@ -151,10 +185,17 @@ def _open_saver(threads: ThreadPoolExecutor) -> _Saver:
     try:
         connections.open(wait=True)
         saver = _Saver(connections, threads)
-        migrated = saver.fetch_all(_MIGRATED)[0]["v"]
-        if migrated != len(saver.MIGRATIONS) - 1:
-            raise RuntimeError(f"the checkpoint tables are at migration {migrated}, the saver needs "
-                               f"{len(saver.MIGRATIONS) - 1}: run `python -m src.db_bootstrap --apply`")
+        needed = len(saver.MIGRATIONS) - 1
+        try:
+            migrated = saver.fetch_all(_MIGRATED)[0]["v"]
+        except psycopg.errors.UndefinedTable as exc:
+            raise RuntimeError("the checkpoint tables are missing: run `python -m src.db_bootstrap --apply`") from exc
+        if migrated is None or migrated < needed:
+            raise RuntimeError(f"the checkpoint tables are at migration {migrated}, the saver needs {needed}: "
+                               "run `python -m src.db_bootstrap --apply`")
+        if migrated > needed:
+            raise RuntimeError(f"the checkpoint tables are at migration {migrated}, set up by a newer saver than this "
+                               f"one ({needed}): deploy that version again, or restore the database")
     except BaseException:
         connections.close()
         raise

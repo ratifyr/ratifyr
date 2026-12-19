@@ -27,12 +27,14 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Awaitable, Callable, Coroutine, Iterator, TypedDict
 
 import pytest
+from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
@@ -1185,25 +1187,54 @@ def test_checkpoint_prune_keeps_the_latest_with_its_interrupt(run, keep):
 
 @postgres_saver
 def test_checkpoint_orphans_are_threads_without_a_session(run):
-    """delete_orphans() deletes the checkpoints of a thread with no dbo.sessions row and keeps a session's (E15)."""
-    graph, orphan, args = _gated_graph(), str(uuid.uuid4()), _session()
-    kept = args["session_id"]
+    """delete_orphans() deletes the checkpoints of a thread with no dbo.sessions row and keeps a session's (E15),
+    whatever the case of its thread id (a uuid reads back lowercase; `run_headless --thread` once took it verbatim)."""
+    graph, orphan, args, upper_args = _gated_graph(), str(uuid.uuid4()), _session(), _session()
+    kept, upper = args["session_id"], upper_args["session_id"].upper()
 
     async def case():
-        """Two gated runs, one of them a session's; one sweep."""
+        """Three gated runs, two of them a session's; one sweep."""
         await checkpoint.attach_checkpointer(graph)
         try:
             await checkpoint.delete_orphans()  # what earlier runs left, out of the count below
             await session_store.create_session(**args)
-            for thread in (orphan, kept):
+            await session_store.create_session(**upper_args)
+            for thread in (orphan, kept, upper):
                 await graph.ainvoke({"topic": thread, "notes": []}, _thread(thread))
             assert await checkpoint.delete_orphans() == 1
             assert await graph.checkpointer.aget_tuple(_thread(orphan)) is None
             assert (await graph.checkpointer.aget_tuple(_thread(kept))).pending_writes
+            assert (await graph.checkpointer.aget_tuple(_thread(upper))).pending_writes
         finally:
-            await checkpoint.delete_thread_checkpoints(orphan)
-            await checkpoint.delete_thread_checkpoints(kept)
+            for thread in (orphan, kept, upper):
+                await checkpoint.delete_thread_checkpoints(thread)
             await session_store.delete_session(kept)
+            await session_store.delete_session(upper_args["session_id"])
+            await checkpoint.close_checkpointer()
+    run(case())
+
+
+@postgres_saver
+def test_checkpoint_keeps_a_nul_in_a_string_channel(run):
+    """A str channel value with a NUL in it (command, test or model output), which jsonb refuses inline, saves and
+    reads back exactly, in every later checkpoint too and after a prune, and the gate still resumes. The config's
+    metadata strings lose their NULs (upstream strips them)."""
+    graph, thread = _gated_graph(), str(uuid.uuid4())
+
+    async def case():
+        """One gated run with NULs in its input, one read, one resume."""
+        await checkpoint.attach_checkpointer(graph)
+        try:
+            await graph.ainvoke({"topic": "out\x00put", "notes": ["x\x00y"]}, {**_thread(thread), "metadata": {"note": "a\x00b"}})
+            await checkpoint.prune(1)  # the input checkpoint saved `topic`'s blob; the latest still reads it
+            latest = await graph.checkpointer.aget_tuple(_thread(thread))
+            assert latest.checkpoint["channel_values"]["topic"] == "out\x00put", latest.checkpoint["channel_values"]
+            assert latest.checkpoint["channel_values"]["notes"] == ["x\x00y", "draft of out\x00put"]
+            assert latest.metadata["note"] == "ab", latest.metadata
+            assert (await graph.ainvoke(Command(resume="y\x00es"), _thread(thread))) == {
+                "topic": "out\x00put", "notes": ["x\x00y", "draft of out\x00put", "gated"], "answer": "y\x00es"}
+        finally:
+            await checkpoint.delete_thread_checkpoints(thread)
             await checkpoint.close_checkpointer()
     run(case())
 
@@ -1225,17 +1256,90 @@ def test_checkpoint_attach_fails_loud(run, monkeypatch, variable):
 
 
 @postgres_saver
-def test_checkpoint_attach_refuses_tables_behind_the_saver(run, monkeypatch):
-    """A saver with a migration its tables lack (an update deployed without `db_bootstrap --apply`) is not
-    attached: the agent never runs setup() itself."""
-    monkeypatch.setattr(checkpoint._Saver, "MIGRATIONS", [*checkpoint._Saver.MIGRATIONS, "SELECT 1"])
+@pytest.mark.parametrize("tables, refusal", [
+    ("behind", "db_bootstrap --apply"), ("missing", "db_bootstrap --apply"), ("ahead", "a newer saver")])
+def test_checkpoint_attach_refuses_tables_not_at_the_saver(run, monkeypatch, tables, refusal):
+    """Tables behind the saver's migrations (an update deployed without `db_bootstrap --apply`) or missing (here:
+    the migrations table under another name) are not attached, and the refusal says to run the bootstrap: the agent
+    never runs setup() itself. Tables ahead of it (a rolled-back update) are refused as a newer saver's."""
+    migrations = checkpoint._Saver.MIGRATIONS
+    if tables == "behind":
+        monkeypatch.setattr(checkpoint._Saver, "MIGRATIONS", [*migrations, "SELECT 1"])
+    elif tables == "ahead":
+        monkeypatch.setattr(checkpoint._Saver, "MIGRATIONS", migrations[:-1])
+    else:
+        monkeypatch.setattr(checkpoint, "_MIGRATED", "SELECT MAX(v) AS v FROM checkpoint_migrations_absent")
     graph = SimpleNamespace(checkpointer="the graph's boot saver")
     try:
-        with pytest.raises(RuntimeError, match="db_bootstrap --apply"):
+        with pytest.raises(RuntimeError, match=refusal):
             run(checkpoint.attach_checkpointer(graph))
     finally:
         run(checkpoint.close_checkpointer())
     assert graph.checkpointer == "the graph's boot saver"
+
+
+@postgres_saver
+def test_checkpoint_saver_settles_a_cancelled_call(run):
+    """A saver call cancelled mid-statement runs to its end in the saver's own thread before the cancellation goes
+    on, so its connection goes back idle: every pooled connection is free and none is in a transaction."""
+    graph = SimpleNamespace(checkpointer=None)
+
+    async def case() -> tuple[float, dict[str, int], list[str]]:
+        """Attach, cancel a one-second statement after a fifth of it, look at the pool, close."""
+        await checkpoint.attach_checkpointer(graph)
+        saver = graph.checkpointer
+        try:
+            task = asyncio.ensure_future(saver.sync(lambda: saver.fetch_all("SELECT pg_sleep(1)")))
+            await asyncio.sleep(0.2)
+            started = time.monotonic()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            waited, stats = time.monotonic() - started, saver.connections.get_stats()
+            held = [saver.connections.getconn(timeout=1) for _ in range(stats["pool_size"])]
+            statuses = [connection.info.transaction_status.name for connection in held]
+            for connection in held:
+                saver.connections.putconn(connection)
+        finally:
+            await checkpoint.close_checkpointer()
+        return waited, stats, statuses
+    waited, stats, statuses = run(case())
+    assert waited > 0.5, "the cancellation waited for the statement's end"
+    assert stats["pool_available"] == stats["pool_size"] and not stats.get("requests_waiting"), stats
+    assert statuses == ["IDLE"] * stats["pool_size"], statuses
+
+
+class _NoDefaultExecutor(ThreadPoolExecutor):
+    """An event loop's default executor that refuses every call."""
+
+    def submit(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a saver call ran in the event loop's default executor")
+
+
+@postgres_saver
+def test_checkpoint_saver_never_uses_the_default_executor():
+    """Attach, a put, a read, a delete and close on a loop whose default executor refuses every call: the saver runs
+    everything in its own threads (db/pool.py saw the default executor deadlock when blocked statements filled it)."""
+    thread = str(uuid.uuid4())
+
+    async def case() -> Any:
+        """The round trip, its own loop."""
+        asyncio.get_running_loop().set_default_executor(_NoDefaultExecutor())
+        graph = SimpleNamespace(checkpointer=None)
+        await checkpoint.attach_checkpointer(graph)
+        saver = graph.checkpointer
+        try:
+            saved = empty_checkpoint()
+            saved["channel_values"], saved["channel_versions"] = {"topic": "x"}, {"topic": saver.get_next_version(None, None)}
+            config = await saver.aput({"configurable": {"thread_id": thread, "checkpoint_ns": ""}}, saved,
+                                      {"source": "input", "step": -1, "parents": {}}, saved["channel_versions"])
+            read = await saver.aget_tuple(config)
+            await saver.adelete_thread(thread)
+            return read, await saver.aget_tuple(config)
+        finally:
+            await checkpoint.close_checkpointer()
+    read, gone = asyncio.run(case())
+    assert read.checkpoint["channel_values"] == {"topic": "x"} and gone is None, read
 
 
 @postgres_saver

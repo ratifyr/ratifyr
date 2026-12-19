@@ -107,8 +107,9 @@ async def _keep_running_lock() -> None:
 async def _maintain_checkpoints() -> None:
     """PostgreSQL's checkpoint maintenance: _CHECKPOINT_MAINTENANCE_FIRST_SECONDS after boot, then every
     AIDW_CHECKPOINT_MAINTENANCE_HOURS, prunes each thread to its newest AIDW_CHECKPOINT_KEEP checkpoints
-    and deletes the threads with no session row (E15), logging the counts. A failed round is logged and
-    the next one tries again. SQL Server's SQLite saver gets none."""
+    and deletes the threads with no session row (E15), logging the counts. A failed step (a database
+    error, or a concurrent change: the prune's serialization failure or deadlock) is logged, the other
+    step still runs, and the next round tries again. SQL Server's SQLite saver gets none."""
     if db_conn.engine() != "postgres":
         return
     log = logging.getLogger("app")
@@ -116,11 +117,13 @@ async def _maintain_checkpoints() -> None:
     while True:
         if _db_ready:
             try:
-                pruned = await checkpoint.prune(config.AIDW_CHECKPOINT_KEEP)
-                orphans = await checkpoint.delete_orphans()
-                log.info("checkpoint maintenance: %d checkpoint(s) pruned, %d orphaned thread(s) deleted", pruned, orphans)
-            except Exception:  # noqa: BLE001 -- a database error or a concurrent change: try again next round
-                log.warning("checkpoint maintenance failed", exc_info=True)
+                log.info("checkpoint maintenance: %d checkpoint(s) pruned", await checkpoint.prune(config.AIDW_CHECKPOINT_KEEP))
+            except Exception:  # noqa: BLE001 -- logged; the sweep still runs and the next round prunes again
+                log.warning("checkpoint maintenance: the prune failed", exc_info=True)
+            try:
+                log.info("checkpoint maintenance: %d orphaned thread(s) deleted", await checkpoint.delete_orphans())
+            except Exception:  # noqa: BLE001 -- logged; the next round sweeps again
+                log.warning("checkpoint maintenance: the orphan sweep failed", exc_info=True)
         await asyncio.sleep(max(1, config.AIDW_CHECKPOINT_MAINTENANCE_HOURS) * 3600)
 
 
@@ -853,7 +856,8 @@ def _demo_db_boot() -> None:
     assert calls == ["probe", "probe", "probe", "lock", "attach", "reap"], calls
     assert sleeps == [1.0, 2.0], "exponential backoff"
     # PostgreSQL's checkpoint maintenance: the first round after _CHECKPOINT_MAINTENANCE_FIRST_SECONDS, then every
-    # AIDW_CHECKPOINT_MAINTENANCE_HOURS, each reading its settings then; a failed round is logged and the next runs.
+    # AIDW_CHECKPOINT_MAINTENANCE_HOURS, each reading its settings then; a failed prune is logged and the sweep still
+    # runs.
     rounds: list[Any] = []
     sleeps.clear()
 
@@ -864,7 +868,7 @@ def _demo_db_boot() -> None:
             raise asyncio.CancelledError
 
     async def _prune(keep: int) -> int:
-        """checkpoint.prune's stand-in: records `keep`; the first round fails as a concurrent prune would."""
+        """checkpoint.prune's stand-in: records `keep`; the first one fails as a concurrent prune would."""
         rounds.append(keep)
         if len(rounds) == 1:
             raise pool.Error("40001 could not serialize access")
@@ -879,7 +883,8 @@ def _demo_db_boot() -> None:
             asyncio.run(_maintain_checkpoints())
         except asyncio.CancelledError:
             pass
-    assert sleeps == [_CHECKPOINT_MAINTENANCE_FIRST_SECONDS, 6 * 3600, 6 * 3600] and rounds == [3, 3, "orphans"], (sleeps, rounds)
+    assert sleeps == [_CHECKPOINT_MAINTENANCE_FIRST_SECONDS, 6 * 3600, 6 * 3600], sleeps
+    assert rounds == [3, "orphans", 3, "orphans"], rounds
     with patch.dict(os.environ, {"AIDW_DB_ENGINE": "mssql"}), patch.object(module.asyncio, "sleep", _two_rounds):
         sleeps.clear()
         asyncio.run(_maintain_checkpoints())
