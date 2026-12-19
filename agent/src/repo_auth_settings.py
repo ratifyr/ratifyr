@@ -1027,6 +1027,10 @@ def _demo_mode_contracts(_db: Any, _raises: Any, asyncio: Any, off: Any, patch: 
     assert migration.startswith("-- aidw:pre-deploy\n") and "ADD zap_filters" in migration
     seq_column = (MIGRATIONS_DIR / "0036_repo_auth_detected_seq.sql").read_text(encoding="utf-8")
     assert seq_column.startswith("-- aidw:pre-deploy\n") and "ADD detected_auth_seq INT NULL" in seq_column
+    # 0037 re-runs 0036's very backfill after the swap (the old agent's writes in between left the seq stale).
+    resync = (MIGRATIONS_DIR / "0037_repo_auth_detected_seq_resync.sql").read_text(encoding="utf-8")
+    assert not resync.startswith("-- aidw:pre-deploy"), "0037 must wait for the post-deploy run"
+    assert resync[resync.index("EXEC("):] == seq_column[seq_column.index("EXEC("):], "0036's backfill, unchanged"
 
     _demo_zap_alert_filters(_db, _raises, asyncio, patch, fake, patched)
 

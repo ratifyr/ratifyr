@@ -2,8 +2,9 @@
 
 Each case records TODAY's behaviour of a store module through its public API only, never SQL, so a later
 task can port the module and run these cases unchanged on another engine. The exceptions are `_reset()`,
-which drops the store pools between cases, as main.py's 503 handler does after a database error, and the
-provenance case's portable SQL that empties and restores dbo.provenance_keys.
+which drops the store pools between cases, as main.py's 503 handler does after a database error, the
+provenance case's portable SQL that empties and restores dbo.provenance_keys, and the seq-resync case, which
+seeds and deletes its own rows and runs SQL Server's migration 0037.
 
 Point AIDW_DB_TESTS=1 at a THROWAWAY database only (ci.yml's `db` job): `AIDW_DB_TESTS=1 uv run pytest -m db
 tests/test_db_contract.py`, with the AIDW_SQL_* connection variables set. Cases use unique ids and delete what
@@ -707,6 +708,37 @@ def test_posture_decision_with_a_stale_seq_writes_nothing(run):
         assert await repo_auth_settings.get_posture_decision("acme", repo) is None
         written = await repo_auth_settings.set_posture_decision("acme", repo, detection_seq=2, **decision)
         assert written is not None and await repo_auth_settings.get_posture_decision("acme", repo) == written
+    run(case())
+
+
+def test_seq_resync_migration_matches_the_json(run):
+    """Migration 0037 (0036's backfill again, after the swap) sets detected_auth_seq to the JSON's integer seq, else
+    NULL. SQL, because the module never writes a seq that disagrees with its JSON: the case seeds what the old
+    agent's writes left during the deploy window (seq stale, or NULL on a row it inserted), runs the migration file
+    itself through src.db.pool, and deletes its rows in `finally`. Like the migration, the statement rewrites every
+    row's seq from its JSON, which leaves rows this module wrote as they were."""
+    owner, prefix = "acme", _repo()
+    seeded = {  # repo suffix -> (detected_auth, stale detected_auth_seq, expected after the resync)
+        "seq7": ('{"seq": 7}', 3, 7),           # the old agent's update: JSON moved on, column did not
+        "inserted": ('{"seq": 1}', None, 1),   # the old agent's insert: JSON seq 1, column NULL
+        "noseq": ('{"status": "x"}', 5, None),  # JSON without a seq
+        "notjson": ("not json", None, None),    # text that isn't JSON
+    }
+    resync = (AGENT / "db" / "migrations" / "0037_repo_auth_detected_seq_resync.sql").read_text(encoding="utf-8")
+
+    async def case():
+        """Seed, run the file, read the column back; always delete the seeded rows."""
+        try:
+            for suffix, (detected, stale, _) in seeded.items():
+                await pool.execute("INSERT INTO dbo.repo_auth_settings (owner, repo, detected_auth, detected_auth_seq) "
+                                   "VALUES (%s, %s, %s, %s)", owner, f"{prefix}-{suffix}", detected, stale)
+            await pool.execute(resync)
+            rows = await pool.fetch_all("SELECT repo, detected_auth_seq FROM dbo.repo_auth_settings "
+                                        "WHERE owner = %s AND repo LIKE %s", owner, f"{prefix}-%")
+            assert {r["repo"]: r["detected_auth_seq"] for r in rows} == {
+                f"{prefix}-{suffix}": expected for suffix, (_, _, expected) in seeded.items()}
+        finally:
+            await pool.execute("DELETE FROM dbo.repo_auth_settings WHERE owner = %s AND repo LIKE %s", owner, f"{prefix}-%")
     run(case())
 
 
