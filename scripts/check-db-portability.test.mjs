@@ -9,9 +9,15 @@ const SAMPLES = {
   "ON CONFLICT": "INSERT INTO t (a) VALUES (%s) ON CONFLICT (a) DO NOTHING",
   RETURNING: "INSERT INTO t (a) VALUES (%s) RETURNING id",
   "pg_": "SELECT pg_try_advisory_lock(%s)",
-  "::": "SELECT %s::jsonb",
+  "::": "SELECT %s::uuid",
   "set_config(": "SELECT set_config('app.org', %s, true)",
   citext: "ALTER TABLE t ALTER COLUMN a TYPE citext",
+  LIMIT: "SELECT a FROM t ORDER BY a LIMIT 1",
+  ILIKE: "SELECT a FROM t WHERE a ILIKE %s",
+  "DISTINCT ON": "SELECT DISTINCT ON (a) a, b FROM t",
+  "= ANY(": "SELECT a FROM t WHERE id = ANY(%s)",
+  jsonb: "SELECT jsonb_set(a, '{b}', %s) FROM t",
+  string_agg: "SELECT STRING_AGG(a, ',') FROM t",
   MERGE: "MERGE dbo.t AS t USING x AS s ON t.a = s.a",
   HOLDLOCK: "SELECT a FROM t WITH (HOLDLOCK)",
   TOP: "SELECT TOP (1) a FROM t",
@@ -33,7 +39,7 @@ test("every keyword rule has a sample, and each sample in a store module is one 
 });
 
 test("a driver import is one finding outside the driver files, in any import form", () => {
-  for (const line of ["import pyodbc", "import aioodbc", "from psycopg import sql", "    from psycopg_pool import ConnectionPool"]) {
+  for (const line of ["import pyodbc", "from psycopg import sql", "    from psycopg_pool import ConnectionPool"]) {
     assert.deepEqual(scanFile(STORE, `x = 1\n${line}\n`), [`${STORE}:2: driver import: ${line.trim()}`], line);
   }
   assert.deepEqual(scanFile(STORE, "import pyodbc_like_name\nimportant = 'from pyodbc'\n"), []);
@@ -72,6 +78,7 @@ test("measured false-positive shapes stay unflagged", () => {
     'prose = "merge the branch, returning a value; the top result"',
     'name = "repo_test_config.set_config"',
     'tsp = "wasp_x grasp_y"',
+    'rule = "a claim ACROSS A RANGE or an ABSENCE OF A LIMIT (unbounded)"',
   ].join("\n");
   assert.deepEqual(scanFile(STORE, src), []);
 });

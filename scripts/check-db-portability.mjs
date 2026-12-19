@@ -3,9 +3,10 @@
 // driver is imported only by agent/src/db/pool.py and db/conn.py (plus checkpoint.py and the move tool), and
 // engine-specific SQL lives only in agent/src/db/dialect.py. Scans agent/src/**/*.py and agent/*.py (main.py,
 // run_headless.py and the other top-level scripts):
-//   - a driver import (psycopg, pyodbc, aioodbc) outside those files;
+//   - a driver import (psycopg, pyodbc) outside those files;
 //   - an engine-specific SQL keyword inside a Python string literal outside them. Docstrings and comments are
-//     prose, never SQL, so they are not read; SQL keywords match as uppercase whole words.
+//     prose, never SQL, so they are not read; SQL keywords match as uppercase whole words, and the jsonb types and
+//     functions and string_agg in any case, as PostgreSQL reads them.
 //
 //   node scripts/check-db-portability.mjs          # exit 1 on any finding
 //   node scripts/check-db-portability.mjs --warn   # print the findings, exit 0
@@ -17,7 +18,7 @@ import { sourceFiles } from "./lib/source-files.mjs";
 
 const DRIVER_OK = new Set(["agent/src/db/pool.py", "agent/src/db/conn.py", "agent/src/checkpoint.py", "agent/src/move_from_sqlserver.py"]);
 const SQL_OK = new Set([...DRIVER_OK, "agent/src/db/dialect.py"]);
-const DRIVER_IMPORT = /^\s*(?:import|from)\s+(?:psycopg\w*|pyodbc|aioodbc)\b/;
+const DRIVER_IMPORT = /^\s*(?:import|from)\s+(?:psycopg\w*|pyodbc)\b/;
 const PG_TYPES = "text|int|integer|bigint|smallint|uuid|jsonb?|timestamp(?:tz)?|boolean|bool|citext|regclass|date|numeric|varchar|bytea|interval";
 export const KEYWORDS = [
   ["ON CONFLICT", /\bON\s+CONFLICT\b/],
@@ -26,6 +27,12 @@ export const KEYWORDS = [
   ["::", new RegExp(`::(?:${PG_TYPES})\\b`)],
   ["set_config(", /\bset_config\(/],
   ["citext", /\bcitext\b/],
+  ["LIMIT", /\bLIMIT\s+(?:\d|%s|\{|ALL\b)/], // its row count follows; prose says "A LIMIT" too
+  ["ILIKE", /\bILIKE\b/],
+  ["DISTINCT ON", /\bDISTINCT\s+ON\b/],
+  ["= ANY(", /=\s*ANY\s*\(/],
+  ["jsonb", /\bjsonb/i],
+  ["string_agg", /\bstring_agg\b/i],
   ["MERGE", /\bMERGE\b/],
   ["HOLDLOCK", /\bHOLDLOCK\b/],
   ["TOP", /\bTOP\s/],

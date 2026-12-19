@@ -216,8 +216,9 @@ and the agent starts once the data is there.
    lines.
 
 **Rolling back** is the previous release's compose file and image digests: `docker compose down`,
-check out that release, set its digests in `.env` and `docker compose up -d`. The move never writes
-the `mssql-data` volume, so the old stack finds its data as it was when you moved; what you did on
+check out that release, set its digests in `.env` and `docker compose up -d`. The move never changes
+your data in the `mssql-data` volume (SQL Server itself writes its logs and tempdb there), so the old
+stack finds its data as it was when you moved; what you did on
 PostgreSQL since is not in it. The PostgreSQL lines in `.env` are ignored by the old stack. To move
 again later, remove the PostgreSQL volume first (`docker volume rm ratifyr_postgres-data`), because
 the move refuses a database that holds rows. Rolling back further, to an agent from before migration

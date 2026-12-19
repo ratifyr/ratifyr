@@ -269,9 +269,9 @@ resource agentApp 'Microsoft.App/containerApps@2024-03-01' = {
             // (agent/src/move_from_sqlserver.py) take the Entra token connection path whenever this is set.
             { name: 'AZURE_SQL_SERVER', value: '${sqlServer.name}.database.windows.net' }
             { name: 'AZURE_SQL_DATABASE', value: sqlDatabase.name }
-            // This template provisions Azure SQL Database, not PostgreSQL (docs/DEPLOY-AZURE.md, Option 2):
-            // read by the last SQL Server release's agent, which runs on SQL Server only with it; later agents
-            // ignore it.
+            // This template provisions Azure SQL Database, not PostgreSQL (docs/DEPLOY-AZURE.md, Option 2).
+            // The last SQL Server release's agent runs on SQL Server by default, so this changes nothing for it;
+            // it only states the engine. Later agents ignore it.
             { name: 'AIDW_DB_ENGINE', value: 'mssql' }
           ])
           resources: {

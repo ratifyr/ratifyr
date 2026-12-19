@@ -45,6 +45,15 @@
       "pinDigests": true
     },
     {
+      "description": "The database images: docker-compose.yml's and the ones ci.yml's db and move jobs start with `docker run` (custom regex manager below) carry the same digests, so one PR moves them together; digest, patch and minor updates merge on green checks.",
+      "matchManagers": ["docker-compose", "custom.regex"],
+      "matchPackageNames": ["postgres", "mcr.microsoft.com/mssql/server"],
+      "matchUpdateTypes": ["digest", "pin", "pinDigest", "patch", "minor"],
+      "groupName": "database images",
+      "automerge": true,
+      "pinDigests": true
+    },
+    {
       "description": "CI scanner versions in scripts/security-checks/versions.sh: patch and minor merge on green checks. Keep them equal to the sandbox Dockerfile's ARGs until Phase 5 moves those into a lock file.",
       "matchManagers": ["custom.regex"],
       "matchFileNames": ["scripts/security-checks/versions.sh"],
@@ -177,6 +186,13 @@
       "matchStrings": ["[A-Z_]+=(?<depName>ghcr\\.io/ratifyr/[a-z0-9-]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
       "datasourceTemplate": "docker",
       "currentValueTemplate": "latest"
+    },
+    {
+      "customType": "regex",
+      "description": "The database images ci.yml's db and move jobs start with `docker run` (name:tag@sha256:..., the same pins as docker-compose.yml's).",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "matchStrings": ["(?<depName>postgres|mcr\\.microsoft\\.com/mssql/server):(?<currentValue>[a-z0-9.-]+)@(?<currentDigest>sha256:[a-f0-9]{64})"],
+      "datasourceTemplate": "docker"
     },
     {
       "customType": "regex",
