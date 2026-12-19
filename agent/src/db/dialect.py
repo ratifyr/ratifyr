@@ -5,9 +5,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from collections.abc import Sequence
+from pathlib import Path
 
 from . import conn
+
+MIGRATIONS = Path(__file__).resolve().parents[2] / "db" / "migrations"  # agent/db/migrations/<engine>/*.sql
+_ROLE = re.compile(r"[a-z][a-z0-9_]{0,62}")  # PostgreSQL names written into DDL unquoted, so validated first
 
 
 def _postgres() -> bool:
@@ -84,6 +89,50 @@ CREATE TABLE dbo.schema_migrations (
     applied_at  DATETIME2(0)  NOT NULL DEFAULT SYSUTCDATETIME()
 );
 """
+
+
+def migrations_dir() -> Path:
+    """db_migrate's folder of numbered .sql files for this engine."""
+    return MIGRATIONS / conn.engine()
+
+
+DATABASE_EXISTS = "SELECT 1 FROM pg_database WHERE datname = %s"  # bootstrap_sql's CREATE DATABASE has no IF NOT EXISTS
+
+
+def bootstrap_sql(database: str, owner: str, app: str, owner_password: str,
+                  app_password: str) -> tuple[list[str], str, list[str]]:
+    """PostgreSQL's bootstrap (db_bootstrap), as (statements for the superuser in database `postgres`, the CREATE
+    DATABASE the superuser runs when DATABASE_EXISTS finds no `database`, statements for the owner in
+    `database`). Each role is created if missing and its LOGIN PASSWORD re-applied on every run, so a changed
+    password in the environment rotates it. The owner owns the database and every table; the agent's role
+    `app` gets only row access, now and on every table the owner creates later. Passwords are SQL literals
+    (DDL takes no parameters); names are validated. Pure."""
+    for kind, name in (("database", database), ("owner role", owner), ("agent role", app)):
+        if not _ROLE.fullmatch(name):
+            raise ValueError(f"{kind} name {name!r} must be lowercase letters, digits and _ (starting with a letter)")
+    if owner == app or "postgres" in (owner, app):
+        raise ValueError("the owner and agent roles must differ from each other and from postgres")
+    for var, password in (("AIDW_DB_OWNER_PASSWORD", owner_password), ("AIDW_DB_PASSWORD", app_password)):
+        if not password:
+            raise ValueError(f"{var} is empty")
+    superuser = [
+        statement
+        for role, password in ((owner, owner_password), (app, app_password))
+        for statement in (
+            f"DO $$BEGIN CREATE ROLE {role}; EXCEPTION WHEN duplicate_object THEN NULL; END$$",
+            f"ALTER ROLE {role} WITH LOGIN PASSWORD {conn.pg_literal(password)}",
+        )
+    ]
+    create_database = f"CREATE DATABASE {database} OWNER {owner}"
+    owner_statements = [
+        "CREATE EXTENSION IF NOT EXISTS citext",
+        "CREATE SCHEMA IF NOT EXISTS dbo",
+        f"GRANT USAGE ON SCHEMA dbo, public TO {app}",
+        f"ALTER DEFAULT PRIVILEGES IN SCHEMA dbo, public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {app}",
+        f"ALTER DEFAULT PRIVILEGES IN SCHEMA dbo, public GRANT USAGE, SELECT ON SEQUENCES TO {app}",
+        f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA dbo, public TO {app}",
+    ]
+    return superuser, create_database, owner_statements
 
 
 def try_lock_sql(shared: bool) -> str:
@@ -173,6 +222,27 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
         assert unlock_sql(shared=False) == "SELECT pg_advisory_unlock(%s)"
         key = lock_key("aidw-agent-running")
         assert isinstance(key, int) and 0 < key < 2**63, key
+        assert migrations_dir() == MIGRATIONS / "postgres" and (migrations_dir() / "0001_baseline.sql").is_file()
+    with patch.dict(os.environ, {"AIDW_DB_ENGINE": "mssql"}):
+        assert (migrations_dir() / "0001_create_sessions.sql").is_file(), migrations_dir()
+    # The bootstrap's exact SQL (db_bootstrap's self-check covers the quoting and the refused names).
+    superuser, create_database, owner_statements = bootstrap_sql("ratifyr", "ratifyr_owner", "ratifyr_app", "o",
+                                                                 "a\\b")
+    assert superuser == [
+        "DO $$BEGIN CREATE ROLE ratifyr_owner; EXCEPTION WHEN duplicate_object THEN NULL; END$$",
+        "ALTER ROLE ratifyr_owner WITH LOGIN PASSWORD 'o'",
+        "DO $$BEGIN CREATE ROLE ratifyr_app; EXCEPTION WHEN duplicate_object THEN NULL; END$$",
+        "ALTER ROLE ratifyr_app WITH LOGIN PASSWORD  E'a\\\\b'",
+    ], superuser
+    assert create_database == "CREATE DATABASE ratifyr OWNER ratifyr_owner"
+    assert owner_statements == [
+        "CREATE EXTENSION IF NOT EXISTS citext",
+        "CREATE SCHEMA IF NOT EXISTS dbo",
+        "GRANT USAGE ON SCHEMA dbo, public TO ratifyr_app",
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA dbo, public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ratifyr_app",
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA dbo, public GRANT USAGE, SELECT ON SEQUENCES TO ratifyr_app",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA dbo, public TO ratifyr_app",
+    ], owner_statements
     print("db.dialect self-check: ok")
 
 

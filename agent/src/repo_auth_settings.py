@@ -1019,16 +1019,18 @@ def _demo_mode_contracts(_db: Any, _raises: Any, asyncio: Any, off: Any, patch: 
         asyncio.run(append_history("o", "r", changed_by="ada", section="access_loosening",
                                    before=None, after={"acked_keys": [["ui", "GET", "/admin"]]}, loosening=True))
     assert fake.calls[0][1][3] == "access_loosening", fake.calls
-    from .db_migrate import MIGRATIONS_DIR
-
-    migration = (MIGRATIONS_DIR / "0030_repo_zap_filters.sql").read_text(encoding="utf-8")
+    mssql = dialect.MIGRATIONS / "mssql"
+    migration = (mssql / "0030_repo_zap_filters.sql").read_text(encoding="utf-8")
     checked = migration.split("ADD CONSTRAINT CK_repo_auth_settings_history_section", 1)[1]
     assert tuple(re.findall(r"'([^']*)'", checked)) == HISTORY_SECTIONS, checked
     assert migration.startswith("-- aidw:pre-deploy\n") and "ADD zap_filters" in migration
-    seq_column = (MIGRATIONS_DIR / "0036_repo_auth_detected_seq.sql").read_text(encoding="utf-8")
+    baseline = (dialect.MIGRATIONS / "postgres" / "0001_baseline.sql").read_text(encoding="utf-8")
+    checked = baseline.split("CONSTRAINT CK_repo_auth_settings_history_section", 1)[1].split(")),", 1)[0]
+    assert tuple(re.findall(r"'([^']*)'", checked)) == HISTORY_SECTIONS, checked
+    seq_column = (mssql / "0036_repo_auth_detected_seq.sql").read_text(encoding="utf-8")
     assert seq_column.startswith("-- aidw:pre-deploy\n") and "ADD detected_auth_seq INT NULL" in seq_column
     # 0037 re-runs 0036's very backfill after the swap (the old agent's writes in between left the seq stale).
-    resync = (MIGRATIONS_DIR / "0037_repo_auth_detected_seq_resync.sql").read_text(encoding="utf-8")
+    resync = (mssql / "0037_repo_auth_detected_seq_resync.sql").read_text(encoding="utf-8")
     assert not resync.startswith("-- aidw:pre-deploy"), "0037 must wait for the post-deploy run"
     assert resync[resync.index("EXEC("):] == seq_column[seq_column.index("EXEC("):], "0036's backfill, unchanged"
 

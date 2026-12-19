@@ -2,7 +2,12 @@
 is (`engine()`, AIDW_DB_ENGINE). Used by db/pool.py, db_migrate.py, db_bootstrap.py, session_store.py
 and health_report_store.py so none of them reinvents the auth-mode branch.
 
-Three modes, chosen by AIDW_SQL_AUTH (when unset: `azure-token` if AZURE_SQL_SERVER is set, else
+PostgreSQL (`pg_conninfo`): AIDW_DB_HOST, AIDW_DB_PORT, AIDW_DB_NAME and AIDW_DB_SSLMODE, as one of three
+roles: the agent's (AIDW_DB_USER / AIDW_DB_PASSWORD), the schema owner's for migrate and bootstrap
+(AIDW_DB_OWNER_USER / AIDW_DB_OWNER_PASSWORD), or the image's superuser `postgres` (POSTGRES_PASSWORD) for
+bootstrap alone.
+
+SQL Server: three modes, chosen by AIDW_SQL_AUTH (when unset: `azure-token` if AZURE_SQL_SERVER is set, else
 `sql-login` if AIDW_SQL_USER is set, else `windows` -- exactly what existing deployments infer today):
 
 - `windows`: Windows Trusted_Connection to AIDW_SQL_LOCAL_SERVER / AIDW_SQL_LOCAL_DATABASE (local
@@ -26,7 +31,10 @@ import os
 import struct
 from typing import Literal
 
+import psycopg
 import pyodbc
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
 _DRIVER = "{ODBC Driver 18 for SQL Server}"
 _SQL_COPT_SS_ACCESS_TOKEN = 1256
@@ -41,6 +49,38 @@ def engine() -> Literal["mssql", "postgres"]:
     if value == "postgres":
         return "postgres"
     raise ValueError(f"AIDW_DB_ENGINE={value!r}: expected mssql or postgres")
+
+
+def pg_names() -> tuple[str, str, str]:
+    """PostgreSQL's (database, owner role, agent role): AIDW_DB_NAME, AIDW_DB_OWNER_USER and AIDW_DB_USER, or their
+    defaults ratifyr, ratifyr_owner and ratifyr_app."""
+    return (os.environ.get("AIDW_DB_NAME") or "ratifyr", os.environ.get("AIDW_DB_OWNER_USER") or "ratifyr_owner",
+            os.environ.get("AIDW_DB_USER") or "ratifyr_app")
+
+
+def pg_conninfo(*, as_owner: bool = False, superuser: bool = False, dbname: str | None = None) -> str:
+    """The libpq connection string for the agent's role; the schema owner's with `as_owner`; the superuser
+    `postgres` with `superuser`. `dbname` replaces AIDW_DB_NAME. RuntimeError when that role's password is unset."""
+    database, owner, app = pg_names()
+    user, var = ("postgres", "POSTGRES_PASSWORD") if superuser else (
+        (owner, "AIDW_DB_OWNER_PASSWORD") if as_owner else (app, "AIDW_DB_PASSWORD"))
+    if not os.environ.get(var):
+        raise RuntimeError(f"{var} is not set (AIDW_DB_ENGINE=postgres)")
+    return make_conninfo(host=os.environ.get("AIDW_DB_HOST") or "postgres", port=os.environ.get("AIDW_DB_PORT") or "5432",
+                         dbname=dbname or database, user=user, password=os.environ[var],
+                         sslmode=os.environ.get("AIDW_DB_SSLMODE") or "prefer")
+
+
+def connect_postgres_superuser(*, timeout: int) -> psycopg.Connection:
+    """An autocommit connection as superuser `postgres` to its maintenance database `postgres`, with a
+    `timeout`-second connect timeout (db_bootstrap creates the roles and the database there)."""
+    return psycopg.connect(pg_conninfo(superuser=True, dbname="postgres"), autocommit=True, connect_timeout=timeout)
+
+
+def pg_literal(value: str) -> str:
+    """`value` as a PostgreSQL string literal, quoted by psycopg: DDL such as ALTER ROLE ... PASSWORD takes no
+    parameters."""
+    return sql.Literal(value).as_string()
 
 
 def _odbc_value(value: str) -> str:
@@ -200,7 +240,36 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
             raise AssertionError("an unknown engine must be refused")
         except ValueError as exc:
             assert "postgres" in str(exc)
+    _demo_postgres()
     print("db.conn self-check: ok")
+
+
+def _demo_postgres() -> None:  # pragma: no cover -- part of _demo (offline)
+    """pg_conninfo's defaults and its three roles, a missing password refused, and pg_literal's quoting."""
+    from unittest.mock import patch
+
+    from psycopg.conninfo import conninfo_to_dict
+
+    names = ("AIDW_DB_HOST", "AIDW_DB_PORT", "AIDW_DB_NAME", "AIDW_DB_USER", "AIDW_DB_SSLMODE", "AIDW_DB_OWNER_USER")
+    blank = {k: "" for k in names}
+    with patch.dict(os.environ, {**blank, "AIDW_DB_PASSWORD": "a p'w", "AIDW_DB_OWNER_PASSWORD": "o",
+                                 "POSTGRES_PASSWORD": "s"}):
+        assert conninfo_to_dict(pg_conninfo()) == {"host": "postgres", "port": "5432", "dbname": "ratifyr",
+                                                   "user": "ratifyr_app", "password": "a p'w", "sslmode": "prefer"}
+        assert conninfo_to_dict(pg_conninfo(as_owner=True))["user"] == "ratifyr_owner"
+        su = conninfo_to_dict(pg_conninfo(superuser=True, dbname="postgres"))
+        assert (su["user"], su["dbname"]) == ("postgres", "postgres"), su
+    with patch.dict(os.environ, {**blank, "AIDW_DB_HOST": "db", "AIDW_DB_PORT": "6543", "AIDW_DB_NAME": "x",
+                                 "AIDW_DB_USER": "agent", "AIDW_DB_PASSWORD": "p", "AIDW_DB_SSLMODE": "require"}):
+        assert conninfo_to_dict(pg_conninfo()) == {"host": "db", "port": "6543", "dbname": "x", "user": "agent",
+                                                   "password": "p", "sslmode": "require"}
+    with patch.dict(os.environ, {**blank, "AIDW_DB_PASSWORD": "p", "AIDW_DB_OWNER_PASSWORD": ""}):
+        try:
+            pg_conninfo(as_owner=True)
+            raise AssertionError("an unset owner password must be refused")
+        except RuntimeError as exc:
+            assert "AIDW_DB_OWNER_PASSWORD" in str(exc)
+    assert pg_literal("it's;x") == "'it''s;x'" and pg_literal("a\\b") == " E'a\\\\b'"
 
 
 if __name__ == "__main__":

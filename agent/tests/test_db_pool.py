@@ -133,8 +133,9 @@ def test_acquire_closes_the_connection_when_commit_fails(table: str) -> None:
                 await tx.execute("INSERT INTO dbo.pool_test (k, v) VALUES (%s, %s)", "cf1", "a")
                 connection = tx._conn
                 connection.commit = lost_commit
-        aio_pool = await pool._shared_pool()
-        assert connection.closed and connection not in aio_pool._free and connection not in aio_pool._used
+        shared = await pool._shared_pool()  # its idle (and, for aioodbc, busy) connections
+        held = list(shared._pool) if db.engine() == "postgres" else [*shared._free, *shared._used]
+        assert connection.closed and connection not in held
         assert await _leftover_rows(table, "cf1") == 0
     _run(case)
 
@@ -241,3 +242,31 @@ def test_probe_connects_and_raises_when_unreachable(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("AIDW_DB_PORT", "1")
     with pytest.raises(Exception):  # noqa: B017 -- the driver's own connection error
         pool.probe(2)
+
+
+def test_driver_errors_are_the_engines_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    """main.py's 503 handler catches pool.Error and pool.CONNECTIVITY_ERRORS: they are the engine's own driver
+    classes, a failed statement raises a pool.Error, and an unreachable server a CONNECTIVITY_ERRORS member."""
+    driver = {"mssql": "pyodbc", "postgres": "psycopg"}[db.engine()]
+    assert {cls.__module__ for cls in (pool.Error, *pool.CONNECTIVITY_ERRORS)} == {driver}
+    with pytest.raises(pool.Error):
+        _run(lambda: pool.fetch_val("SELECT n FROM dbo.no_such_table"))
+    monkeypatch.setenv("AIDW_SQL_SERVER", "127.0.0.1,1")
+    monkeypatch.setenv("AIDW_DB_HOST", "127.0.0.1")
+    monkeypatch.setenv("AIDW_DB_PORT", "1")
+    with pytest.raises(pool.CONNECTIVITY_ERRORS):
+        pool.probe(2)
+
+
+@pytest.mark.parametrize("as_role", ["owner", "superuser"])
+def test_app_role_cannot_own(monkeypatch: pytest.MonkeyPatch, as_role: str) -> None:
+    """E11: the agent refuses to boot (pool creation raises) as a role that owns the tables or is a superuser, so a
+    SQL injection through the agent cannot change the schema. PostgreSQL only: SQL Server's agent login owns it."""
+    if db.engine() != "postgres":
+        pytest.skip("PostgreSQL only")
+    user, password = {"owner": (os.environ.get("AIDW_DB_OWNER_USER") or "ratifyr_owner", "AIDW_DB_OWNER_PASSWORD"),
+                      "superuser": ("postgres", "POSTGRES_PASSWORD")}[as_role]
+    monkeypatch.setenv("AIDW_DB_USER", user)
+    monkeypatch.setenv("AIDW_DB_PASSWORD", os.environ[password])
+    with pytest.raises(RuntimeError, match="the agent connects as its own role"):
+        _run(lambda: pool.fetch_val("SELECT 1"))

@@ -35,7 +35,7 @@ from src import (
     org_settings, repo_auth_settings, repo_design_settings, repo_scan_policy, repo_test_config, repo_test_users,
     run_event_store, runtime_settings, seats, secret_store, session_store, verify_check_store,
 )
-from src.db import pool
+from src.db import dialect, pool
 from src.run_events import RunEvent, RunEventType
 
 pytestmark = [
@@ -711,6 +711,8 @@ def test_posture_decision_with_a_stale_seq_writes_nothing(run):
     run(case())
 
 
+@pytest.mark.skipif(os.environ.get("AIDW_DB_ENGINE") == "postgres",
+                    reason="a SQL Server migration: the PostgreSQL baseline starts with the column, nothing to resync")
 def test_seq_resync_migration_matches_the_json(run):
     """Migration 0037 (0036's backfill again, after the swap) sets detected_auth_seq to the JSON's integer seq, else
     NULL. SQL, because the module never writes a seq that disagrees with its JSON: the case seeds what the old
@@ -724,7 +726,7 @@ def test_seq_resync_migration_matches_the_json(run):
         "noseq": ('{"status": "x"}', 5, None),  # JSON without a seq
         "notjson": ("not json", None, None),    # text that isn't JSON
     }
-    resync = (AGENT / "db" / "migrations" / "0037_repo_auth_detected_seq_resync.sql").read_text(encoding="utf-8")
+    resync = (dialect.MIGRATIONS / "mssql" / "0037_repo_auth_detected_seq_resync.sql").read_text(encoding="utf-8")
 
     async def case():
         """Seed, run the file, read the column back; always delete the seeded rows."""
