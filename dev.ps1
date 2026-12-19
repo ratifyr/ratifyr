@@ -106,6 +106,53 @@ foreach ($port in 8123, 3000) {
     }
 }
 
+# The sessions database: a PostgreSQL container (ratifyr-dev-postgres, its data in the ratifyr-dev-pgdata volume)
+# on 127.0.0.1, from the image docker-compose.yml pins (Renovate bumps it there; a new pin recreates the container
+# on the same volume). The values the agent needs are added to .env once, when missing: AIDW_DB_HOST and three
+# random passwords, never printed. db_bootstrap then creates the roles and the database if missing and applies
+# every pending migration: no agent runs at this point, and the agent never migrates by itself.
+function Get-DevSetting([string]$Name) {
+    $value = [Environment]::GetEnvironmentVariable($Name)
+    if ($value) { return $value }
+    $line = Get-Content .env -ErrorAction SilentlyContinue | Where-Object { $_ -match "^\s*$Name\s*=" } | Select-Object -Last 1
+    if ($line) { return ($line -replace "^\s*$Name\s*=\s*", "").Trim().Trim('"', "'") }
+}
+$added = [ordered]@{}
+if (-not (Get-DevSetting AIDW_DB_HOST)) { $added.AIDW_DB_HOST = "localhost" }
+foreach ($name in "POSTGRES_PASSWORD", "AIDW_DB_OWNER_PASSWORD", "AIDW_DB_PASSWORD") {
+    if (-not (Get-DevSetting $name)) {
+        $bytes = New-Object byte[] 24
+        [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+        $added[$name] = -join ($bytes | ForEach-Object { $_.ToString("x2") })
+    }
+}
+if ($added.Count) {
+    $text = -join ($added.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)`n" })
+    $raw = Get-Content -Raw .env -ErrorAction SilentlyContinue
+    if ($raw -and -not $raw.EndsWith("`n")) { $text = "`n$text" }
+    Add-Content .env -Value $text -NoNewline
+    Write-Host "added $($added.Keys -join ', ') to .env for the local database"
+}
+$pgImage = (Select-String -Path docker-compose.yml -Pattern '^\s*image:\s*(postgres:\S+)').Matches[0].Groups[1].Value
+$pgPort = Get-DevSetting AIDW_DB_PORT
+if (-not $pgPort) { $pgPort = "5432" }
+$pgCurrent = docker container inspect ratifyr-dev-postgres --format '{{.Config.Image}}' 2>$null
+if ($pgCurrent -ne $pgImage) {
+    if ($pgCurrent) { docker rm -f ratifyr-dev-postgres | Out-Null }
+    # -e with no value: docker reads the password from this process's environment, never from a command line.
+    $env:POSTGRES_PASSWORD = Get-DevSetting POSTGRES_PASSWORD
+    docker run -d --name ratifyr-dev-postgres --restart unless-stopped --shm-size 256m -p "127.0.0.1:${pgPort}:5432" `
+        -v ratifyr-dev-pgdata:/var/lib/postgresql -e POSTGRES_PASSWORD $pgImage | Out-Null
+    if ($LASTEXITCODE) { throw "starting the PostgreSQL container failed (docker run $pgImage)" }
+}
+else {
+    docker start ratifyr-dev-postgres | Out-Null
+}
+Push-Location agent
+try { uv run python -m src.db_bootstrap --apply }
+finally { Pop-Location }
+if ($LASTEXITCODE) { throw "setting up the database failed (cd agent; uv run python -m src.db_bootstrap --apply)" }
+
 # The agent's default sandbox image is the published one, pinned by digest; a dev run uses the local
 # build above instead (an unqualified name, so local_docker.py never pulls it -- Docker Hub could
 # serve anyone's image under that name). An explicit AIDW_SANDBOX_IMAGE in the shell wins.
