@@ -126,7 +126,7 @@ async def _leftover_rows(table: str, key: str) -> int:
 def test_acquire_closes_the_connection_when_commit_fails(table: str) -> None:
     """A commit that raises leaves the connection closed and out of the pool, and its write is gone."""
     async def case() -> None:
-        async def lost_commit() -> None:
+        def lost_commit() -> None:  # raises when called: aioodbc's commit() is awaited, psycopg's runs in a thread
             raise RuntimeError("commit lost")
         with pytest.raises(RuntimeError, match="commit lost"):
             async with pool.acquire() as tx:
@@ -191,6 +191,34 @@ def test_dialect_statements_run(table: str) -> None:
         new_id = await pool.fetch_val(dialect.insert_returning(table, ["k", "v"], "id"), "ret1", "x")
         assert new_id == await pool.fetch_val("SELECT id FROM dbo.pool_test WHERE k = %s", "ret1")
     _run(case)
+
+
+def test_pool_runs_on_the_default_event_loop() -> None:
+    """A round trip through the pool on asyncio.run's default loop. On Windows that is a ProactorEventLoop (the agent's
+    asyncio subprocesses need it), which psycopg's async mode refuses; the PostgreSQL backend runs psycopg's sync
+    driver in worker threads, so it works there too."""
+    async def case() -> tuple[Any, str]:
+        value = await asyncio.wait_for(pool.fetch_val("SELECT %s AS v", "round trip"), 20)
+        return value, type(asyncio.get_running_loop()).__name__
+    value, loop = _run(case)
+    assert value == "round trip"
+    if sys.platform == "win32":
+        assert loop == "ProactorEventLoop", loop
+
+
+def test_a_busy_pool_waits_for_a_connection() -> None:
+    """Four times as many concurrent transactions as the pool has connections all finish: the extra ones wait for a
+    free connection (no PoolTimeout, nothing counted as an outage), and no worker thread blocks waiting for one, so
+    the threads that commit and give connections back always run."""
+    async def hold() -> int:
+        async with pool.acquire() as tx:
+            value = await tx.fetch_val("SELECT 1")
+            await asyncio.sleep(0.2)
+            return int(value)
+
+    async def case() -> list[int]:
+        return await asyncio.wait_for(asyncio.gather(*(hold() for _ in range(4 * pool._PG_POOL_MAX))), 20)
+    assert _run(case) == [1] * 4 * pool._PG_POOL_MAX
 
 
 def test_sync_tx_commits_and_rolls_back(table: str) -> None:

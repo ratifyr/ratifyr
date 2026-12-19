@@ -1,4 +1,4 @@
-"""The app's database access: one async pool with one transaction per `acquire()`, synchronous transactions
+"""The app's database access: one pool with one async transaction per `acquire()`, synchronous transactions
 for the migration runner, bootstrap and rekey (`sync_tx`), the boot probe, and session-level locks on a
 dedicated connection (`hold_lock`). Store modules reach the database only through this module and dialect.py
 (scripts/check-db-portability.mjs).
@@ -7,8 +7,10 @@ SQL is written once for both engines: `%s` placeholders (the SQL Server backend 
 literal `%` or `?` is refused on both, so the text means the same everywhere), ANSI statements, and dialect.py for
 the rest. Rows come back as dicts with lowercase keys, and UUID values as lowercase strings.
 
-Two backends, picked by conn.engine(): SQL Server (aioodbc/pyodbc) and PostgreSQL (psycopg, psycopg_pool; str
-parameters lose any NUL character there, which PostgreSQL text cannot hold). Offline self-check:
+Two backends, picked by conn.engine(): SQL Server (aioodbc/pyodbc) and PostgreSQL (psycopg's sync driver and
+psycopg_pool.ConnectionPool; str parameters lose any NUL character there, which PostgreSQL text cannot hold).
+Both run every driver call in a worker thread, aioodbc's own model: psycopg's async mode refuses Windows' default
+Proactor event loop, which the agent's asyncio subprocesses need. Offline self-check:
 `cd agent && uv run python -m src.db.pool`; the live behaviour is pinned by tests/test_db_pool.py.
 """
 
@@ -16,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import logging
 import math
 import time
@@ -39,8 +40,9 @@ _LOCK_RETRY_SECONDS = 0.25  # hold_lock: the pause between try-locks while it wa
 _PG_POOL_MAX = 10  # aioodbc's default size; psycopg_pool's maximum would be its minimum, 4
 
 # The driver's errors, for main.py's 503 handler: Error is any database error, CONNECTIVITY_ERRORS the ones that
-# mean the server could not be reached or a pooled connection died (psycopg_pool's PoolTimeout is an
-# OperationalError). Chosen once at import: main.py loads the environment before it imports this module.
+# mean the server could not be reached or a pooled connection died. Chosen once at import: main.py loads the
+# environment before it imports this module. psycopg_pool's PoolTimeout (an OperationalError) means no connection
+# could be opened in time; a busy pool never raises it, because acquire() waits for a free connection first (_gate).
 Error: type[Exception]
 CONNECTIVITY_ERRORS: tuple[type[Exception], ...]
 if conn.engine() == "postgres":
@@ -54,7 +56,8 @@ _PRIVILEGED = ("SELECT (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE roln
                " (SELECT COUNT(*) FROM pg_tables WHERE tableowner = current_user) AS owned")
 
 T = TypeVar("T")
-_pool: Any = None  # aioodbc.Pool or psycopg_pool.AsyncConnectionPool
+_pool: Any = None  # aioodbc.Pool or psycopg_pool.ConnectionPool
+_gate: asyncio.Semaphore | None = None  # PostgreSQL: one slot per pooled connection, set and cleared with _pool
 _pool_lock = asyncio.Lock()
 
 
@@ -112,48 +115,70 @@ def _guid(raw: bytes | None) -> uuid.UUID | None:
     return None if raw is None else uuid.UUID(bytes_le=raw)
 
 
-async def _settle(work: Awaitable[T]) -> T:
-    """Awaits `work` to its end even if the task is cancelled meanwhile, then re-raises the cancellation. A pyodbc
-    call cannot be stopped once its executor thread runs it, and touching the same connection from another thread
-    before it returns can crash the driver (measured: an access violation from a cursor closed mid-statement)."""
+async def _settle(work: Awaitable[T], *, on_cancel: Callable[[], Any] | None = None,
+                  undo: Callable[[T], Any] | None = None) -> T:
+    """Awaits `work` to its end even if the task is cancelled meanwhile, then re-raises the cancellation. A driver
+    call cannot be stopped once its worker thread runs it, and touching the same connection from another thread
+    before it returns can crash the driver (measured on pyodbc: an access violation from a cursor closed
+    mid-statement). When the cancellation arrives, `on_cancel()` (thread-safe; psycopg's connection.cancel) runs in
+    another worker thread to cut the wait short; when `work` succeeded anyway, `undo(result)` runs in a worker thread
+    to its end before the cancellation goes on (a connection taken from the pool goes back). The event loop never
+    blocks."""
     inner = asyncio.ensure_future(work)
     cancelled = False
     while not inner.done():
         try:
             await asyncio.shield(inner)
         except asyncio.CancelledError:
+            if on_cancel is not None and not cancelled:
+                asyncio.get_running_loop().run_in_executor(None, _quietly, on_cancel)
             cancelled = True
         except Exception:  # noqa: BLE001 -- inner finished with its own error: inner.result() below raises it
             break
     if cancelled:
-        if not inner.cancelled():
-            inner.exception()  # retrieved: the cancellation wins
+        if not inner.cancelled() and inner.exception() is None and undo is not None:
+            await _settle(asyncio.to_thread(undo, inner.result()))
         raise asyncio.CancelledError
     return inner.result()
 
 
-async def _one(cur: Any) -> dict[str, Any] | None:
-    """fetch_one's read: the first row, or None."""
+def _quietly(call: Callable[[], Any]) -> None:
+    """call(), its failure only logged (_settle's on_cancel runs unawaited in a worker thread)."""
+    try:
+        call()
+    except Exception:  # noqa: BLE001 -- a cancel that could not be sent: the statement just runs to its end
+        logger.warning("could not cancel a running database statement", exc_info=True)
+
+
+def _result(read: str, cur: Any, fetched: Any) -> Any:
+    """A statement's result for `read` ("one", "all", "val" or "count": fetch_one, fetch_all, fetch_val, execute),
+    from its cursor and what was fetched from it. A blank or repeated column name raises ValueError for one and all
+    (_columns), whether or not a row came back."""
+    if read == "count":
+        return int(cur.rowcount)
+    if read == "val":
+        return _value(_values(fetched)[0]) if fetched else None
     names = _columns(cur.description)
-    row = await cur.fetchone()
-    return _row(names, row) if row else None
+    if read == "all":
+        return [_row(names, r) for r in fetched]
+    return _row(names, fetched) if fetched else None
 
 
-async def _all(cur: Any) -> list[dict[str, Any]]:
-    """fetch_all's read: every row."""
-    names = _columns(cur.description)
-    return [_row(names, r) for r in await cur.fetchall()]
+def _run_sync(connection: Any, args: tuple[Any, ...], read: str) -> Any:
+    """Runs one statement (_args) on its own cursor of a synchronous connection and returns its result (_result)."""
+    cur = connection.cursor()
+    try:
+        cur.execute(*args)
+        fetched = None if read == "count" else cur.fetchall() if read == "all" else cur.fetchone()
+        return _result(read, cur, fetched)
+    finally:
+        cur.close()
 
 
-async def _val(cur: Any) -> Any:
-    """fetch_val's read: the first column of the first row, or None."""
-    row = await cur.fetchone()
-    return _value(_values(row)[0]) if row else None
-
-
-async def _count(cur: Any) -> int:
-    """execute's read: the number of rows the statement changed."""
-    return int(cur.rowcount)
+def _call(method: Callable[..., Any], *args: Any) -> Awaitable[Any]:
+    """A connection or pool method as an awaitable: psycopg's (synchronous) in a worker thread, aioodbc's as the
+    coroutine it already is."""
+    return asyncio.to_thread(method, *args) if _postgres() else method(*args)
 
 
 class Tx:
@@ -162,70 +187,75 @@ class Tx:
     def __init__(self, connection: Any) -> None:
         self._conn = connection
 
-    async def _run(self, sql: str, params: tuple[Any, ...], read: Callable[[Any], Awaitable[T]]) -> T:
-        """Runs `sql` on its own cursor and returns read(cursor). The call, the cursor's close included, runs to its
-        end even if the task is cancelled (_settle), so acquire() never touches a connection that is still busy."""
+    async def _run(self, sql: str, params: tuple[Any, ...], read: str) -> Any:
+        """Runs `sql` on its own cursor and returns its result (_result). The call, the cursor's close included, runs
+        to its end even if the task is cancelled (_settle), so acquire() never touches a connection that is still
+        busy; on PostgreSQL a cancellation also cancels the statement on the server."""
         args = _args(sql, params)
+        if _postgres():
+            return await _settle(asyncio.to_thread(_run_sync, self._conn, args, read), on_cancel=self._conn.cancel)
 
-        async def call() -> T:
-            cur = self._conn.cursor()
-            if inspect.isawaitable(cur):  # aioodbc's cursor() is a coroutine, psycopg's a plain call
-                cur = await cur
+        async def call() -> Any:
+            cur = await self._conn.cursor()
             try:
                 await cur.execute(*args)
-                return await read(cur)
+                fetched = None if read == "count" else await (cur.fetchall() if read == "all" else cur.fetchone())
+                return _result(read, cur, fetched)
             finally:
                 await cur.close()
         return await _settle(call())
 
     async def fetch_one(self, sql: str, *params: Any) -> dict[str, Any] | None:
         """The first row, or None."""
-        return await self._run(sql, params, _one)
+        return await self._run(sql, params, "one")
 
     async def fetch_all(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         """Every row."""
-        return await self._run(sql, params, _all)
+        return await self._run(sql, params, "all")
 
     async def fetch_val(self, sql: str, *params: Any) -> Any:
         """The first column of the first row, or None."""
-        return await self._run(sql, params, _val)
+        return await self._run(sql, params, "val")
 
     async def execute(self, sql: str, *params: Any) -> int:
         """Runs a statement; the number of rows it changed."""
-        return await self._run(sql, params, _count)
+        return await self._run(sql, params, "count")
 
 
 async def _shared_pool() -> Any:
     """The pool, built on first use behind a double-checked lock (concurrent first callers would each build
-    one and leak all but the last). connection_kwargs() runs off the event loop: in Azure mode it fetches a
-    token over HTTP."""
-    global _pool
+    one and leak all but the last). connection_kwargs() and the PostgreSQL pool's opening run off the event loop:
+    in Azure mode the first fetches a token over HTTP. A PostgreSQL pool opened for a task cancelled meanwhile is
+    closed again (_settle's undo)."""
+    global _pool, _gate
     if _pool is None:
         async with _pool_lock:
             if _pool is None:
                 if _postgres():
-                    _pool = await _open_postgres_pool()
+                    _pool = await _settle(asyncio.to_thread(_open_postgres_pool),
+                                          undo=lambda opened: opened.close(timeout=_CLOSE_SECONDS))
+                    _gate = asyncio.Semaphore(_PG_POOL_MAX)
                 else:
                     _pool = await aioodbc.create_pool(autocommit=False, after_created=_after_created,
                                                       **(await asyncio.to_thread(conn.connection_kwargs)))
     return _pool
 
 
-async def _open_postgres_pool() -> psycopg_pool.AsyncConnectionPool[Any]:
+def _open_postgres_pool() -> psycopg_pool.ConnectionPool[Any]:
     """The PostgreSQL pool, opened, once its role is known to be neither a superuser nor a table owner (E11):
-    raises RuntimeError otherwise, so the agent refuses to boot."""
-    opened: psycopg_pool.AsyncConnectionPool[Any] = psycopg_pool.AsyncConnectionPool(
+    raises RuntimeError otherwise, so the agent refuses to boot. Synchronous: _shared_pool runs it in a thread."""
+    opened: psycopg_pool.ConnectionPool[Any] = psycopg_pool.ConnectionPool(
         conn.pg_conninfo(), kwargs={"row_factory": dict_row}, max_size=_PG_POOL_MAX, open=False)
     try:
-        await opened.open(wait=True)
-        async with opened.connection() as connection:
-            privileged, owned = _values(await (await connection.execute(_PRIVILEGED)).fetchone())
+        opened.open(wait=True)
+        with opened.connection() as connection:
+            privileged, owned = _values(connection.execute(_PRIVILEGED).fetchone())
         if privileged or owned:
             raise RuntimeError(f"AIDW_DB_USER {conn.pg_names()[2]!r} is a superuser, bypasses row security or owns "
                                f"{owned} table(s): the agent connects as its own role (ratifyr_app), which the "
                                "owner role grants rows to (db_bootstrap)")
     except BaseException:
-        await opened.close()
+        opened.close()
         raise
     return opened
 
@@ -240,24 +270,31 @@ async def _discard(connection: Any) -> None:
     transaction to the next caller (both drivers roll back on close). The close runs to its end even through a
     cancellation (_settle): a half-closed connection would go back to the pool."""
     try:
-        await _settle(connection.close())
+        await _settle(_call(connection.close))
     except Exception:  # noqa: BLE001 -- the close failed; nothing more can be done for this connection
         logger.warning("could not close a database connection after a failed transaction", exc_info=True)
 
 
 @contextlib.asynccontextmanager
 async def _checkout() -> AsyncIterator[Any]:
-    """A pooled connection, given back on exit (a closed one is dropped by either pool)."""
+    """A pooled connection, given back on exit (a closed one is dropped by either pool). On PostgreSQL a task first
+    waits, as long as it takes, for one of _gate's slots (as aioodbc's acquire() waits, with no limit and no
+    thread), so the pool's own getconn finds a connection at once: a busy pool is not an outage (no PoolTimeout),
+    and no worker thread sits blocked in getconn while the threads that would free a connection wait for one. Both
+    getconn and putconn run in worker threads to their end (_settle)."""
     pool = await _shared_pool()
     if not _postgres():
         async with pool.acquire() as connection:
             yield connection
         return
-    connection = await pool.getconn()
-    try:
-        yield connection
-    finally:
-        await pool.putconn(connection)
+    gate = _gate
+    assert gate is not None, "_shared_pool sets _gate with a PostgreSQL pool"
+    async with gate:
+        connection = await _settle(asyncio.to_thread(pool.getconn), undo=pool.putconn)
+        try:
+            yield connection
+        finally:
+            await _settle(asyncio.to_thread(pool.putconn, connection))
 
 
 @contextlib.asynccontextmanager
@@ -271,10 +308,10 @@ async def acquire() -> AsyncIterator[Tx]:
             try:
                 yield Tx(connection)
             except Exception:
-                await _settle(connection.rollback())
+                await _settle(_call(connection.rollback))
                 settled = True
                 raise
-            await _settle(connection.commit())
+            await _settle(_call(connection.commit))
             settled = True
         finally:
             if not settled:
@@ -307,15 +344,18 @@ async def execute(sql: str, *params: Any) -> int:
 
 async def reset() -> None:
     """Drops the pool after a connectivity error (main.py's 503 handler): a database restart leaves every pooled
-    connection dead and the pool never validates them, so the next caller opens a fresh one."""
-    global _pool
+    connection dead and the pool never validates them, so the next caller opens a fresh one. The pool, _gate and
+    _pool_lock belong to the event loop that used them (a contended asyncio lock binds to its loop), so the lock is
+    replaced too: a process that runs several loops one after another (the tests) resets between them."""
+    global _pool, _gate, _pool_lock
     async with _pool_lock:
-        pool, _pool = _pool, None
+        pool, _pool, _gate = _pool, None, None
+    _pool_lock = asyncio.Lock()
     if pool is None:
         return
     try:
-        if isinstance(pool, psycopg_pool.AsyncConnectionPool):
-            await pool.close(timeout=_CLOSE_SECONDS)
+        if isinstance(pool, psycopg_pool.ConnectionPool):
+            await asyncio.to_thread(pool.close, _CLOSE_SECONDS)
         else:
             pool.close()
             await asyncio.wait_for(pool.wait_closed(), timeout=_CLOSE_SECONDS)
@@ -339,33 +379,21 @@ class SyncTx:
     def __init__(self, connection: Any) -> None:
         self._conn = connection
 
-    def _cursor(self, sql: str, params: tuple[Any, ...]) -> Any:
-        """A cursor that has run `sql`."""
-        cur = self._conn.cursor()
-        cur.execute(*_args(sql, params))
-        return cur
-
     def fetch_one(self, sql: str, *params: Any) -> dict[str, Any] | None:
         """The first row, or None."""
-        cur = self._cursor(sql, params)
-        names = _columns(cur.description)
-        row = cur.fetchone()
-        return _row(names, row) if row else None
+        return _run_sync(self._conn, _args(sql, params), "one")
 
     def fetch_all(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         """Every row."""
-        cur = self._cursor(sql, params)
-        names = _columns(cur.description)
-        return [_row(names, r) for r in cur.fetchall()]
+        return _run_sync(self._conn, _args(sql, params), "all")
 
     def fetch_val(self, sql: str, *params: Any) -> Any:
         """The first column of the first row, or None."""
-        row = self._cursor(sql, params).fetchone()
-        return _value(row[0]) if row else None
+        return _run_sync(self._conn, _args(sql, params), "val")
 
     def execute(self, sql: str, *params: Any) -> int:
         """Runs a statement; the number of rows it changed."""
-        return int(self._cursor(sql, params).rowcount)
+        return _run_sync(self._conn, _args(sql, params), "count")
 
     def run_script(self, sql: str) -> None:
         """Runs a migration file's SQL as it is, with no parameters: no placeholder conversion, so its comments may
