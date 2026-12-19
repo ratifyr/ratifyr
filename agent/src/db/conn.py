@@ -21,13 +21,19 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 
+def sql_server_signal() -> bool:
+    """Whether the environment still names the SQL Server an install used before PostgreSQL (E10): any of
+    AIDW_SQL_SERVER, AIDW_SQL_USER or MSSQL_SA_PASSWORD set (compose sets AIDW_SQL_SERVER while .env holds
+    MSSQL_SA_PASSWORD). With it set, the agent stays in needs-move until the data has moved (main._await_database
+    asks the database), whatever AIDW_DB_PASSWORD says."""
+    return any(os.environ.get(name) for name in ("AIDW_SQL_SERVER", "AIDW_SQL_USER", "MSSQL_SA_PASSWORD"))
+
+
 def needs_move() -> bool:
-    """Whether the environment still describes a SQL Server install from before PostgreSQL (E10): AIDW_DB_PASSWORD
-    unset, and any of AIDW_SQL_SERVER, AIDW_SQL_USER or MSSQL_SA_PASSWORD set. The agent then explains the one-time
-    move (main.NEEDS_MOVE_TEXT) and compose's migrate applies nothing, instead of retrying a database they have no
-    settings for."""
-    return not os.environ.get("AIDW_DB_PASSWORD") and any(
-        os.environ.get(name) for name in ("AIDW_SQL_SERVER", "AIDW_SQL_USER", "MSSQL_SA_PASSWORD"))
+    """needs-move from the environment alone (E10): the SQL Server signal (sql_server_signal) with AIDW_DB_PASSWORD
+    unset, an .env from before PostgreSQL. The agent then explains the one-time move (main.NEEDS_MOVE_TEXT) without
+    connecting, and compose's migrate applies nothing, instead of retrying a database they have no settings for."""
+    return not os.environ.get("AIDW_DB_PASSWORD") and sql_server_signal()
 
 
 def pg_names() -> tuple[str, str, str]:
@@ -71,11 +77,13 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
     old = {"AIDW_DB_PASSWORD": "", "AIDW_SQL_SERVER": "", "AIDW_SQL_USER": "", "MSSQL_SA_PASSWORD": ""}
     for name in ("AIDW_SQL_SERVER", "AIDW_SQL_USER", "MSSQL_SA_PASSWORD"):
         with patch.dict(os.environ, {**old, name: "x"}):
-            assert needs_move(), name
+            assert needs_move() and sql_server_signal(), name
+        # The password set: not certain from the environment, but the signal stays (the agent asks the database).
         with patch.dict(os.environ, {**old, name: "x", "AIDW_DB_PASSWORD": "p"}):
-            assert not needs_move(), name
+            assert not needs_move() and sql_server_signal(), name
     with patch.dict(os.environ, old):
-        assert not needs_move(), "a fresh PostgreSQL install that lacks its password is not a move"
+        assert not needs_move() and not sql_server_signal(), \
+            "a fresh PostgreSQL install that lacks its password is not a move"
     _demo_postgres()
     print("db.conn self-check: ok")
 

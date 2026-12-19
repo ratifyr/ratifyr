@@ -332,15 +332,34 @@ def test_new_rows_get_fresh_ids(moved):
     assert run(repo_auth_settings.set_detected_auth(s.owner.lower(), s.repo, {"seq": 2}, expected_seq=1))
 
 
+def test_the_agents_needs_move_check_sees_the_moved_rows(moved):
+    """E10: the read main.py's agent makes while the environment names SQL Server (TARGET_HOLDS_ROWS, as the agent's
+    role through the common pool) finds no row in a new database at the baseline, which keeps the agent in
+    needs-move, and finds the moved rows, which start it."""
+    def holds_rows() -> bool:
+        """TARGET_HOLDS_ROWS on AIDW_DB_NAME through a pool of its own (the pool is cached per database)."""
+        async def read() -> bool:
+            try:
+                return await pool.fetch_val(move_from_sqlserver.TARGET_HOLDS_ROWS)
+            finally:
+                await pool.reset()
+        return moved.loop.run(read())
+
+    assert holds_rows() is True, "the moved target"
+    with _scratch_target():
+        assert holds_rows() is False, "a new target at the baseline"
+
+
 def test_a_second_move_into_a_filled_target_is_refused(moved):
-    """run() refuses a target that holds rows, and writes nothing."""
+    """run() refuses a target that holds rows, names how to start over, and writes nothing."""
     counts = _target_counts()
     source = move_from_sqlserver.connect(timeout=10)
     try:
-        with pytest.raises(move_from_sqlserver.MoveRefused, match="not empty"):
+        with pytest.raises(move_from_sqlserver.MoveRefused, match="not empty") as refused:
             move_from_sqlserver.run(source_conn=source, target_conninfo=conn.pg_conninfo(as_owner=True))
     finally:
         source.close()
+    assert "docker volume rm" in str(refused.value) and "_postgres-data" in str(refused.value), refused.value
     assert _target_counts() == counts
 
 

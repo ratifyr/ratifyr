@@ -7,8 +7,9 @@
 # release (FROM_SRC: its docker-compose.yml, telemetry-optouts.env, .env.selfhost.example and
 # scripts/selfhost-init.sh). It installs FROM and stores a session, the org credential, a sealed repo secret
 # and a setting; stops it; starts this checkout's compose with the old .env (the agent must report
-# "needs-move"); runs selfhost-init and the move, which must leave every SQL Server table as it was; starts the
-# new stack and reads everything back; then rolls back to FROM's compose file and digests and reads it there.
+# "needs-move"); runs selfhost-init and starts the stack before the move (still "needs-move", nothing written);
+# runs the move, which must leave every SQL Server table as it was; starts the new stack and reads everything back;
+# then rolls back to FROM's compose file and digests and reads it there.
 #
 #   FROM_SRC=/path/to/last-sql-server-release \
 #   FROM_FRONTEND=ghcr.io/ratifyr/ratifyr-frontend:<that tag> FROM_AGENT=ghcr.io/ratifyr/ratifyr-agent:<that tag> \
@@ -177,15 +178,21 @@ except urllib.error.HTTPError as exc:
   { echo "FAIL: /sessions did not answer 503 with the move steps" >&2; exit 1; }
 echo "ok: /sessions answers 503 with the move steps"
 
-# 4. selfhost-init adds the PostgreSQL passwords; the move copies the data across.
+# 4. selfhost-init adds the PostgreSQL passwords. Starting the stack now, before the move (the likeliest mistake,
+#    which selfhost-init warns about), changes nothing: the agent reaches PostgreSQL, finds no moved row, stays in
+#    needs-move and writes nothing, so the move below still finds an empty database.
 sh "$dir/scripts/selfhost-init.sh"
+dc up -d
+wait_for needs-move "$TO_AGENT with the PostgreSQL passwords, before the move"
+# 5. The move copies the data across; the waiting agent starts once it is there (step 6).
 dc --profile move run --rm move | tee "$dir/move.log"
 grep -q '^moved ' "$dir/move.log" || { echo "FAIL: the move did not report its counts" >&2; exit 1; }
 [ "$(mssql_fingerprint)" = "$fingerprint" ] || { echo "FAIL: the move changed the SQL Server data" >&2; exit 1; }
 echo "ok: the move left the SQL Server data unchanged"
 dc --profile move stop mssql
 
-# 5. The new stack on PostgreSQL reads everything back, and takes new data.
+# 6. The new stack on PostgreSQL reads everything back, and takes new data. The agent started in step 4 is not
+#    recreated (its settings did not change): it starts by itself once it reads the moved rows.
 dc up -d
 wait_for ready "$TO_AGENT on PostgreSQL"
 read_back "$TO_AGENT on PostgreSQL"
@@ -197,7 +204,7 @@ assert asyncio.run(session_store.get_session(sid))["title"] == "after the move"'
   { echo "FAIL: no new session on PostgreSQL" >&2; exit 1; }
 echo "ok: a new session on PostgreSQL"
 
-# 6. Roll back: FROM's compose file and digests. The move never wrote SQL Server (E10).
+# 7. Roll back: FROM's compose file and digests. The move never wrote SQL Server (E10).
 dc --profile move down
 cp -R "$dir/from/docker-compose.yml" "$dir/from/telemetry-optouts.env" "$dir/"
 cp "$dir/from/scripts/selfhost-init.sh" "$dir/scripts/"

@@ -29,7 +29,7 @@ from fastapi.responses import JSONResponse
 logging.basicConfig(level=logging.INFO)
 
 from src import agent_api_guard, checkpoint, cli_agent_exec, config, config_secrets, run_activity, runtime_settings
-from src import scratch, template_loader, templates_check
+from src import move_from_sqlserver, scratch, template_loader, templates_check
 from src.db import conn as db_conn
 from src.db import pool
 from src.graph import graph
@@ -63,40 +63,60 @@ _DB_UNAVAILABLE_DETAIL = "The database is not reachable right now; the agent rec
 _READINESS_EXEMPT = frozenset({("GET", "/healthz"), ("GET", "/openapi.json"), ("POST", "/admin/shutdown")})
 _RUNNING_LOCK_CHECK_SECONDS = 30  # how soon a running lock lost to a database restart is taken again
 _CHECKPOINT_MAINTENANCE_FIRST_SECONDS = 600  # the first checkpoint maintenance round, after a boot's busiest minutes
-# E10: the environment still describes a SQL Server install (db_conn.needs_move). Exiting would only make compose
-# restart the agent in a loop, so it stays up: /healthz says "needs-move" and every other route answers this.
+# E10: the environment still names SQL Server (db_conn.sql_server_signal) and the data has not moved yet: no
+# PostgreSQL password (db_conn.needs_move), or no row in any moved table (_await_database asks). Exiting would only
+# make compose restart the agent in a loop, so it stays up and writes nothing: /healthz says "needs-move" and every
+# other route answers this.
 NEEDS_MOVE_TEXT = (
-    "ratifyr now stores its data in PostgreSQL, and this agent's settings still describe SQL Server only: the data "
-    "has to be moved once. Follow SELF_HOSTING.md, \"Upgrade\": back up; upgrade to the last SQL Server release "
-    "first if you have not (with the agent stopped); then `sh scripts/selfhost-init.sh` (it adds the PostgreSQL "
-    "passwords to .env), `docker compose --profile move run --rm move`, and `docker compose up -d`."
+    "ratifyr now stores its data in PostgreSQL, and this install's data is still in SQL Server: it has to be moved "
+    "once, and until then the agent serves nothing and writes nothing. Follow SELF_HOSTING.md, \"Upgrade\": back "
+    "up; upgrade to the last SQL Server release first if you have not (with the agent stopped); then "
+    "`sh scripts/selfhost-init.sh` (it adds the PostgreSQL passwords to .env), "
+    "`docker compose --profile move run --rm move`, and `docker compose up -d`. The agent starts once the moved data "
+    "is there. After the move, once you no longer need to roll back, delete the SQL Server lines "
+    "(MSSQL_SA_PASSWORD, AIDW_SQL_PASSWORD, ACCEPT_EULA) from .env and run `docker compose up -d`: an install that "
+    "moved no rows waits here until you do."
 )
 _db_ready = False
-_needs_move = False  # set by the lifespan from db_conn.needs_move(); the routes then answer NEEDS_MOVE_TEXT
+_needs_move = False  # set by the lifespan (db_conn.needs_move) and _await_database; the routes then answer NEEDS_MOVE_TEXT
 
 
 async def _await_database() -> None:
-    """The startup work that needs the database, retried until it succeeds: the probe, the running
-    lock a config-key rotation checks (config_secrets.rekey; a rekey in progress makes it raise, so
-    the agent waits it out instead of refusing to boot), the durable checkpointer (src/checkpoint.py:
-    on PostgreSQL it raises until its tables are reachable, and no graph runs before it is attached,
-    since every graph route is a 503 until this ends) and the orphaned health-report reaper. The
-    reaper still runs before any request that could create a job -- those are 503 until this ends."""
-    global _db_ready
+    """The startup work that needs the database, retried until it succeeds: the probe; while the
+    environment still names SQL Server (db_conn.sql_server_signal), the needs-move check (E10: one
+    read of the moved tables, move_from_sqlserver.TARGET_HOLDS_ROWS -- with none holding a row the
+    agent stays in needs-move, writes nothing and reads again every _DB_RETRY_MAX_SECONDS, so it
+    starts once the move has committed); the running lock a config-key rotation checks
+    (config_secrets.rekey; a rekey in progress makes it raise, so the agent waits it out instead of
+    refusing to boot), the durable checkpointer (src/checkpoint.py: it raises until its tables are
+    reachable, and no graph runs before it is attached, since every graph route is a 503 until this
+    ends) and the orphaned health-report reaper. The reaper still runs before any request that could
+    create a job -- those are 503 until this ends."""
+    global _db_ready, _needs_move
+    log = logging.getLogger("app")
     delay = 1.0
     while True:
         try:
             await asyncio.to_thread(pool.probe, _DB_PROBE_LOGIN_TIMEOUT_SECONDS)
+            if db_conn.sql_server_signal() and not await pool.fetch_val(move_from_sqlserver.TARGET_HOLDS_ROWS):
+                if not _needs_move:
+                    _needs_move = True
+                    log.error(NEEDS_MOVE_TEXT)
+                await asyncio.sleep(_DB_RETRY_MAX_SECONDS)
+                continue
+            if _needs_move:
+                _needs_move = False
+                log.info("the moved data is there: starting")
             await asyncio.to_thread(config_secrets.hold_running_lock)
             await checkpoint.attach_checkpointer(graph)
             await reap_orphaned_jobs()
         except Exception as exc:  # noqa: BLE001 -- any failure here means "not ready yet"
-            logging.getLogger("app").warning("database not ready (%s: %s); retrying in %.0fs", type(exc).__name__, exc, delay)
+            log.warning("database not ready (%s: %s); retrying in %.0fs", type(exc).__name__, exc, delay)
             await asyncio.sleep(delay)
             delay = min(delay * 2, _DB_RETRY_MAX_SECONDS)
             continue
         _db_ready = True
-        logging.getLogger("app").info("database ready")
+        log.info("database ready")
         return
 
 
@@ -166,8 +186,9 @@ def _require_templates() -> None:
 async def _lifespan(_app: FastAPI):
     """The app's lifespan: checks the templates checkout, starts the background database, running-lock
     and checkpoint-maintenance tasks, and on shutdown cancels graph runs, stops their sandbox CLI turns,
-    drains scheduled container teardowns and closes the checkpointer. While the data waits for its move from
-    SQL Server (db_conn.needs_move) it starts nothing that needs the database and logs NEEDS_MOVE_TEXT once."""
+    drains scheduled container teardowns and closes the checkpointer. While the environment alone says the data
+    waits for its move from SQL Server (db_conn.needs_move: no PostgreSQL password) it starts nothing that needs
+    the database and logs NEEDS_MOVE_TEXT once; with the password set, _await_database asks the database."""
     global _needs_move
     _require_templates()
     _needs_move = db_conn.needs_move()
@@ -881,7 +902,10 @@ def _demo_db_boot() -> None:
         """Stand-in for asyncio.sleep that records the requested delay without waiting."""
         sleeps.append(seconds)
 
-    with patch.object(module, "_db_ready", False), patch.object(pool, "probe", _flaky_probe), \
+    no_signal = {"AIDW_SQL_SERVER": "", "AIDW_SQL_USER": "", "MSSQL_SA_PASSWORD": ""}
+    with patch.dict(os.environ, no_signal), patch.object(module, "_db_ready", False), \
+            patch.object(pool, "probe", _flaky_probe), \
+            patch.object(pool, "fetch_val", AsyncMock(side_effect=lambda sql: calls.append("check") or True)), \
             patch.object(config_secrets, "hold_running_lock", lambda: calls.append("lock")), \
             patch.object(checkpoint, "attach_checkpointer", AsyncMock(side_effect=lambda g: calls.append("attach"))), \
             patch.object(module, "reap_orphaned_jobs", AsyncMock(side_effect=lambda: calls.append("reap"))), \
@@ -890,6 +914,47 @@ def _demo_db_boot() -> None:
         assert module._db_ready is True
     assert calls == ["probe", "probe", "probe", "lock", "attach", "reap"], calls
     assert sleeps == [1.0, 2.0], "exponential backoff"
+    # E10 with the PostgreSQL password set: while the environment still names SQL Server, the agent reads whether a
+    # moved table holds a row. With none, it is in needs-move (logged once), writes nothing -- no running lock, no
+    # saver, no reaper -- and reads again after _DB_RETRY_MAX_SECONDS; once the move has committed it starts. With
+    # rows from the start (moved earlier, the SQL Server lines still in .env) it starts at once.
+    from unittest.mock import call
+
+    answers: list[bool] = []
+    states: list[str] = []
+
+    async def _holds_rows(sql: str) -> bool:
+        """pool.fetch_val's stand-in for the needs-move read: the next of `answers`."""
+        assert sql == move_from_sqlserver.TARGET_HOLDS_ROWS, sql
+        calls.append("check")
+        return answers.pop(0)
+
+    async def _wait(seconds: float) -> None:
+        """asyncio.sleep's stand-in: records the delay and what /healthz says meanwhile."""
+        sleeps.append(seconds)
+        states.append((await healthz())["database"])
+
+    signal = {**no_signal, "AIDW_SQL_SERVER": "mssql", "AIDW_DB_PASSWORD": "p"}
+    for rows, expected in (([False, False, True], ["probe", "check"] * 3 + ["lock", "attach", "reap"]),
+                           ([True], ["probe", "check", "lock", "attach", "reap"])):
+        for log in (calls, sleeps, states):
+            log.clear()
+        answers[:] = rows
+        with patch.dict(os.environ, signal), patch.object(module, "_db_ready", False), \
+                patch.object(module, "_needs_move", False), \
+                patch.object(pool, "probe", lambda timeout: calls.append("probe")), \
+                patch.object(pool, "fetch_val", _holds_rows), \
+                patch.object(config_secrets, "hold_running_lock", lambda: calls.append("lock")), \
+                patch.object(checkpoint, "attach_checkpointer", AsyncMock(side_effect=lambda g: calls.append("attach"))), \
+                patch.object(module, "reap_orphaned_jobs", AsyncMock(side_effect=lambda: calls.append("reap"))), \
+                patch.object(module.asyncio, "sleep", _wait), \
+                patch.object(logging.getLogger("app"), "error") as logged:
+            asyncio.run(_await_database())
+            assert module._db_ready and not module._needs_move
+        waits = rows.count(False)
+        assert calls == expected, calls
+        assert sleeps == [_DB_RETRY_MAX_SECONDS] * waits and states == ["needs-move"] * waits, (sleeps, states)
+        assert logged.call_args_list == [call(NEEDS_MOVE_TEXT)] * min(waits, 1), logged.call_args_list
     # PostgreSQL's checkpoint maintenance: the first round after _CHECKPOINT_MAINTENANCE_FIRST_SECONDS, then every
     # AIDW_CHECKPOINT_MAINTENANCE_HOURS, each reading its settings then; a failed prune is logged and the sweep still
     # runs.

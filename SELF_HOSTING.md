@@ -175,8 +175,11 @@ additive migrations and logs which ones wait; stop the agent and run `docker com
 ### From a SQL Server release
 
 Earlier releases stored their data in SQL Server; this one stores it in PostgreSQL. The data moves
-across once, with the `move` profile. Until it has, the new agent stays up but serves nothing:
-`/healthz` reports `"database": "needs-move"` and every other request answers with these steps.
+across once, with the `move` profile. Until it has, the new agent stays up but serves nothing and
+writes nothing: `/healthz` reports `"database": "needs-move"` and every other request answers with
+these steps. While `.env` still holds `MSSQL_SA_PASSWORD`, the agent waits like this until the
+PostgreSQL database holds the moved rows, so a stack started too early does no harm: run the move,
+and the agent starts once the data is there.
 
 1. **Upgrade to the last SQL Server release first**, the usual way above, with the agent stopped
    (`docker compose stop agent`, then `docker compose up -d`). Its last migration,
@@ -199,14 +202,18 @@ across once, with the `move` profile. Until it has, the new agent stays up but s
 
    `run` starts SQL Server on the old volume and PostgreSQL, `migrate` creates the empty database,
    and the move copies every table in one transaction, then compares the row counts. It only reads
-   SQL Server. It refuses a PostgreSQL database that already holds rows, and a failed move leaves
-   it empty, so you can fix the cause and run it again. Stored secrets open with the same
-   `AIDW_CONFIG_SECRET_KEY`.
+   SQL Server. It refuses a PostgreSQL database that already holds rows, and says how to start over;
+   a failed move leaves it empty, so you can fix the cause and run it again. Stored secrets open
+   with the same `AIDW_CONFIG_SECRET_KEY`.
 6. Sign in and check your sessions and settings. A session from before the move keeps its results in
    its repository and pull request, but not its run details: the old agent's checkpoints (its
    `agent-data` volume) are not moved, and the session says so. Keep `mssql-data`, `agent-data`, the
-   SQL Server backup and the SQL Server lines in `.env` for as long as you may roll back; afterwards
-   `docker volume rm ratifyr_mssql-data ratifyr_agent-data` and delete those lines.
+   SQL Server backup and the SQL Server lines in `.env` (`MSSQL_SA_PASSWORD`, `AIDW_SQL_PASSWORD`,
+   `ACCEPT_EULA`) for as long as you may roll back; afterwards
+   `docker volume rm ratifyr_mssql-data ratifyr_agent-data`, delete those lines and run
+   `docker compose up -d`. If your SQL Server database held no rows, the move copies none and the
+   agent cannot tell that from a move not yet run: it stays in needs-move until you delete those
+   lines.
 
 **Rolling back** is the previous release's compose file and image digests: `docker compose down`,
 check out that release, set its digests in `.env` and `docker compose up -d`. The move never writes

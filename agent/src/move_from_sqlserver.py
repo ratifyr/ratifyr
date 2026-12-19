@@ -58,6 +58,21 @@ MOVE_ORDER: tuple[str, ...] = (
     "repo_scan_policy", "platform_secrets", "provenance_keys", "seat_usage",
 )
 _BATCH_ROWS = 100  # rows per source fetch: a run event can carry megabytes of command input and output
+# Whether any moved table holds a row: the agent's needs-move check (main._await_database, E10), which it runs as its
+# own role through the common pool while the environment still names SQL Server. A literal statement, no string-built
+# SQL; _demo holds its tables equal to MOVE_ORDER.
+TARGET_HOLDS_ROWS = (
+    "SELECT EXISTS (SELECT 1 FROM dbo.sessions UNION ALL SELECT 1 FROM dbo.run_events"
+    " UNION ALL SELECT 1 FROM dbo.verify_check_results UNION ALL SELECT 1 FROM dbo.org_settings"
+    " UNION ALL SELECT 1 FROM dbo.repo_auth_settings UNION ALL SELECT 1 FROM dbo.repo_test_users"
+    " UNION ALL SELECT 1 FROM dbo.repo_test_config UNION ALL SELECT 1 FROM dbo.repo_design_settings"
+    " UNION ALL SELECT 1 FROM dbo.health_reports UNION ALL SELECT 1 FROM dbo.runtime_settings"
+    " UNION ALL SELECT 1 FROM dbo.metrics_reports UNION ALL SELECT 1 FROM dbo.code_health_cache"
+    " UNION ALL SELECT 1 FROM dbo.repo_auth_settings_history UNION ALL SELECT 1 FROM dbo.repo_access_matrices"
+    " UNION ALL SELECT 1 FROM dbo.repo_config_secrets UNION ALL SELECT 1 FROM dbo.repo_scan_policy"
+    " UNION ALL SELECT 1 FROM dbo.platform_secrets UNION ALL SELECT 1 FROM dbo.provenance_keys"
+    " UNION ALL SELECT 1 FROM dbo.seat_usage) AS filled"
+)
 
 _SOURCE_LAST = "SELECT MAX(filename) FROM dbo.schema_migrations"
 _SOURCE_TABLES = ("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES"
@@ -220,8 +235,12 @@ def _check_target(target: psycopg.Connection) -> None:
                           " move into a new database that migrate (db_bootstrap) created")
     filled = [t for t in MOVE_ORDER if _value(target, sql.SQL("SELECT EXISTS (SELECT 1 FROM {})").format(_table(t)))]
     if filled:
-        raise MoveRefused(f"the PostgreSQL database is not empty ({', '.join(filled)} hold rows): the move writes only"
-                          " into a new database")
+        raise MoveRefused(
+            f"the PostgreSQL database is not empty ({', '.join(filled)} hold rows): the move writes only into a new"
+            " database. To start over: stop the stack (`docker compose --profile move down`, never -v: that deletes the"
+            " SQL Server volume too); remove the PostgreSQL volume (`docker volume rm <project>_postgres-data`,"
+            " ratifyr_postgres-data by default); then run `docker compose --profile move run --rm move` again, which"
+            " runs migrate on the new volume first and then the move")
 
 
 def _copy(source: Any, target: psycopg.Connection, table: str) -> int:
@@ -340,6 +359,10 @@ def _demo() -> None:  # pragma: no cover -- by import: `python -c "from src impo
         except RuntimeError as exc:
             assert "AIDW_SQL_USER" in str(exc)
     assert "pyodbc" not in sys.modules, "the connection settings need no driver"
+    # The agent's needs-move check reads every moved table, in MOVE_ORDER, and nothing else.
+    import re
+
+    assert re.findall(r"\bFROM dbo\.(\w+)", TARGET_HOLDS_ROWS) == list(MOVE_ORDER), TARGET_HOLDS_ROWS
     print("move_from_sqlserver self-check: ok")
 
 

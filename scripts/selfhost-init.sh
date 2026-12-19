@@ -40,6 +40,11 @@ if [ -e .env ]; then
   mv -f "$tmp" .env # atomic: .env is either the old file or the whole new one
   echo "selfhost-init: added to .env:$added. Every other value is unchanged."
   echo "Next (SELF_HOSTING.md, \"Upgrade\"): docker compose --profile move run --rm move; then docker compose up -d"
+  # MSSQL_SA_PASSWORD is compose's needs-move signal: the data is still in SQL Server.
+  if grep -q '^MSSQL_SA_PASSWORD=[^[:space:]]' .env; then
+    echo "selfhost-init: WARNING: .env still describes SQL Server. Do not start the stack (docker compose up -d)" \
+      "before the move has run: the agent would wait in needs-move until the move is done." >&2
+  fi
   exit 0
 fi
 

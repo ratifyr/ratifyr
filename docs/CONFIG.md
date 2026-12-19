@@ -99,8 +99,9 @@ AIDW_DB_OWNER_PASSWORD=
 POSTGRES_PASSWORD=                # the superuser postgres: creates both roles and the database (migrate only)
 
 # SQL Server: only the source of the one-time move (src/move_from_sqlserver.py, compose's `move` service;
-# SELF_HOSTING.md "Upgrade"). With AIDW_DB_PASSWORD unset and any of AIDW_SQL_SERVER, AIDW_SQL_USER or
-# MSSQL_SA_PASSWORD set, the agent waits for the move: /healthz reports "needs-move" and every other route answers 503 with the steps.
+# SELF_HOSTING.md "Upgrade"). While any of AIDW_SQL_SERVER, AIDW_SQL_USER or MSSQL_SA_PASSWORD is set, the agent
+# waits for the move and writes nothing until it is done: with AIDW_DB_PASSWORD unset, or while no moved table in
+# PostgreSQL holds a row. /healthz reports "needs-move" and every other route answers 503 with the steps.
 # Three connection modes. AIDW_SQL_AUTH picks one; unset = azure-token when AZURE_SQL_SERVER is set,
 # else sql-login when AIDW_SQL_USER is set, else windows.
 AIDW_SQL_AUTH=                    # windows | azure-token | sql-login
