@@ -16,7 +16,7 @@ SYFT_VERSION="1.51.1"
 SYFT_LINUX_AMD64_SHA256="8fcb33017a0dc1058298c923c436d19dfa68ae93968e0b423248542e3afb9fc3"
 
 # ci.yml's sast / quality / oss jobs. Equal to the sandbox Dockerfile's ARGs (and ratifyr/images'
-# tools.lock.json) so CI measures with the scanners the Code Health scan uses. renovate.json's regex
+# tools.lock.json) so CI measures with the scanners the Code Health scan uses. renovate.json5's regex
 # manager reads the `# renovate:` comment above each line; a bumped sha256 is filled in by hand (the
 # checksum check fails the PR until it is).
 # renovate: datasource=pypi depName=bandit

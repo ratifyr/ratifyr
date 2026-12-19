@@ -1,20 +1,67 @@
 {
+  // Lets editors check and autocomplete this file against Renovate's schema; Renovate itself ignores it.
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+
+  // Free text for people; Renovate ignores it. Every rule below has one too, saying why it exists.
   "description": "Renovate is the only dependency updater here (no dependabot.yml; Dependabot alerts stay on). It runs from .github/workflows/renovate.yml (four runs a night, or by hand); that workflow's cron is the schedule. No hourly PR limit (owner decision 2026-12-19): the first self-hosted run found 55 updates ready behind config:recommended's two PRs an hour; the cap of 10 open PRs stays. Latest stable only, with a 7-day cool-off. Patch and minor updates merge themselves once the required checks (docs/superpowers/measurements/2026-11-21-phase8-rulesets.md) are green; majors, SDKs and anything whose checksum must be updated by hand wait for a person (label needs-human).",
+
+  // Presets this file builds on. config:recommended: Renovate's recommended defaults (among them at most
+  // 10 open Renovate PRs at once, and 2 new PRs an hour, which prHourlyLimit below turns off).
+  // :disableDependencyDashboard: no "Dependency Dashboard" issue in the repository.
   "extends": ["config:recommended", ":disableDependencyDashboard"],
+
+  // How many PRs Renovate may open per hour; 0 = no limit (owner decision 2026-12-19).
   "prHourlyLimit": 0,
+
+  // Never propose a pre-release (alpha, beta, rc), unless the current version already is one.
   "ignoreUnstable": true,
+
+  // Cool-off: a version must have been published this long before Renovate proposes it, so a broken
+  // or compromised release is usually pulled before it reaches us. Rules below can override it.
   "minimumReleaseAge": "7 days",
+
+  // strict: create no branch or PR until Renovate's own checks (the cool-off above) pass, instead of
+  // opening it early with a pending status.
   "internalChecksFilter": "strict",
+
+  // Labels on every Renovate PR. A rule's own labels replace these for the updates it matches.
   "labels": ["dependencies"],
+
+  // pr: an automerged update still goes through its PR and the required checks (not a direct push).
   "automergeType": "pr",
+
+  // Turn on GitHub's own auto-merge for those PRs: GitHub merges the moment the required checks pass,
+  // instead of waiting for Renovate's next run.
   "platformAutomerge": true,
+
+  // Commits by these authors on a Renovate branch do not count as someone else editing it, so Renovate
+  // keeps rebasing and merging it. renovate-notices.yml commits as github-actions[bot].
   "gitIgnoredAuthors": ["41898282+github-actions[bot]@users.noreply.github.com"],
+
+  // Settings for PRs that fix a Dependabot alert: Renovate opens them at once, without the cool-off.
   "vulnerabilityAlerts": {
     "description": "Fixes for Dependabot alerts: opened at once (Renovate skips the schedule and the cool-off for these) and merged once the required checks are green.",
     "labels": ["dependencies", "security"],
     "automerge": true
   },
+
+  // Each rule: its match* keys pick updates (all of them must match); its other keys change how those
+  // updates are handled. Rules apply top to bottom, so a later rule overrides an earlier one.
+  //   matchManagers      the parser that found the dependency: npm (package.json), pep621 (pyproject.toml),
+  //                      github-actions (workflow `uses:`), dockerfile, docker-compose, custom.regex (the
+  //                      customManagers at the end of this file)
+  //   matchFileNames     the file the dependency is in
+  //   matchPackageNames  the package (or image, or action) name
+  //   matchUpdateTypes   major, minor, patch; digest (same tag, new image digest or action commit);
+  //                      pin / pinDigest (adding a digest pin where there was none)
+  //   enabled            false: never propose updates for these
+  //   automerge          true: merge without a person once the required checks pass
+  //   labels             the PR's labels (replaces the top-level list); needs-human marks PRs a person merges
+  //   groupName          updates with the same group name share one PR
+  //   minimumReleaseAge  the cool-off for these updates (null: none)
+  //   pinDigests         pin images and actions to an exact digest or commit, the version kept as a comment
+  //   followTag          propose only the version this npm dist-tag points to
+  //   allowedVersions    propose only versions matching this range or /regex/
   "packageRules": [
     {
       "description": "aquasecurity/trivy-action: updated by hand (owner decision 2026-12-19). The aquasecurity organization's IP allow list refuses the Renovate App's token from an Actions runner, so Renovate cannot look its versions up.",
@@ -153,6 +200,15 @@
       "labels": ["dependencies", "needs-human"]
     }
   ],
+
+  // Regex managers: find versions in files Renovate cannot read by itself.
+  //   customType           regex
+  //   managerFilePatterns  the files to scan (a /regex/ on the path)
+  //   matchStrings         a regex whose named groups capture depName (the package), currentValue (the
+  //                        version), currentDigest, datasource (where to look up releases), extractVersion
+  //   datasourceTemplate, depNameTemplate, currentValueTemplate
+  //                        fixed values for what the regex does not capture
+  //   versioningTemplate   how versions compare (semver-coerced: loose semantic versions)
   "customManagers": [
     {
       "customType": "regex",
