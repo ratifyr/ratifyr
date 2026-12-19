@@ -27,6 +27,7 @@
       "description": "langgraph-checkpoint-postgres: its setup() carries schema migrations for the checkpoint tables, which db_bootstrap applies as the owner role, and agent/pyproject.toml caps it below 3.3 (3.3.0 adds meteorjson, a dependency no one has approved). A person reads every update (E11).",
       "matchManagers": ["pep621"],
       "matchPackageNames": ["langgraph-checkpoint-postgres"],
+      "minimumReleaseAge": "7 days",
       "automerge": false,
       "labels": ["dependencies", "needs-human"]
     },
@@ -50,6 +51,7 @@
       "matchPackageNames": ["postgres", "mcr.microsoft.com/mssql/server"],
       "matchUpdateTypes": ["digest", "pin", "pinDigest", "patch", "minor"],
       "groupName": "database images",
+      "minimumReleaseAge": "7 days",
       "automerge": true,
       "pinDigests": true
     },
