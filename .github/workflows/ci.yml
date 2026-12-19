@@ -232,6 +232,15 @@ jobs:
           docker run -d --name mssql -p 1433:1433 -e ACCEPT_EULA=Y -e MSSQL_PID=Express -e MSSQL_SA_PASSWORD \
             -v "$RUNNER_TEMP/mssql.conf:/var/opt/mssql/mssql.conf:ro" \
             mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
+      # db_bootstrap retries a login for about a minute (30 tries 2 s apart while the port refuses); a first start
+      # can take longer, so wait for an sa login first (compose's healthcheck command), at most about 3 minutes.
+      - name: wait for mssql
+        run: |
+          for _ in $(seq 90); do
+            docker exec mssql sh -c '/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -b -Q "SELECT 1" -o /dev/null' && exit 0
+            sleep 2
+          done
+          exit 1
       # pyodbc's driver; installed only if the runner image lacks it.
       - name: ODBC Driver 18
         run: |

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import subprocess
 import sys
@@ -50,6 +51,27 @@ BY = "contract-tester"
 # A subprocess that takes the agents' shared running lock, says so, and sleeps until it is killed.
 HOLD_LOCK = "from src import config_secrets; config_secrets.hold_running_lock(); print('held', flush=True); " \
             "import time; time.sleep(600)"
+CAS_TRIALS = 10
+# A subprocess (argv: repo, writer) that opens its own pool, says "ready", then for each stdin line [seq, expected]
+# calls set_detected_auth on acme/<repo> as <writer> and prints whether it wrote.
+CAS_WORKER = """
+import asyncio, json, sys
+from src import repo_auth_settings
+
+async def main(repo, writer):
+    await repo_auth_settings.get_detected_auth("acme", repo)
+    print("ready", flush=True)
+    while line := sys.stdin.readline():
+        seq, expected = json.loads(line)
+        wrote = await repo_auth_settings.set_detected_auth(
+            "acme", repo, {"seq": seq, "writer": writer}, expected_seq=expected)
+        print(json.dumps(wrote), flush=True)
+
+asyncio.run(main(*sys.argv[1:]))
+"""
+# SQL Server's unique-key violations (pyodbc SQLSTATE 23000): 2627 PRIMARY KEY/UNIQUE constraint, 2601 unique index.
+MSSQL_DUPLICATE_KEY_ERRORS = ("(2627)", "(2601)")
+POSTGRES_UNIQUE_VIOLATION = "23505"
 UTCNOW_WARNING = "ignore:datetime.datetime.utcnow:DeprecationWarning"
 
 
@@ -453,37 +475,51 @@ def test_org_settings_round_trip(run):
 
 # ---- runtime_settings ----------------------------------------------------------------------------------------
 
+async def _overrides_like(key: str) -> dict[str, dict[str, Any]]:
+    """The stored overrides (list_overrides reads the table) whose key is `key` in any case."""
+    return {k: v for k, v in (await runtime_settings.list_overrides()).items() if k.lower() == key.lower()}
+
+
 def test_runtime_settings_override(run):
-    """set_value twice keeps one override, the second; get_raw reads the pinned snapshot; list_overrides and
-    delete_value. A key in another case reaches the same row (E1), which keeps its first spelling; get_raw
-    looks the pinned key up exactly, so the other spelling reads None (R4: not the same row)."""
+    """set_value twice keeps one override, the second; pin_for_session loads it for get_raw, which looks the key up
+    exactly (R4: another spelling reads None); delete_value removes it."""
     key = f"CONTRACT_TEST_{uuid.uuid4().hex[:8].upper()}"
 
-    async def ours() -> dict[str, dict[str, Any]]:
-        """The overrides whose key is `key` in any case."""
-        return {k: v for k, v in (await runtime_settings.list_overrides()).items() if k.lower() == key.lower()}
-
     async def case():
-        """Set, set again, set in another case, delete in another case."""
+        """Set, set again, pin, delete."""
         try:
             await runtime_settings.set_value(key, "1", "alice")
             await runtime_settings.set_value(key, "2", "bob")
-            overrides = await ours()
+            overrides = await _overrides_like(key)
             assert list(overrides) == [key] and overrides[key]["value"] == "2" and overrides[key]["updated_by"] == "bob"
             assert datetime.fromisoformat(overrides[key]["updated_at"]).tzinfo is None, overrides
             await runtime_settings.pin_for_session()
-            assert runtime_settings.get_raw(key) == "2"
+            assert runtime_settings.get_raw(key) == "2" and runtime_settings.get_raw(key.lower()) is None
 
-            await runtime_settings.set_value(key.lower(), "3", "carol")
-            overrides = await ours()
-            assert list(overrides) == [key] and overrides[key]["value"] == "3", overrides
-            await runtime_settings.pin_for_session()
-            assert runtime_settings.get_raw(key) == "3" and runtime_settings.get_raw(key.lower()) is None
-
-            await runtime_settings.delete_value(key.lower(), "carol")
-            assert await ours() == {}
+            await runtime_settings.delete_value(key, "carol")
+            assert await _overrides_like(key) == {}
             await runtime_settings.pin_for_session()
             assert runtime_settings.get_raw(key) is None
+        finally:
+            await runtime_settings.delete_value(key, BY)
+    run(case())
+
+
+def test_runtime_setting_keys_ignore_case(run):
+    """E1 through the table: set_value with one key in two cases, then delete_value in a third, all reach one row,
+    which keeps the first spelling (R4) and the latest value."""
+    key = f"Contract_Test_{uuid.uuid4().hex[:8]}"
+
+    async def case():
+        """Set, set in lower case, delete in upper case."""
+        try:
+            await runtime_settings.set_value(key, "1", "alice")
+            await runtime_settings.set_value(key.lower(), "2", "bob")
+            overrides = await _overrides_like(key)
+            assert list(overrides) == [key], overrides
+            assert (overrides[key]["value"], overrides[key]["updated_by"]) == ("2", "bob"), overrides
+            await runtime_settings.delete_value(key.upper(), "carol")
+            assert await _overrides_like(key) == {}
         finally:
             await runtime_settings.delete_value(key, BY)
     run(case())
@@ -568,24 +604,30 @@ def test_repo_auth_settings_and_roles_ignore_case(run):
 
 
 def test_detected_auth_compare_and_swap_has_one_winner(run):
-    """Two concurrent set_detected_auth calls with the same expected seq: exactly one writes (E9), for the
-    first detection (expected None) and for a later one."""
+    """E9: two processes call set_detected_auth with the same expected seq at the same moment, CAS_TRIALS times
+    (the first detection with expected None, then each next seq): exactly one writes every time, and the stored
+    detection is the winner's. Processes, not threads: the store's pool is per process and bound to one event
+    loop. Each worker opens its pool first; one stdin line to each releases them together."""
     repo = _repo()
-
-    async def race(seq: int, expected: int | None, writers: str) -> str:
-        """Both writers at once; the one that won."""
-        results = await asyncio.gather(*(repo_auth_settings.set_detected_auth(
-            "acme", repo, {"seq": seq, "writer": w}, expected_seq=expected) for w in writers))
-        assert sorted(results) == [False, True], results
-        winner = writers[results.index(True)]
-        assert await repo_auth_settings.get_detected_auth("acme", repo) == {"seq": seq, "writer": winner}
-        return winner
-
-    async def case():
-        """The first detection, then the next."""
-        await race(1, None, "ab")
-        await race(2, 1, "cd")
-    run(case())
+    workers = {name: subprocess.Popen([sys.executable, "-c", CAS_WORKER, repo, name], cwd=AGENT, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for name in "ab"}
+    try:
+        for name, worker in workers.items():
+            assert worker.stdout.readline().strip() == "ready", (name, worker.poll() is not None and worker.stderr.read())
+        for seq in range(1, CAS_TRIALS + 1):
+            line = json.dumps([seq, seq - 1 or None]) + "\n"
+            for worker in workers.values():
+                worker.stdin.write(line)
+            for worker in workers.values():
+                worker.stdin.flush()
+            wrote = {name: json.loads(worker.stdout.readline()) for name, worker in workers.items()}
+            assert sorted(wrote.values()) == [False, True], (seq, wrote)
+            winner = next(name for name, ok in wrote.items() if ok)
+            assert run(repo_auth_settings.get_detected_auth("acme", repo)) == {"seq": seq, "writer": winner}
+    finally:
+        for worker in workers.values():
+            worker.kill()
+            worker.communicate()
 
 
 def test_posture_decision_with_a_stale_seq_writes_nothing(run):
@@ -721,15 +763,41 @@ def test_code_health_cache_first_writer_wins(run):
 # ---- concurrency ---------------------------------------------------------------------------------------------
 
 def _is_duplicate_key(exc: BaseException) -> bool:
-    """A key violation, from either driver: pyodbc's and psycopg's both derive from a class named IntegrityError."""
-    return any(cls.__name__ == "IntegrityError" for cls in type(exc).__mro__)
+    """A unique-key violation and nothing else (NOT NULL, foreign key and CHECK violations are integrity errors
+    too): psycopg's UniqueViolation (SQLSTATE 23505), or pyodbc's IntegrityError with SQLSTATE 23000 carrying SQL
+    Server error 2627 or 2601."""
+    if getattr(exc, "sqlstate", None) == POSTGRES_UNIQUE_VIOLATION:
+        return True
+    args = getattr(exc, "args", ())
+    return (type(exc).__name__ == "IntegrityError" and len(args) > 1 and args[0] == "23000"
+            and any(code in str(args[1]) for code in MSSQL_DUPLICATE_KEY_ERRORS))
+
+
+def test_duplicate_key_check_matches_unique_violations_only():
+    """_is_duplicate_key accepts SQL Server 2627/2601 and Postgres 23505, and no other integrity error."""
+    class IntegrityError(Exception):
+        """pyodbc's and psycopg's base class name."""
+
+    class UniqueViolation(IntegrityError):
+        sqlstate = "23505"
+
+    class NotNullViolation(IntegrityError):
+        sqlstate = "23502"
+
+    def mssql(code: int) -> IntegrityError:
+        """pyodbc's shape (SQLSTATE, message), as raised by a real duplicate key."""
+        return IntegrityError("23000", f"[23000] [SQL Server]Violation of constraint. ({code}) (SQLExecDirectW)")
+
+    assert _is_duplicate_key(mssql(2627)) and _is_duplicate_key(mssql(2601)) and _is_duplicate_key(UniqueViolation())
+    others = (mssql(515), mssql(547), NotNullViolation(), ValueError("23000", "(2627)"))  # NOT NULL, FK, ...
+    assert not any(_is_duplicate_key(exc) for exc in others)
 
 
 async def _concurrently(call: Callable[[int], Awaitable[Any]], *, racy: bool = False) -> None:
-    """CONCURRENT_CALLS calls at once, none raising. `racy` (R4, today's behaviour): the upsert has no lock hint
-    today (a MERGE or IF NOT EXISTS without HOLDLOCK), so concurrent first writes can lose the insert race and
-    fail on the primary key; such failures are tolerated, nothing else is. A port onto dialect.upsert (HOLDLOCK
-    on mssql, ON CONFLICT on postgres) ends the race: then drop `racy` from its call."""
+    """CONCURRENT_CALLS calls at once, none raising. `racy` (R4, today's behaviour): the upsert is a MERGE without
+    HOLDLOCK today, so concurrent first writes can lose the insert race and fail on the primary key; unique-key
+    violations are tolerated, nothing else is. A port onto dialect.upsert (HOLDLOCK on mssql, ON CONFLICT on
+    postgres) ends the race: then drop `racy` from its call. The other upserts are a MERGE WITH (HOLDLOCK)."""
     results = await asyncio.gather(*(call(i) for i in range(CONCURRENT_CALLS)), return_exceptions=True)
     unexpected = [r for r in results if isinstance(r, BaseException) and not (racy and _is_duplicate_key(r))]
     if unexpected:
@@ -773,8 +841,8 @@ async def _ten_runtime_settings() -> None:
     key = f"CONTRACT_TEST_{uuid.uuid4().hex[:8].upper()}"
     try:
         await _concurrently(lambda i: runtime_settings.set_value(key, "1", f"writer-{i}"), racy=True)
-        overrides = await runtime_settings.list_overrides()
-        assert [k for k in overrides if k.lower() == key.lower()] == [key], overrides
+        overrides = await _overrides_like(key)
+        assert list(overrides) == [key], overrides
     finally:
         await runtime_settings.delete_value(key, BY)
 
@@ -863,32 +931,72 @@ def test_concurrent_upserts_leave_one_row(run, name):
 
 # ---- the running lock (E3) -----------------------------------------------------------------------------------
 
-def test_running_lock_blocks_rekey_until_its_holder_dies(run, capsys):
-    """While a process holds the agents' shared running lock, rekey is refused (R4: it returns 2 and says so on
-    stderr; it does not raise) and changes nothing; once the holder is killed, rekey takes the lock and runs.
-    Throwaway keys 1 -> 2, then back."""
-    old, new = _key(1), _key(2)
-    scope, name = "contract-test", str(uuid.uuid4())
-    run(secret_store.put(scope, name, "contract-value", set_by=BY))
+def _hold_running_lock() -> subprocess.Popen[str]:
+    """A subprocess holding the agents' running lock (it said so)."""
     holder = subprocess.Popen([sys.executable, "-c", HOLD_LOCK], cwd=AGENT, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True)
-    try:
-        assert holder.stdout.readline().strip() == "held", holder.stderr.read() if holder.poll() is not None else ""
-        assert config_secrets.rekey(old, new) == 2
+    if holder.stdout.readline().strip() != "held":
+        holder.kill()
+        pytest.fail(f"the lock holder never took the lock: {holder.communicate()[1][-2000:]}")
+    return holder
+
+
+def _kill(process: subprocess.Popen[str]) -> None:
+    """Kills a subprocess and reaps it."""
+    process.kill()
+    process.communicate()
+
+
+def test_running_lock_is_shared_and_blocks_rekey(run, capsys):
+    """E3 (spec section 7): two processes hold the agents' running lock at once (Shared). rekey is refused while
+    both hold it and while one still does (R4: it returns 2 and says so on stderr; it does not raise), and changes
+    nothing; once both are killed, rekey takes the lock and runs. Throwaway keys 1 -> 2, then back, also when a
+    step fails, so the database is never left sealed under key 2."""
+    old, new = _key(1), _key(2)
+    sealed = old  # the key the database's secrets are sealed under now
+    scope, name = "contract-test", str(uuid.uuid4())
+
+    def rekey(to: str) -> int:
+        """config_secrets.rekey from the current key to `to`."""
+        nonlocal sealed
+        status = config_secrets.rekey(sealed, to)
+        if status == 0:
+            sealed = to
+        return status
+
+    def rekey_when_free(to: str) -> int:
+        """rekey, retried while a killed holder's lock lingers (at most LOCK_RELEASE_SECONDS)."""
+        deadline = time.monotonic() + LOCK_RELEASE_SECONDS
+        while (status := rekey(to)) == 2 and time.monotonic() < deadline:
+            time.sleep(0.5)
+        return status
+
+    def refused() -> None:
+        """A rekey now is refused and changes nothing."""
+        assert rekey(new) == 2
         assert "an agent or run_headless process is running" in capsys.readouterr().err
         assert run(secret_store.get(scope, name)) == "contract-value", "a refused rekey changes nothing"
-    finally:
-        holder.kill()
-        holder.communicate()
+
+    run(secret_store.put(scope, name, "contract-value", set_by=BY))
+    holders: list[subprocess.Popen[str]] = []
     try:
-        deadline = time.monotonic() + LOCK_RELEASE_SECONDS
-        while (status := config_secrets.rekey(old, new)) == 2 and time.monotonic() < deadline:
-            time.sleep(0.5)
-        assert status == 0, capsys.readouterr().err
-        assert config_secrets.rekey(new, old) == 0, capsys.readouterr().err
+        holders.append(_hold_running_lock())
+        holders.append(_hold_running_lock())  # Shared: it takes the lock beside the first
+        refused()
+        _kill(holders.pop())
+        refused()  # the first still holds it
+        _kill(holders.pop())
+        assert rekey_when_free(new) == 0, capsys.readouterr().err
+        assert rekey(old) == 0, capsys.readouterr().err
         assert run(secret_store.get(scope, name)) == "contract-value"
     finally:
-        run(secret_store.delete(scope, name))
+        for holder in holders:
+            _kill(holder)
+        try:
+            if sealed != old:
+                assert rekey_when_free(old) == 0, "the database is left sealed under throwaway key 2"
+        finally:
+            run(secret_store.delete(scope, name))
 
 
 # ---- deploy_drain --------------------------------------------------------------------------------------------
