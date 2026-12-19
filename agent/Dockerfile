@@ -154,7 +154,8 @@ RUN set -eu; mkdir -p /stage/etc /stage/var/lib/dpkg/status.d /stage/usr/share/d
 
 FROM build AS venv
 # psycopg's C module (psycopg[c], pyproject.toml) builds from source against libpq: pg_config and the
-# headers from libpq-dev, a C compiler. Builder stage on a digest-pinned base: nothing it installs
+# headers from libpq-dev, a C compiler; uv checks its build dependencies against the sha256 sums in
+# pyproject.toml's [tool.uv] build-constraint-dependencies. Builder stage on a digest-pinned base: nothing it installs
 # reaches the runtime image (the driver stage stages libpq5 there).
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev libpq-dev     && rm -rf /var/lib/apt/lists/*

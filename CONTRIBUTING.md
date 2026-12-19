@@ -32,7 +32,8 @@ you are unsure.
 
 ## Setup
 
-You need Node.js, Python with [uv](https://docs.astral.sh/uv/), Docker and SQL Server (the compose
+You need Node.js, Python with [uv](https://docs.astral.sh/uv/) 0.13 or later (`uv self update`; agent/pyproject.toml
+pins psycopg's build dependencies by hash, which older uv cannot read), Docker and SQL Server (the compose
 stack's SQL Server Express container works). On Linux, `uv sync` builds psycopg's C module from
 source: it needs a C compiler and libpq's headers with `pg_config` (Debian and Ubuntu: `gcc libpq-dev`).
 
