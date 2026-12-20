@@ -13,6 +13,15 @@ from . import conn
 
 MIGRATIONS = Path(__file__).resolve().parents[2] / "db" / "migrations"  # agent/db/migrations/postgres/*.sql
 _ROLE = re.compile(r"[a-z][a-z0-9_]{0,62}")  # PostgreSQL names written into DDL unquoted, so validated first
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?")  # a [schema.]table or a column
+
+
+def _names(table: str, *columns: Sequence[str]) -> None:
+    """The builders write table and column names into the SQL unquoted (values are always %s parameters), so
+    anything but a plain name is refused."""
+    for name in (table, *(c for cols in columns for c in cols)):
+        if not _NAME.fullmatch(name):
+            raise ValueError(f"not a plain SQL name: {name!r}")
 
 
 def upsert(table: str, key_cols: Sequence[str], set_cols: Sequence[str], *, set_now: Sequence[str] = (),
@@ -23,6 +32,7 @@ def upsert(table: str, key_cols: Sequence[str], set_cols: Sequence[str], *, set_
     `key_cols`, the other `set_cols`, then `insert_only`."""
     if not set_cols and not set_now:
         raise ValueError("an upsert with nothing to update is insert_if_absent")
+    _names(table, key_cols, set_cols, set_now, insert_only)
     cols, stamp = list(dict.fromkeys([*key_cols, *set_cols, *insert_only])), now()
     values = ", ".join(["%s"] * len(cols) + [stamp] * len(set_now))
     updates = ", ".join([f"{c} = EXCLUDED.{c}" for c in set_cols] + [f"{c} = {stamp}" for c in set_now])
@@ -32,6 +42,7 @@ def upsert(table: str, key_cols: Sequence[str], set_cols: Sequence[str], *, set_
 
 def insert_if_absent(table: str, cols: Sequence[str], key_cols: Sequence[str]) -> str:
     """Insert a row unless its `key_cols` exist (the first writer wins). Parameters in `cols` order."""
+    _names(table, cols, key_cols)
     return (f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))})"
             f" ON CONFLICT ({', '.join(key_cols)}) DO NOTHING")
 
@@ -40,6 +51,7 @@ def insert_returning(table: str, cols: Sequence[str], *returning: str, rows: int
     """Insert `rows` rows and return each one's `returning` columns (fetch_val for one value, fetch_one or
     fetch_all for more). Parameters in `cols` order, row after row. The returned rows' order is not promised for
     several rows: sort them by an identity column."""
+    _names(table, cols, returning)
     values = ", ".join([f"({', '.join(['%s'] * len(cols))})"] * rows)
     return f"INSERT INTO {table} ({', '.join(cols)}) VALUES {values} RETURNING {', '.join(returning)}"
 
@@ -132,6 +144,13 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.db
     assert insert_returning("dbo.t", ["a"], "id", "ts", rows=2) == (
         "INSERT INTO dbo.t (a) VALUES (%s), (%s) RETURNING id, ts"
     )
+    for bad in (lambda: upsert("dbo.t; DROP TABLE x", ["a"], ["b"]), lambda: insert_if_absent("dbo.t", ["a b"], ["a"]),
+                lambda: insert_returning("dbo.t", ["a"], "id) RETURNING (x"), lambda: upsert("t", ["a"], ["b"], set_now=["c--"])):
+        try:
+            bad()
+        except ValueError:
+            continue
+        raise AssertionError("a name that is not a plain SQL name was written into the SQL")
     assert now() == "timezone('utc', now())"
     assert tracking_table_ddl() == (
         "CREATE TABLE IF NOT EXISTS dbo.schema_migrations (filename VARCHAR(255) NOT NULL PRIMARY KEY,"

@@ -123,6 +123,7 @@
       "paths": [
         "agent/src/code_health_cache.py",
         "agent/src/config_secrets.py",
+        "agent/src/db/dialect.py",
         "agent/src/health_report_store.py",
         "agent/src/repo_auth_settings.py",
         "agent/src/run_event_store.py",
@@ -139,10 +140,11 @@
         "agent/src/code_health.py",
         "agent/src/repo_scan.py",
         "agent/src/sandbox/provider.py",
+        "agent/src/sandbox/scan_box.py",
         "agent/src/sandbox/scan_data.py",
         "agent/src/tree_build_lock.py"
       ],
-      "reason": "/tmp literals: inputs to self-checks that assert /tmp is REFUSED, and one lock file inside the per-session sandbox owned by its only user. Platform exec refuses /tmp (provider R2)."
+      "reason": "/tmp literals: inputs to self-checks that assert /tmp is REFUSED, and one lock file inside the per-session sandbox owned by its only user. Platform exec refuses /tmp (provider R2). 2026-12-20: scan_box.py's /tmp is the scan box's own, a private tmpfs in its read-only container."
     },
     {
       "tool": "bandit",
@@ -216,6 +218,7 @@
       "paths": [
         "agent/sandbox-image/hooks",
         "agent/sandbox-image/playwright",
+        "scripts/check-db-portability.mjs",
         "scripts/check-design-system.mjs",
         "scripts/check-no-stage-literals.mjs",
         "scripts/check-public-tree.mjs",

@@ -18,7 +18,7 @@ live database by tests/test_db_contract.py (the `db` CI job).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 from .db import dialect, pool
 
@@ -142,9 +142,11 @@ async def record_validation_result(ok: bool) -> None:
     nothing to (re)validate before some provider/credential has been saved at least once), and a
     bare UPDATE can't accidentally resurrect a deleted row or touch provider/credential_secret_name,
     which this call has no opinion on. Called from sessions_api._org_settings_
-    response()'s staleness check, never from the PUT path -- see that function's own docstring."""
+    response()'s staleness check, never from the PUT path -- see that function's own docstring. The time is
+    this process's UTC clock, the one that staleness check measures against."""
     await pool.execute(
-        f"UPDATE dbo.org_settings SET last_validation_ok = %s, last_validated_at = {dialect.now()} WHERE id = 1", ok,
+        "UPDATE dbo.org_settings SET last_validation_ok = %s, last_validated_at = %s WHERE id = 1",
+        ok, datetime.now(UTC).replace(tzinfo=None),
     )
 
 
