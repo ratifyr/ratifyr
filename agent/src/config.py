@@ -192,6 +192,12 @@ _SETTINGS: dict[str, _Setting] = {
     # read, so more of them than this makes the result `unknown` (enforced unless a repo admin opts
     # out, P31) -- never `none`.
     # pos_int (R51): a 0 cap would make every repo `unknown`.
+    "AIDW_TECH_STACK_AUTO_DETECT": _Setting(
+        "bool", "AIDW_TECH_STACK_AUTO_DETECT", "1", "repo_scan",
+        "Whether the Tech Stack step detects an existing repository's stack from its manifests and lockfiles, with no model call and no review wait.",
+        "On (default) approves an existing repo's stack within seconds; off falls back to the model explore-and-draft pass followed by a human review, which takes minutes.",
+        "true/false",
+    ),
     "AIDW_CONFIG_INVENTORY_MAX_FILES": _Setting(
         "pos_int", "AIDW_CONFIG_INVENTORY_MAX_FILES", "60", "repo_scan",
         "Most files a config scan reads: the Tech Stack step's sign-in and config-key detection, and the after-turn scan of the settings the code reads.",

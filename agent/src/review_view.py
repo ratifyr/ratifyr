@@ -117,9 +117,6 @@ REVIEW_TEXT: dict[str, Any] = {
         "no_route_label": "Stories this ticket changes that have no route of their own (no access rule needed):",
         "no_route": "{id} — no route",
     },
-    "submit_held": {
-        "ack": "Acknowledge the sign-in setting first.",
-    },
     # require_write's `what`, per governed action (sessions_api._apply_review_action).
     "governance_what": {
         "acknowledge_auth_change": "a ticket's sign-in change",
@@ -153,7 +150,7 @@ _ACTIONS: dict[str, dict[str, Any]] = {
                                 "needs_text": False, "governance": "admin"},
     "posture_enforce": {"label": "Enforce Entra sign-in & submit", "style": "primary", "needs_text": True, "governance": "admin"},
     "posture_preserve": {"label": "Keep this app's sign-in & submit", "style": "secondary", "needs_text": True, "governance": "admin"},
-    "acknowledge_posture": {"label": "Acknowledge & submit", "style": "primary", "needs_text": True, "governance": "push"},
+    "acknowledge_posture": {"label": "Acknowledge sign-in setting & submit", "style": "primary", "needs_text": True, "governance": "push"},
     # The Plan gate's approvals (SPEC-01): approving a plan approves its access rules.
     "approve_plan": {"label": "Approve", "style": "primary", "needs_text": False, "governance": "push"},
     "approve_access_loosening": {"label": "Approve broader access (admin)", "style": "primary", "needs_text": False,
@@ -387,15 +384,12 @@ def _escalation_review(p: dict[str, Any], view: dict[str, Any], label: str, ok: 
 def _tech_stack_review(p: dict[str, Any], ok: bool, view: dict[str, Any]) -> dict[str, Any]:
     """build_review: the Tech Stack review the tab renders itself (an editor, not a card)."""
     # The Tech Stack tab renders this review itself (an editor, not a card). Nothing waits for an
-    # admin (P31: with no decision the posture enforces), but where the table allows a decision an
-    # admin may take one here (spec §1); while the one-time acknowledgment is owed, plain Submit waits.
+    # admin (P31: with no decision the posture enforces); an admin decides enforce/keep in Repository
+    # Settings, not here. One button: while the one-time acknowledgment is owed it IS the
+    # acknowledgment (push level); otherwise plain Submit.
     raw = p.get("posture") if isinstance(p.get("posture"), dict) else {}
-    held = "ack" if raw.get("ack_needed") and not raw.get("error") else None
-    decidable = bool(raw.get("decidable")) and not raw.get("error")
-    actions = [_action("posture_enforce", ok), _action("posture_preserve", ok)] if decidable else []
-    if held:
-        actions.append(_action("acknowledge_posture", ok))
-    actions.append(_action("submit", ok and held is None, hint=REVIEW_TEXT["submit_held"][held] if held else None))
+    owed = bool(raw.get("ack_needed")) and not raw.get("error")
+    actions = [_action("acknowledge_posture" if owed else "submit", ok)]
     return {**view, "kind": "tech_stack", "card": False, "actions": actions,
             "requirements": {"resubmit_action": None, "note": REVIEW_TEXT["requirements_note"][TECH_STACK]},
             "tech_stack": {
@@ -749,8 +743,7 @@ def _demo_tech_stack_posture_admin():
           "detected_fingerprint": "fp-1", "evidence": [{"file": "middleware.ts", "signature": "clerkMiddleware"}]}
     adm = build_review([Interrupt(value={"stage": TECH_STACK, "markdown": "m", "file_existed": True, "posture": pp}, id="i-pp")],
                        sandbox_ready=True, busy=False)
-    assert [(a["id"], a["enabled"]) for a in adm["actions"]] == [("posture_enforce", True), ("posture_preserve", True), ("submit", True)]
-    assert adm["actions"][2]["hint"] is None
+    assert [(a["id"], a["enabled"]) for a in adm["actions"]] == [("submit", True)], "one button; the decision lives in Settings"
     panel = adm["tech_stack"]["posture"]
     assert panel["tone"] == "info" and panel["note"] is None and panel["reason"] == pp["reason"], panel
     assert panel["title"] == REVIEW_TEXT["posture"]["title"]["enforce"], "the review shows what runs"
@@ -758,13 +751,11 @@ def _demo_tech_stack_posture_admin():
     assert panel["detected_fingerprint"] == "fp-1", "R27: the page sends back what it showed"
     assert panel["add_roles"]["request"] == {"owner": "o", "repo": "r", "roles": [
         {"value": "admin", "display_name": "Admin", "description": ""}, {"value": "viewer", "display_name": "viewer", "description": ""}]}
-    assert resume_value(adm, "posture_preserve", "# S") == {"markdown": "# S", "posture_decision": {"posture": "preserve"}}
-    assert resume_value(adm, "posture_enforce", "# S")["posture_decision"] == {"posture": "enforce"}
     assert resume_value(adm, "submit", "# S") == {"markdown": "# S"}, "P31: plain Submit runs the default"
     assert action_governance("posture_enforce") == action_governance("posture_preserve") == "admin"
     try:
-        resume_value(adm, "posture_preserve", "")
-        raise AssertionError("a decision still needs the stack text")
+        resume_value(adm, "posture_preserve", "# S")
+        raise AssertionError("the gate no longer offers the admin decision")
     except ReviewActionError:
         pass
     assert headless_stop({"stage": TECH_STACK, "posture": pp}) is None, "P31: headless never holds for an admin"
@@ -784,8 +775,7 @@ def _demo_time_rollout_acknowledgment_push(settled, pp, first):
     owed = build_review([Interrupt(value={"stage": TECH_STACK, "markdown": "m", "posture": {
         **pp, "decidable": False, "ack_needed": True, "detected_roles": []}}, id="i-ack")],
         sandbox_ready=True, busy=False)
-    assert [(a["id"], a["enabled"]) for a in owed["actions"]] == [("acknowledge_posture", True), ("submit", False)]
-    assert owed["actions"][1]["hint"] == REVIEW_TEXT["submit_held"]["ack"]
+    assert [(a["id"], a["enabled"]) for a in owed["actions"]] == [("acknowledge_posture", True)]
     assert owed["tech_stack"]["posture"]["tone"] == "info" and owed["tech_stack"]["posture"]["add_roles"] is None
     assert owed["tech_stack"]["posture"]["note"] == REVIEW_TEXT["posture"]["ack"]
     assert resume_value(owed, "acknowledge_posture", "# S") == {"markdown": "# S"} and action_governance("acknowledge_posture") == "push"
@@ -796,8 +786,7 @@ def _demo_time_rollout_acknowledgment_push(settled, pp, first):
         pass
     owed_decidable = build_review([Interrupt(value={"stage": TECH_STACK, "markdown": "m", "posture": {
         **pp, "ack_needed": True}}, id="i-ack2")], sandbox_ready=True, busy=False)
-    assert [(a["id"], a["enabled"]) for a in owed_decidable["actions"]] == [
-        ("posture_enforce", True), ("posture_preserve", True), ("acknowledge_posture", True), ("submit", False)]
+    assert [(a["id"], a["enabled"]) for a in owed_decidable["actions"]] == [("acknowledge_posture", True)]
     assert headless_stop({"stage": TECH_STACK, "posture": {"posture": "enforce"}}) is None
     # R37: headless never acknowledges -- an owed acknowledgment stops the run (exit 3).
     assert headless_stop({"stage": TECH_STACK, "posture": {"posture": "enforce", "ack_needed": True}})[0] == "posture_needs_ack"
