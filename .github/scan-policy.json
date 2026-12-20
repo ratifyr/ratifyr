@@ -144,7 +144,7 @@
         "agent/src/sandbox/scan_data.py",
         "agent/src/tree_build_lock.py"
       ],
-      "reason": "/tmp literals: inputs to self-checks that assert /tmp is REFUSED, and one lock file inside the per-session sandbox owned by its only user. Platform exec refuses /tmp (provider R2). 2026-12-20: scan_box.py's /tmp is the scan box's own, a private tmpfs in its read-only container."
+      "reason": "/tmp literals: inputs to self-checks that assert /tmp is REFUSED, one lock file inside the per-session sandbox owned by its only user, and the scan box's private tmpfs. Platform exec refuses /tmp (provider R2)."
     },
     {
       "tool": "bandit",
