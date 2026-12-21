@@ -39,7 +39,7 @@ from .suppression_checks import DIFF_CONTEXT_LINES, DIFF_LINES_FILTER
 
 if TYPE_CHECKING:
     from ..graph import VerificationResult
-    from ..sarif import Finding
+    from codescan.sarif import Finding
 
 logger = logging.getLogger(__name__)
 
@@ -645,7 +645,7 @@ def _demo() -> None:
         # A20: the delta remediation grades against. Quality debt keeps the baseline file's delta; a
         # no_auth_bypass finding is inherited only through the run's baseline snapshot (bypass_counts),
         # never through the agent-writable baseline file -- a key planted there changes nothing.
-        from ..sarif import Finding
+        from codescan.sarif import Finding
 
         bypass_k = Finding(finding_key="K", tool="semgrep", severity="high", raw_severity="ERROR",
                            rule_id="opt.aidw.semgrep-rules.aidw-platform.auth-bypass-token-validation-off-dotnet",

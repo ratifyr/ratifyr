@@ -336,22 +336,6 @@ jobs:
       - if: failure()
         run: for c in mssql postgres; do docker logs "$c" 2>&1 | tail -50; done
 
-  bicep:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: az bicep build --file infra/main.bicep
-      # The real target parameter files live in the private ops repo; the example (placeholders)
-      # proves every required parameter of main.bicep has a value.
-      - run: az bicep build-params --file infra/example.bicepparam
-      - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: ./.github/actions/badge
-        with:
-          name: bicep
-          status: ${{ job.status }}
-
   # Static analysis, pinned (scripts/security-checks/versions.sh). The aidw-platform semgrep pack finds
   # platform seams and sign-in bypasses in GENERATED apps; on this repository its own self-checks carry
   # those patterns as test strings, so it runs here as `semgrep --test` (its rules against their
@@ -465,7 +449,7 @@ jobs:
         run: |
           source scripts/security-checks/versions.sh
           # The image's jscpd path becomes the pinned npx package; everything else is the scan's own command.
-          cmd=$(cd agent && JSCPD="npx --yes jscpd@${JSCPD_VERSION}" uv run python -c "import os; from src import repo_scan as r; print(r._build_jscpd_command(dir_ignores=r._JSCPD_DIR_IGNORES).replace(r._BIN['jscpd'], os.environ['JSCPD']))")
+          cmd=$(cd agent && JSCPD="npx --yes jscpd@${JSCPD_VERSION}" uv run python -c "import os; from src import repo_scan as r; print(r._build_jscpd_command().replace(r._BIN['jscpd'], os.environ['JSCPD']))")
           case "$cmd" in *"npx --yes jscpd@"*) ;; *) echo "jscpd path not substituted: $cmd"; exit 1;; esac
           mkdir -p agent-work
           eval "$cmd"
@@ -645,9 +629,9 @@ jobs:
 
   # The platform's own measurement on its own tree: codescan (ratifyr/images, pinned by digest in
   # .github/codescan.digest, no network) over the public tree minus the intentionally insecure
-  # fixtures, then the agent-side health score with this repository's approved scan policy. Never
-  # skips silently: with no image pinned it fails and says why. Blocking: codescan gating findings or
-  # an incomplete scan, or a health score below AIDW_CODE_HEALTH_FLOOR.
+  # fixtures, with this repository's approved scan policy; codescan's Code Health score is the agent's (one
+  # scorer: the agent imports codescan's). Never skips silently: with no image pinned it fails and says why.
+  # Blocking: codescan gating findings or an incomplete scan, or a Code Health score below AIDW_CODE_HEALTH_FLOOR.
   dogfood:
     if: >-
       github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -674,6 +658,7 @@ jobs:
             exit 1
           fi
           echo "ref=ghcr.io/ratifyr/codescan@${digest}" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
       - name: scan tree
         run: |
           mkdir scan-src
@@ -685,20 +670,29 @@ jobs:
             echo "Excluded: intentionally insecure fixtures (the semgrep pack's tests, the fake IdP) and planning docs the public seed drops:"
             for d in $excluded; do echo "- $d"; done
           } >> "$GITHUB_STEP_SUMMARY"
+      # The agent's own floor (AIDW_CODE_HEALTH_FLOOR, config.py): codescan scores with the agent's scorer (the
+      # agent imports codescan's health.py), so `--health-floor` is exit criterion 10's bar on this tree.
+      - name: Code Health floor
+        id: floor
+        working-directory: agent
+        run: |
+          uv sync --frozen
+          echo "floor=$(uv run python -c 'from src import config; print(config.AIDW_CODE_HEALTH_FLOOR)')" >> "$GITHUB_OUTPUT"
       - name: codescan
         id: scan
         env:
           IMAGE: ${{ steps.image.outputs.ref }}
+          FLOOR: ${{ steps.floor.outputs.floor }}
         run: |
           mkdir -p dogfood
           rc=0
           # --exceptions: the vendor-blocked advisories (osv-scanner.toml, unexpired) leave codescan's gate and
-          # score too, so its per-leg badges and its score are the agent's (the parity step checks it).
+          # score too (one scorer: the agent imports codescan's), so its badges and score are the agent's.
           # --severity-floor low (owner 2026-11-29): any low-or-higher finding fails the build, as in the org repos.
           docker run --rm --network none --user "$(id -u):$(id -g)" --tmpfs /tmp -e HOME=/tmp \
             -v "$PWD/scan-src:/src:ro" -v "$PWD/.github/scan-policy.json:/policy.json:ro" \
             -v "$PWD/osv-scanner.toml:/exceptions.toml:ro" -v "$PWD/dogfood:/out" \
-            "$IMAGE" scan /src --policy /policy.json --exceptions /exceptions.toml --severity-floor low \
+            "$IMAGE" scan /src --policy /policy.json --exceptions /exceptions.toml --severity-floor low --health-floor "$FLOOR" \
             --format json --out /out/codescan.json \
             --sarif /out/codescan.sarif --md /out/codescan.md --badge /out/codescan-badge.json --badges /out/badges || rc=$?
           if [ -s dogfood/codescan.json ]; then echo "scanned=true" >> "$GITHUB_OUTPUT"; fi
@@ -706,7 +700,7 @@ jobs:
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
           case "$rc" in
             0) ;;
-            1) echo "::error::codescan found gating findings (see the job summary)" ;;
+            1) echo "::error::codescan found gating findings, or a Code Health score below $FLOOR (see the job summary)" ;;
             *) echo "::error::codescan exited $rc: a tool failed or was missing, so the result is incomplete" ;;
           esac
       - name: dogfood artifact
@@ -716,29 +710,6 @@ jobs:
           name: dogfood
           path: dogfood/
           retention-days: 30
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
-        if: steps.scan.outputs.scanned == 'true'
-      - name: health score (agent side)
-        if: steps.scan.outputs.scanned == 'true'
-        working-directory: agent
-        run: |
-          if [ ! -f src/codescan_adapter.py ]; then
-            echo "::error::The agent-side codescan adapter (agent/src/codescan_adapter.py, plan Phase 1b) is not built yet, so the health score and its floor cannot be computed."
-            exit 1
-          fi
-          uv sync --frozen
-          # --exceptions: vendor-blocked advisories in osv-scanner.toml (unexpired) are left out of the
-          # score and listed by name in the summary (owner decision 2026-11-22); expired ones count.
-          uv run python -m src.codescan_adapter ../dogfood/codescan.json --scan-policy ../.github/scan-policy.json \
-            --exceptions ../osv-scanner.toml --badge ../dogfood/health-badge.json >> "$GITHUB_STEP_SUMMARY"
-      # codescan carries an MIT copy of health_score (ratifyr/images codescan/src/codescan/health.py, owner
-      # decision 2026-11-29): the score any other repository's codescan badge shows must be this one.
-      - name: Code Health parity (codescan's own score equals the agent's)
-        if: steps.scan.outputs.scanned == 'true'
-        working-directory: agent
-        run: |
-          uv run python -m src.codescan_adapter ../dogfood/codescan.json --scan-policy ../.github/scan-policy.json \
-            --check-parity >> "$GITHUB_STEP_SUMMARY"
       - name: codescan verdict
         if: steps.scan.outputs.rc != '0'
         run: exit 1
@@ -747,8 +718,7 @@ jobs:
         run: |
           mkdir -p badges
           cp dogfood/codescan-badge.json badges/codescan.json
-          if [ -s dogfood/health-badge.json ]; then cp dogfood/health-badge.json badges/health.json; fi
-          for leg in security maintainability complexity duplication; do
+          for leg in health security maintainability complexity duplication; do
             if [ -s "dogfood/badges/$leg.json" ]; then cp "dogfood/badges/$leg.json" "badges/$leg.json"; fi
           done
       - if: always() && steps.scan.outputs.scanned == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -800,20 +770,24 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           BEFORE: ${{ github.event.before }}
         run: |
-          inputs='^agent/sandbox-image/|^agent/src/gates/|^agent/src/(config_names|full_read_checks|failure_classification|text_truncate|probe_schema|fake_idp)\.py$|^\.github/workflows/ci\.yml$|^\.github/base-images\.lock$|^agent/src/sandbox/tools\.lock\.json$'
+          inputs='^agent/sandbox-image/|^agent/src/gates/|^agent/src/(config_names|full_read_checks|failure_classification|text_truncate|probe_schema|fake_idp)\.py$|^\.github/workflows/ci\.yml$|^\.github/base-images\.lock$|^scripts/sandbox-selftests\.sh$|^agent/src/sandbox/tools\.lock\.json$'
+          pin_inputs='^\.github/codescan\.digest$|^agent/uv\.lock$|^agent/pyproject\.toml$|^agent/sandbox-image/Dockerfile$|^\.github/workflows/ci\.yml$'
           case "$EVENT" in
             pull_request) range="$BASE...HEAD" ;;
             push) range="$BEFORE..HEAD" ;;
-            *) echo "run=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            *) printf 'run=true\npin=true\n' >> "$GITHUB_OUTPUT"; exit 0 ;;
           esac
           if ! changed=$(git diff --name-only "$range" 2>/dev/null); then
-            echo "run=true" >> "$GITHUB_OUTPUT"  # an unknown base (a new branch): build
-          elif printf '%s\n' "$changed" | grep -Eq "$inputs"; then
+            printf 'run=true\npin=true\n' >> "$GITHUB_OUTPUT"  # an unknown base (a new branch): build
+            exit 0
+          fi
+          if printf '%s\n' "$changed" | grep -Eq "$inputs"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "::notice::No sandbox build input changed in $range; the sandbox selftests did not run here (they run nightly)."
           fi
+          if printf '%s\n' "$changed" | grep -Eq "$pin_inputs"; then echo "pin=true" >> "$GITHUB_OUTPUT"; else echo "pin=false" >> "$GITHUB_OUTPUT"; fi
       - name: free disk space
         if: steps.changed.outputs.run == 'true'
         run: |
@@ -830,7 +804,28 @@ jobs:
           for key in BASE_IMAGE; do args+=(--build-arg "$(grep -E "^$key=" .github/base-images.lock)"); done
           scripts/security-checks/build-image.sh ratifyr-sandbox:latest agent/sandbox-image "${args[@]}" --build-context src=agent/src --build-context repo=.
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
-        if: steps.changed.outputs.run == 'true'
+        if: steps.changed.outputs.run == 'true' || steps.changed.outputs.pin == 'true'
+      # One codescan, two pins: the agent imports codescan's parsers and scorer (agent/uv.lock: ratifyr-codescan at
+      # an images commit) and its scan boxes run the scanners of the image .github/codescan.digest pins. The codescan
+      # package inside that image must be byte-identical to the one the lock installs, so the parsers read the
+      # scanner versions codescan's smoke tested them with. A daily image with unchanged codescan code passes; one
+      # whose codescan code moved fails until a person moves the lock's commit too. Here, in a job main's ruleset
+      # requires (dogfood is not), so such a Renovate digest PR waits instead of merging on green. (The sandbox's
+      # copy of codescan's stdlib leaves is held to the lock's commit by pipeline_layout's self-check.)
+      - name: codescan pin (the image's codescan package is the one agent/uv.lock installs)
+        if: steps.changed.outputs.pin == 'true'
+        run: |
+          IMAGE="ghcr.io/ratifyr/codescan@$(tr -d '[:space:]' < .github/codescan.digest)"
+          sum='import codescan, hashlib, pathlib; r = pathlib.Path(codescan.__file__).parent; h = hashlib.sha256()
+          for k, p in sorted((x.relative_to(r).as_posix(), x) for x in r.rglob("*") if x.is_file() and "__pycache__" not in x.parts): h.update(k.encode() + b"\0" + p.read_bytes())
+          print(h.hexdigest())'
+          image_sum=$(docker run --rm --network none --entrypoint /opt/ratifyr/codescan/venv/bin/python "$IMAGE" -c "$sum")
+          locked_sum=$(cd agent && uv sync --frozen -q && uv run python -c "$sum")
+          if [ -z "$image_sum" ] || [ "$image_sum" != "$locked_sum" ]; then
+            echo "::error file=agent/pyproject.toml::The codescan package in the image .github/codescan.digest pins differs from the one agent/uv.lock installs (ratifyr-codescan's images commit). Move agent/pyproject.toml's [tool.uv.sources] rev to the image's org.opencontainers.image.revision label (then uv lock, and the sandbox Dockerfile's codescan-src commit), or pin an image built from the locked code."
+            exit 1
+          fi
+          echo "codescan pin: the image and agent/uv.lock carry the same codescan package ($image_sum)"
       # The same script release.yml runs on every candidate: ZAP (no network), fake IdP, Playwright
       # wrapper, the run-as-agent boundary, the turn watchdog's scope and the bootstrap fixtures.
       - name: sandbox selftests (L0 + L1)
@@ -846,7 +841,7 @@ jobs:
   # Commits every badge artifact this run produced to the `badges` branch: pushes to main only. The
   # `badges` ruleset admits pushes from GitHub Actions alone; `main`'s blocks GITHUB_TOKEN pushes.
   publish-badges:
-    needs: [frontend, agent, tests, db-badge, bicep, sast, quality, oss, license, secrets, dogfood, images]
+    needs: [frontend, agent, tests, db-badge, sast, quality, oss, license, secrets, dogfood, images]
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

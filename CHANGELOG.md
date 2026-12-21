@@ -13,7 +13,7 @@ All notable changes to ratifyr are recorded here. The format follows
   of the code, no network and no credentials. Moving the scan image's digest (`AIDW_SCAN_IMAGE`)
   updates the scanners without rebuilding the sandbox, and Code Health no longer holds agent work
   while it scans. Live-tree scans now see only the files the next commit would hold, so a secret in
-  a gitignored `.env` is no longer reported. Hosts pull the scan image (about 9.4 GB) when a session
+  a gitignored `.env` is no longer reported. Hosts pull the scan image (about 0.8 GB to download, 4.8 GB on disk) when a session
   starts ([docs/SANDBOX.md](docs/SANDBOX.md)). The sandbox image ships no scanner: the quick checks
   while code is written run the scan image's own bandit and eslint-security toolchain, which the host
   mounts read-only into every sandbox.
@@ -78,6 +78,13 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Changed
 
+- **One scan core, one scorer**: the scanner parsers, gating, scan-policy validation, the Code Health
+  score and the Code Health part of the Metrics Report now come from ratifyr/images' codescan package
+  (MIT), which ratifyr imports at exactly the code inside its pinned codescan image (a CI check). codescan's own
+  score and report (its CLI, GitHub Action and MCP server) are therefore exactly ratifyr's Code Health.
+- **Metrics Report page**: the Report tab and downloaded reports carry the Bancroftway lockup and the
+  product footer, light only, like the rest of the app.
+
 - License: ratifyr is now under the Business Source License 1.1 (`BUSL-1.1`), not MIT. Evaluation
   and non-production use are free for anyone; individuals, non-profit organizations, government
   institutions and OSI-licensed public projects also get free production use; a for-profit needs a
@@ -112,6 +119,9 @@ All notable changes to ratifyr are recorded here. The format follows
 - The Entra ID sign-in provider and App Roles.
 - The Claude subscription-token credential. A pasted subscription token is refused; use an
   Anthropic API key.
+- The Azure Container Apps template (`infra/`) and its CI check. It provisioned Azure SQL Database,
+  which releases after the last SQL Server release no longer use; see
+  [docs/DEPLOY-AZURE.md](docs/DEPLOY-AZURE.md).
 
 ### Fixed
 
@@ -131,7 +141,8 @@ All notable changes to ratifyr are recorded here. The format follows
 - A cached organization result is honoured for at most 30 minutes during a GitHub outage.
 - Sandbox hardening: setuid and setgid bits stripped except `sudo`, all capabilities dropped but
   four, and a seccomp profile.
-- Dependencies updated, clearing 153 known vulnerabilities. One advisory remains open, zod 3.x,
+- Dependencies updated, clearing 153 known vulnerabilities, and semver raised to 7.8.6 and 6.3.2
+  (CVE-2026-137201, a slow range parse). One advisory remains open, zod 3.x,
   as the vendor-blocked exception described in [SECURITY.md](SECURITY.md).
 - Complexity, duplication and static-analysis findings fixed across the codebase.
 - The final branch check before a pull request accepts only the platform's own provenance line

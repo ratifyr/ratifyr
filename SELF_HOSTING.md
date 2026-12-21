@@ -18,7 +18,7 @@ controller of your deployment.
   for x86-64 only.
 - Docker Engine 27 or later with the Compose plugin (`docker compose version`).
 - 5 to 7 GB of image downloads on the first start, and more for each session's sandbox image.
-- About 9.4 GB more for the scan image (`ghcr.io/ratifyr/codescan`), pulled when the first session
+- About 4.8 GB more (0.8 GB to download) for the scan image (`ghcr.io/ratifyr/codescan`), pulled when the first session
   starts: the full check runs in short-lived containers started from it, and every sandbox mounts its
   quick-check tools ([docs/SANDBOX.md](docs/SANDBOX.md)). A session does not start without it, so a host
   with no registry access needs it pulled beforehand, at the digest `AIDW_SCAN_IMAGE` or the release pins.

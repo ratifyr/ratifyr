@@ -50,8 +50,11 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
+
+from codescan import settings as codescan_settings
 
 from . import runtime_settings
 
@@ -192,6 +195,12 @@ _SETTINGS: dict[str, _Setting] = {
     # read, so more of them than this makes the result `unknown` (enforced unless a repo admin opts
     # out, P31) -- never `none`.
     # pos_int (R51): a 0 cap would make every repo `unknown`.
+    "AIDW_TECH_STACK_AUTO_DETECT": _Setting(
+        "bool", "AIDW_TECH_STACK_AUTO_DETECT", "1", "repo_scan",
+        "Whether the Tech Stack step detects an existing repository's stack from its manifests and lockfiles, with no model call and no review wait.",
+        "On (default) approves an existing repo's stack within seconds; off falls back to the model explore-and-draft pass followed by a human review, which takes minutes.",
+        "true/false",
+    ),
     "AIDW_CONFIG_INVENTORY_MAX_FILES": _Setting(
         "pos_int", "AIDW_CONFIG_INVENTORY_MAX_FILES", "60", "repo_scan",
         "Most files a config scan reads: the Tech Stack step's sign-in and config-key detection, and the after-turn scan of the settings the code reads.",
@@ -1509,6 +1518,31 @@ def __getattr__(name: str):
     # a profiler ever says config reads are hot -- they won't be next to an LLM turn.
 
 
+# codescan (ratifyr/images, MIT: the scan core, Code Health scorer and report ratifyr imports) reads every setting through
+# codescan.settings. Bound here, at this module's import, before anything can scan: a name resolves as this module's own
+# live setting (an org override, a patch.object in a self-check), and the scan image's install facts that live in
+# repo_scan come from there. Strict: a name neither defines raises AttributeError, never codescan's own default, so a
+# setting codescan adds later cannot hide from Org Settings (_demo_codescan_binding resolves every one).
+_CODESCAN_FACTS = {  # codescan setting -> repo_scan attribute (image facts, not tunables)
+    "TOOL_BINARIES": "_BIN", "TRIVY_DB_DIR": "TRIVY_DB_DIR", "TRIVY_NO_DB": "TRIVY_NO_DB",
+    "SEMGREP_RULES_DIR": "SEMGREP_RULES_DIR", "OSV_DB_DIR": "OSV_DB_DIR_SH", "SECRET_SCAN_TOOLS": "SECRET_TOOL_NAMES",
+}
+
+
+class _CodescanSettings:
+    """The view codescan.settings reads once bound: ratifyr's live settings and its scan image's facts."""
+
+    def __getattr__(self, name: str) -> Any:
+        if name in _CODESCAN_FACTS or name == "KNOWN_SCAN_TOOLS":
+            from . import repo_scan  # local: repo_scan imports this module
+
+            return frozenset(repo_scan.TOOLS_BY_NAME) if name == "KNOWN_SCAN_TOOLS" else getattr(repo_scan, _CODESCAN_FACTS[name])
+        return getattr(sys.modules[__name__], name)
+
+
+codescan_settings.bind(_CodescanSettings())
+
+
 # ============================================================================================
 # Public accessors for the Settings API (task 7) -- keep _SETTINGS/_PARSERS/_FORMATTERS private
 # (implementation detail) while giving sessions_api.py a small, stable surface to build the
@@ -1919,6 +1953,27 @@ def _demo_report_settings() -> None:
         assert "criterion 5" in _copy and "metrics_nodes" not in _copy and "internal" not in _copy, _name
 
 
+def _demo_codescan_binding() -> None:
+    """codescan reads every one of its settings from ratifyr (strict binding): a name ratifyr does not define fails
+    here, not at a scan; an override reaches codescan; the image facts are repo_scan's."""
+    from unittest import mock
+
+    from . import repo_scan
+
+    unresolved = []
+    for name in sorted(codescan_settings.NAMES):
+        try:
+            getattr(codescan_settings, name)
+        except AttributeError:
+            unresolved.append(name)
+    assert not unresolved, f"codescan settings ratifyr does not define (add them to _SETTINGS or _CODESCAN_FACTS): {unresolved}"
+    me = sys.modules[__name__]
+    with mock.patch.object(me, "LIZARD_MAX_CCN", 7):
+        assert codescan_settings.LIZARD_MAX_CCN == 7
+    assert codescan_settings.TOOL_BINARIES is repo_scan._BIN
+    assert codescan_settings.KNOWN_SCAN_TOOLS == frozenset(repo_scan.TOOLS_BY_NAME)
+
+
 def _demo() -> None:
     """Offline self-check: `cd agent && uv run python -m src.config`. No live DB in this
     environment -- exercises the parser/formatter round-trip and the env/default fallback, not a
@@ -1927,6 +1982,7 @@ def _demo() -> None:
     _demo_round_trips()
     _demo_accessors()
     _demo_report_settings()
+    _demo_codescan_binding()
     print("config self-check: ok (env/default fallback, parser/formatter round-trip, exclusion coexistence)")
 
 

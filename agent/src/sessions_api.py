@@ -31,6 +31,8 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 import httpx
 from pydantic import BaseModel
 
+from codescan import redaction
+
 from . import (
     access_policy,
     agent_api_guard,
@@ -55,7 +57,6 @@ from . import (
     repo_test_config,
     repo_design_settings,
     org_settings,
-    redaction,
     repo_auth_settings,
     repo_governance,
     repo_scan_policy,
@@ -5863,23 +5864,13 @@ def _demo_review_endpoints_r27_admin_decides_detection(history, required_setting
         patch.object(preflight_nodes, "stored_posture_payload", as_shown),
     ):
         n_driven = len(driven)
-        with patch.object(repo_governance, "fetch_repo_permissions", perms(push=True, admin=False)):
-            denied = client.post("/sessions/rev-1/review", json=choose)
-        assert denied.status_code == 403 and len(driven) == n_driven and not decided, denied.text
-        assert "Only a repository admin can decide" in denied.json()["detail"], "R17: the admin sentence, not the loosening one"
-        disabled = client.post("/sessions/rev-1/review", json={**choose, "action_id": "submit"})
-        assert disabled.status_code == 400 and len(driven) == n_driven, disabled.text
-        # R27: the admin decides the detection the review SHOWED -- a stale one is a 409, nothing recorded.
-        with patch.object(repo_governance, "fetch_repo_permissions", perms(push=True, admin=True)):
-            stale = client.post("/sessions/rev-1/review", json={**choose, "detected_fingerprint": "0" * 16})
-        assert stale.status_code == 409 and not decided and len(driven) == n_driven, stale.text
-        with patch.object(repo_governance, "fetch_repo_permissions", perms(push=True, admin=True)):
-            chosen = client.post("/sessions/rev-1/review", json=choose)
-        assert chosen.status_code == 202, chosen.text
-        assert decided == [("o", "r", "preserve", "alice")] and acks == [("o", "r", "alice")], (decided, acks)
-        assert history == ["posture_decision", "posture_ack"], history
-        assert driven[-1] == ("rev-1", {"markdown": "# S", "posture_decision": {"posture": "preserve", "decided_by": "alice"}})
-        run_activity.pop_task("rev-1")
+        # The gate no longer offers the admin's enforce/keep choice (it lives in Repository Settings):
+        # with the acknowledgment owed the one offered action is acknowledge_posture; plain Submit and
+        # the old decision ids are not offered (400), nothing driven.
+        for gone in ("posture_preserve", "submit"):
+            with patch.object(repo_governance, "fetch_repo_permissions", perms(push=True, admin=True)):
+                refused = client.post("/sessions/rev-1/review", json={**choose, "action_id": gone})
+            assert refused.status_code == 400 and len(driven) == n_driven and not decided, refused.text
         owed = {**held, "posture": {**held["posture"], "decidable": False, "ack_needed": True}}
         pending["rev-1"] = (Interrupt(value=owed, id="int-ack2"),)
         ack_body = {"stage": "tech-stack", "action_id": "acknowledge_posture", "text": "# S", "github_token": "tok"}
@@ -5900,8 +5891,7 @@ def _demo_review_endpoints_r27_admin_decides_detection(history, required_setting
 
         with patch.object(preflight_nodes, "stored_posture_payload", decided_in_settings):
             fresh = client.get("/sessions/rev-1/review").json()
-        assert [(a["id"], a["enabled"]) for a in fresh["actions"]] == [
-            ("posture_enforce", True), ("posture_preserve", True), ("submit", True)], fresh["actions"]
+        assert [(a["id"], a["enabled"]) for a in fresh["actions"]] == [("submit", True)], fresh["actions"]
         assert fresh["tech_stack"]["posture"]["title"] == review_view.REVIEW_TEXT["posture"]["title"]["preserve"], fresh
         # R61: a greenfield preview of the lock has nothing stored to re-read yet -- kept as is.
         preview = {**held["posture"], "posture": "enforce", "decidable": False,

@@ -24,7 +24,7 @@ from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, ValidationError
 
 from . import config as workflow_config
-from . import access_policy, app_config, config_inventory, git_ops, model_config, repo_auth_settings, repo_design_settings, repo_files, repo_scan, repo_test_config, scratch, session_store, tech_stack_signals, template_loader, workflow_persistence
+from . import access_policy, app_config, config_inventory, git_ops, model_config, repo_auth_settings, repo_design_settings, repo_files, repo_scan, repo_test_config, scratch, session_store, tech_stack_detect, tech_stack_signals, template_loader, workflow_persistence
 from .chat_model import ainvoke_structured, get_chat_model_for_thread
 from .gates.checks import Check, CheckLog
 from .gates.exit_readiness_checks import tech_stack_resolves_test_command
@@ -753,6 +753,36 @@ def _looks_like_extraction_failure(tech_stack: dict[str, Any]) -> bool:
     return True
 
 
+async def _auto_detected_tech_stack(
+    thread_id: str, state: "GraphState", provider: SandboxProvider, detected: dict[str, Any], scanned_keys: list[str]
+) -> dict[str, Any] | None:
+    """First contact with an existing (non-empty) repo that has no approved sidecar: detect its stack from
+    manifests and lockfiles (tech_stack_detect, no model call), verify it exactly as a submit would, and write
+    the approved sidecar -- no draft, no review wait. None (the human gate opens, see
+    prefill_tech_stack_from_repo_file) when detection is off or finds no language, or when verify fails: a
+    failed stack never leaves an approved sidecar behind (_settle_tech_stack's rule). The boot probe is not
+    run here: it ran before any dependency was installed and misread working apps (e2e_nodes._rechecked_tech_stack),
+    and e2e boots the app itself, so `startable` stays absent (every reader defaults it to True)."""
+    if not workflow_config.AIDW_TECH_STACK_AUTO_DETECT:
+        return None
+    if await repo_files.read_repo_file(provider, thread_id, TECH_STACK_MD_PATH) is not None:
+        return None  # a human-authored tech-stack.md is shown for review (prefill), never overwritten
+    stack = await tech_stack_detect.scan(provider, thread_id)
+    if stack is None:
+        return None
+    merged, _changed = _merge_config_signals(stack, detected, scanned_keys)
+    verdict = await verify_tech_stack(thread_id, merged, state, provider)
+    if not verdict.passed:
+        logger.info("auto-detected tech stack failed verification for thread_id=%s; opening the gate:\n%s", thread_id, verdict.feedback)
+        return None
+    await repo_files.write_repo_file(provider, thread_id, TECH_STACK_APPROVED_JSON_PATH, json.dumps(merged, indent=2) + "\n")
+    await repo_files.write_repo_file(provider, thread_id, TECH_STACK_MD_PATH, render_tech_stack_markdown(merged))
+    await git_ops.commit_paths(
+        provider, thread_id, [TECH_STACK_APPROVED_JSON_PATH, TECH_STACK_MD_PATH], "ai-dev-workflow: tech stack detected"
+    )
+    return merged
+
+
 async def hydrate_tech_stack_from_repo_file(
     thread_id: str, state: "GraphState", provider: SandboxProvider
 ) -> dict[str, Any] | None:
@@ -778,7 +808,7 @@ async def hydrate_tech_stack_from_repo_file(
         return None
     detected, scanned_keys = await _detect_and_record(provider, thread_id, greenfield=greenfield)
     if raw is None:
-        return None
+        return await _auto_detected_tech_stack(thread_id, state, provider, detected, scanned_keys)
     try:
         approved = json.loads(raw)
     except json.JSONDecodeError:
@@ -861,6 +891,13 @@ async def prefill_tech_stack_from_repo_file(
             ),
             "greenfield_stub": True,
         }
+    # Existing repo whose auto-detected stack needs a person (sign-in acknowledgment owed, no test command
+    # resolves): the gate opens on the detected stack at once -- no model draft -- and an unedited Submit
+    # settles that same stack (resolve_tech_stack_submission). None (model draft) only when nothing detects.
+    if workflow_config.AIDW_TECH_STACK_AUTO_DETECT:
+        stack = await tech_stack_detect.scan(provider, thread_id)
+        if stack is not None:
+            return {"markdown": render_tech_stack_markdown(stack), "auto_detected": stack}
     return None
 
 
@@ -1497,7 +1534,8 @@ def _with_catalog_stack(tech_stack: dict[str, Any], markdown: str) -> dict[str, 
 
 
 async def _settle_tech_stack(
-    thread_id: str, tech_stack: dict[str, Any], provider: SandboxProvider, state: "GraphState", markdown: str
+    thread_id: str, tech_stack: dict[str, Any], provider: SandboxProvider, state: "GraphState", markdown: str,
+    *, probe: bool = True,
 ) -> SubmitVerified | SubmitVerifyFailed:
     """Task 5 fix #1's shared merge-then-persist tail for resolve_tech_stack_submission's TWO
     settle-and-persist points (a cache hit, and fresh-extraction/extraction-failure-fallback):
@@ -1529,12 +1567,12 @@ async def _settle_tech_stack(
     # short-circuits every later resume straight to the already-approved sidecar, per its own
     # docstring), and a greenfield repo has no application code yet to boot
     # (tech_stack_signals.is_greenfield_repo is exactly "app_discovery's scan found nothing").
-    if not tech_stack_signals.is_greenfield_repo(state):
-        probe = await probe_tech_stack_startability(
+    if probe and not tech_stack_signals.is_greenfield_repo(state):
+        probe_result = await probe_tech_stack_startability(
             provider, thread_id, (state.get("app_scan") or {}).get("candidates") or [], store_held=store_hold,
         )
-        store_hold = probe.pop("store_hold", None) or store_hold  # never into the approved sidecar
-        merged.update(probe)
+        store_hold = probe_result.pop("store_hold", None) or store_hold  # never into the approved sidecar
+        merged.update(probe_result)
     # Verify BEFORE writing: a failed submission must never leave an approved sidecar behind for
     # hydrate_tech_stack_from_repo_file to short-circuit the next run on.
     verdict = await verify_tech_stack(thread_id, merged, state, provider)
@@ -1542,6 +1580,7 @@ async def _settle_tech_stack(
         greenfield_stub = bool(prior.get("greenfield_stub"))
         return SubmitVerifyFailed(verdict, {
             "markdown": markdown, "greenfield_stub": greenfield_stub, **({"store_hold": store_hold} if store_hold else {}),
+            **({"auto_detected": prior["auto_detected"]} if prior.get("auto_detected") else {}),
         })
     await repo_files.write_repo_file(
         provider, thread_id, TECH_STACK_APPROVED_JSON_PATH, json.dumps(merged, indent=2) + "\n"
@@ -1601,6 +1640,13 @@ async def resolve_tech_stack_submission(
     # the PURE extraction result only (before _settle_tech_stack's config_inventory union below) --
     # it's shared across every thread that produces this same markdown, so a merge keyed to one
     # thread's own repo scan must never be written back into it.
+    # An unedited auto-detected draft (prefill_tech_stack_from_repo_file) already IS the structured stack:
+    # no extraction call, and no boot probe (see _auto_detected_tech_stack). An edited one extracts as usual.
+    draft = stage.get("draft")
+    auto_detected = draft.get("auto_detected") if isinstance(draft, dict) else None
+    if auto_detected and markdown == draft.get("markdown"):
+        return await _settle_tech_stack(thread_id, auto_detected, provider, state, markdown, probe=False)
+
     cached = _extract_cache_get(markdown)
     if cached is not None:
         logger.info("tech-stack extraction served from cache for thread_id=%s", thread_id)

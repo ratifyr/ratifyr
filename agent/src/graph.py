@@ -58,7 +58,7 @@ from . import provenance
 from . import preflight_nodes
 from . import repo_files
 from . import repo_scan
-from . import report_text
+from codescan import report_text
 from . import requirements_prd
 from . import tech_stack_signals
 from . import test_hardening_nodes

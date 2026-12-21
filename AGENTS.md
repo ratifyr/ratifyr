@@ -165,3 +165,21 @@ Rules (`scripts/check-design-system.mjs` enforces them in CI and as a Stop hook)
 - A new kind of surface or control gets a new role in `globals.css` (and a line in DESIGN.md if it
   is brand-level), not a one-off class string. A genuine one-off takes
   `// design-ok: <reason>` on that line or the line above.
+
+# The scan core and the Code Health report live in ratifyr/images (codescan)
+
+The scanner parsers, deduplication, path rules, gating, scan-policy validation, the Code Health scorer
+(`health_score`) and the Code Health part of the Metrics Report (category view, `category.html.j2`, the
+branded page) are the `ratifyr-codescan` package: MIT, `images/codescan/src/codescan`, pinned in
+`agent/pyproject.toml` (`[tool.uv.sources]`) to an images commit. Change them there, never by copying them back
+into `agent/src`; ratifyr imports them (`repo_scan`, `repo_scan_policy`, `report_scores`, `code_health`,
+`metrics_report`, `gates/quick_scan`, `gates/remediation_evaluate_checks`). codescan reads its settings through
+`codescan.settings`, which `config.py` binds to ratifyr's live config (strict: `_demo_codescan_binding`).
+
+- Developing against a local images checkout: `cd agent && uv pip install -e ../../images/codescan` (a later
+  `uv sync` returns to the pinned commit).
+- The codescan package at the pinned commit must be byte-identical to the one inside the image
+  `.github/codescan.digest` pins (ci.yml's codescan-pin check). Renovate's daily digest moves pass while codescan's
+  code is unchanged; when it changes, move the commit (usually to the image's `org.opencontainers.image.revision`
+  label, then `uv lock`). The sandbox Dockerfile's `codescan-src` stage names the same commit (pipeline_layout's
+  self-check).

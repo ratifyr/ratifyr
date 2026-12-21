@@ -619,18 +619,21 @@ function WireframeThumbnail({
     window.open(url, "_blank", "noopener");
   }
   return (
-    <div className="flex flex-col gap-1">
+    // Fixed width: a long "fulfils" line wraps instead of stretching the card.
+    <div className="flex w-72 flex-col gap-1">
       {/* design-ok: the whole wireframe thumbnail is the target (a ui-panel card, far above 24px) */}
       <button
         type="button"
-        className="group relative block overflow-hidden ui-panel text-left hover:border-foreground/40"
+        className="group relative block h-[11.25rem] w-72 overflow-hidden ui-panel text-left hover:border-foreground/40"
         onClick={openFullSize}
         title={`Open ${screen} wireframe full-size`}
       >
+        {/* Laid out at a desktop viewport (80rem x 50rem) and scaled to the card (0.225 = 18rem /
+            80rem), so the thumbnail shows the whole screen, not its top-left corner at full size. */}
         <iframe
           sandbox=""
           srcDoc={htmlSource}
-          className="pointer-events-none h-44 w-72 origin-top-left"
+          className="pointer-events-none absolute left-0 top-0 h-[50rem] w-[80rem] origin-top-left scale-[0.225]"
           tabIndex={-1}
           aria-hidden
         />

@@ -77,13 +77,6 @@ export default function SelectPage() {
 
   return (
     <div data-testid="repo-select" className="flex h-full w-full flex-col gap-4 p-6">
-      <div>
-        <h1 className="text-lg font-semibold">Select a repository</h1>
-        <p className="text-sm text-muted-foreground">
-          Choose the GitHub repository and branch to work in.
-        </p>
-      </div>
-
       {/* Missing-settings banners (session- and org-scoped). */}
       <SettingsBanner />
 
@@ -94,6 +87,14 @@ export default function SelectPage() {
           the repo list grew past a fixed height. */}
       <div className="flex min-h-0 flex-1 gap-6">
         <div className="flex w-[23.75rem] shrink-0 flex-col gap-1">
+          {/* The heading sits in the left column, not above both: the branch column starts at the
+              top instead of under a strip that is blank on its side. */}
+          <div className="mb-3">
+            <h1 className="text-lg font-semibold">Select a repository</h1>
+            <p className="text-sm text-muted-foreground">
+              Choose the GitHub repository and branch to work in.
+            </p>
+          </div>
           <span className="text-sm font-medium text-foreground">Repository</span>
           {githubNotConnected ? (
             <p className="text-sm text-muted-foreground">Connect your GitHub account above to browse repositories.</p>
@@ -315,18 +316,6 @@ function RepoBranchSection({
 
   return (
     <>
-      {/* Repo-level entry point (Task: Tickets View, Scope §2) -- deliberately its OWN enablement,
-          not a copy of "Start new session"'s: this view lists tickets across every branch, so it
-          needs a repo, not a resolved branch, and must stay enabled while containerRunning (that's
-          a container-capacity signal, irrelevant to browsing/filing tickets) -- see this task's
-          plan for why literally reusing Start Session's gate would have been wrong. */}
-      <Link
-        href={`/tickets/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`}
-        className="self-start ui-button px-4 py-2 text-sm"
-      >
-        Open Tickets
-      </Link>
-
       {actionError && <p className="text-sm text-danger">{actionError}</p>}
 
       <label className="flex flex-col gap-1">

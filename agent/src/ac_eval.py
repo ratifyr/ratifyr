@@ -32,7 +32,8 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from . import app_config, config, redaction, repo_files, spec_ledger, test_results
+from codescan import redaction
+from . import app_config, config, repo_files, spec_ledger, test_results
 from .config_names import test_config_deps, test_config_unset_deps
 from .text_truncate import truncate_middle
 from .test_results import attributed_ac_ids, attribution_health
@@ -811,7 +812,7 @@ async def _demo_failure_detail_masked() -> None:
     survives the cut), and the message kept is the most recent failing attempt's."""
     from unittest import mock
 
-    from . import redaction
+    from codescan import redaction
 
     secret = 'tok_Zq9"Zq9Zq9Zq9Zq9Zq9Zq9Zq9'  # a quote, so its JSON-escaped form differs from the raw one
     name = "[US-0001.1] saves the note"

@@ -1043,6 +1043,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | querystring-es3 | UNKNOWN | MIT |
 | quick-format-unescaped | 4.0.4 | MIT |
 | range-parser | 1.2.1 | MIT |
+| ratifyr-codescan | 1.0.1 | MIT |
 | raw-body | 3.0.2 | MIT |
 | raw-body | UNKNOWN | MIT |
 | react | 19.2.8 | MIT |
@@ -1114,8 +1115,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | schema-utils | UNKNOWN | MIT |
 | schema-utils | UNKNOWN | MIT |
 | secure-json-parse | 2.7.0 | BSD-3-Clause |
-| semver | 7.8.5 | ISC |
-| semver | 7.8.5 | ISC |
+| semver | 7.8.6 | ISC |
+| semver | 7.8.6 | ISC |
 | semver | 7.8.6 | ISC |
 | semver | 7.8.6 | ISC |
 | semver | 7.8.6 | ISC |

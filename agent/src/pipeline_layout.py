@@ -291,7 +291,54 @@ def _assert_sandbox_leaves_dependency_free() -> int:
         assert path.is_file(), f"the sandbox Dockerfile COPYs {rel} but agent/src/{rel} does not exist"
         offenders = re.findall(r"^(?:from \.|from src\b|import src\b)[^\n]*", path.read_text(encoding="utf-8"), flags=re.M)
         assert not offenders, f"{rel} is COPYed into the sandbox but has a module-level project import: {offenders}"
+    _assert_sandbox_codescan(dockerfile, [src / rel for rel in leaves])
     return len(leaves)
+
+
+def _imports(path: Path) -> list[tuple[str, list[str], int]]:
+    """Every import statement in a Python file, at any depth: (module, the names imported from it, relative level)."""
+    import ast
+
+    found: list[tuple[str, list[str], int]] = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            found += [(alias.name, [], 0) for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            found.append((node.module or "", [alias.name for alias in node.names], node.level))
+    return found
+
+
+def _assert_sandbox_codescan(dockerfile: str, leaves: list[Path]) -> None:
+    """The codescan modules the sandbox leaves import (`import codescan.x`, `from codescan.x import`, `from codescan
+    import x`) come from the Dockerfile's codescan-src stage: each is COPYed into /opt/aidw-hooks/codescan/, imports
+    only the standard library (only those files are there), and the stage fetches the very commit agent/uv.lock pins
+    for ratifyr-codescan, so a Stop hook and the agent run the same parser."""
+    import re
+    import sys
+
+    import codescan
+
+    line = re.search(r"^COPY --from=codescan-src (.+) /opt/aidw-hooks/codescan/$", dockerfile, flags=re.M)
+    assert line, "no `COPY --from=codescan-src <files> /opt/aidw-hooks/codescan/` line in the sandbox Dockerfile"
+    copied = set(line.group(1).split())
+    for leaf in leaves:
+        for module, names, level in _imports(leaf):
+            if level or (module != "codescan" and not module.startswith("codescan.")):
+                continue
+            for wanted in names if module == "codescan" else [module.split(".")[1]]:
+                assert f"{wanted}.py" in copied, f"{leaf.name} imports codescan.{wanted}, which the sandbox Dockerfile does not COPY"
+    package = Path(codescan.__file__).resolve().parent
+    for name in copied:
+        for module, _names, level in _imports(package / name):
+            assert not level and module.split(".")[0] in sys.stdlib_module_names, (
+                f"codescan/{name} is COPYed into the sandbox alone but imports {'.' * level}{module}: only the standard "
+                "library is there")
+    lock = (Path(__file__).resolve().parents[1] / "uv.lock").read_text(encoding="utf-8")
+    locked = re.search(r"images\.git\?subdirectory=codescan&rev=([0-9a-f]{40})", lock)
+    added = re.search(r"^ADD https://github\.com/ratifyr/images\.git#([0-9a-f]{40}):codescan/src/codescan /$", dockerfile, flags=re.M)
+    assert locked and added and locked.group(1) == added.group(1), (
+        "the sandbox Dockerfile's codescan-src commit must equal the ratifyr-codescan commit agent/uv.lock pins: "
+        f"{added and added.group(1)} vs {locked and locked.group(1)}")
 
 
 def _unreferenced_checks(checks: list[Check]) -> list[str]:
@@ -505,6 +552,13 @@ def _demo_yolo_flip(dataclasses: Any, described: Any, p: Any) -> None:
 
     leaves = _assert_sandbox_leaves_dependency_free()
     assert leaves >= 13, f"only {leaves} sandbox leaf modules found -- Dockerfile path wrong?"
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:  # every import form, nested ones too
+        sample = Path(tmp) / "sample.py"
+        sample.write_text("import codescan.rules\nfrom codescan import sarif as s\ndef f():\n    import jinja2\n"
+                          "    from . import x\n", encoding="utf-8")
+        assert _imports(sample) == [("codescan.rules", [], 0), ("codescan", ["sarif"], 0), ("jinja2", [], 0),
+                                    ("", ["x"], 1)], _imports(sample)
 
     # R2: every exec says who runs it (Auth Phase 3a, Task 3 closed). The rule itself first: a call
     # with no runs_as, an explicit runs_as=None or only the retired trusted=True is unclassified; a

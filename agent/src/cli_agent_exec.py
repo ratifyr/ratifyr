@@ -28,7 +28,7 @@ from . import agent_sweep
 from . import config
 from . import run_event_store
 from . import run_event_stream
-from .redaction import mask_known, secrets_for
+from codescan.redaction import mask_known, secrets_for
 from .run_events import RunEvent, RunEventType
 from .sandbox.provider import PLATFORM_TMP, SandboxProvider
 
@@ -1356,7 +1356,7 @@ def _demo_turn_sweep_and_slots() -> tuple[Any, ...]:
     import tempfile
     from unittest.mock import patch
 
-    from .redaction import forget_secrets, register_secrets
+    from codescan.redaction import forget_secrets, register_secrets
 
     planted = "pw;'$(v) 1\"q"
 

@@ -124,6 +124,10 @@ if __name__ == "__main__":  # pragma: no cover
     # so CI's demo loop (every module with a _demo runs as `python -m`) never connects.
     import sys
 
+    if sys.argv[1:] == ["--apply"]:
+        from .env_bootstrap import bootstrap_env
+
+        bootstrap_env()  # the repo-root .env, as main.py loads it: a dev machine keeps its AIDW_DB_* values there
     if sys.argv[1:] == ["--apply"] and conn.needs_move():
         # E10: an install still on SQL Server, before selfhost-init added the PostgreSQL passwords. Succeeding lets
         # the agent start and explain (main.NEEDS_MOVE_TEXT); failing would stop the whole stack with less said.

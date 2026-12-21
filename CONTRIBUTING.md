@@ -33,10 +33,12 @@ you are unsure.
 ## Setup
 
 You need Node.js, Python with [uv](https://docs.astral.sh/uv/) 0.13 or later (`uv self update`; agent/pyproject.toml
-pins psycopg's build dependencies by hash, which older uv cannot read), Docker and PostgreSQL 18 (a
-`postgres:18` container works; set the `AIDW_DB_*` values docs/CONFIG.md lists and run
-`cd agent && uv run python -m src.db_bootstrap --apply` once). On Linux, `uv sync` builds psycopg's C module from
-source: it needs a C compiler and libpq's headers with `pg_config` (Debian and Ubuntu: `gcc libpq-dev`).
+pins psycopg's build dependencies by hash, which older uv cannot read), Docker and PostgreSQL 18. On Windows,
+`dev.ps1` sets the database up by itself: it runs a `postgres:18` container (`ratifyr-dev-postgres`), adds the
+`AIDW_DB_*` values to `.env` the first time, and applies migrations on every start. Elsewhere, a `postgres:18`
+container works: set the `AIDW_DB_*` values docs/CONFIG.md lists and run
+`cd agent && uv run python -m src.db_bootstrap --apply` (again after a pull that adds a migration). On Linux,
+`uv sync` builds psycopg's C module from source: it needs a C compiler and libpq's headers with `pg_config` (Debian and Ubuntu: `gcc libpq-dev`).
 
 ```sh
 npm ci

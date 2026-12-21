@@ -4,10 +4,8 @@ ratifyr needs six values before it can start. Everything else has a working defa
 in the app, under **Settings**, once you are signed in.
 
 Both processes read the environment: the repo-root `.env` locally (anything set in the shell wins),
-compose's `.env` on a self-host, and on Azure the Container Apps definition, which takes the secrets
-from the `<namePrefix>-config` Key Vault as Key Vault references (`infra/main.bicep`; the secret
-name is the variable with dashes, `AUTH_SECRET` -> `AUTH-SECRET`). The product itself reads no Key
-Vault. Restart after changing an environment value.
+compose's `.env` on a self-host, and on a container platform the app definition (Azure Container
+Apps can fill them from Key Vault references). The product itself reads no Key Vault. Restart after changing an environment value.
 
 ## 1. Required: six values in `.env`
 
@@ -58,8 +56,7 @@ for headless runs and automated deployments; a value saved in Settings wins. Thr
 names of their own: `ANTHROPIC_API_KEY` (Claude) and `GITHUB_TOKEN` (Copilot) when no key is saved on
 Settings → Organization, and `AGENT_PROVIDER` when no provider is. The sign-in and admin lists
 (`AIDW_ALLOWED_GITHUB_ORGS`, `AIDW_ALLOWED_GITHUB_LOGINS`, `AIDW_ADMIN_GITHUB_ORG`, plus the admin
-list) fall back to the frontend's environment, which is where compose and `infra/main.bicep` set
-them.
+list) fall back to the frontend's environment, which is where compose sets them.
 
 **Secrets created while running** (the org's coding-agent key, each user's GitHub token pair, each
 user's own Claude subscription token, repo config values) are AES-GCM rows in the database (`dbo.platform_secrets`, `dbo.repo_config_secrets`)
@@ -79,7 +76,7 @@ AUTH_GITHUB_ENTERPRISE_URL=       # GitHub Enterprise Server base URL (frontend 
 AGENT_URL=http://localhost:8123   # where the frontend reaches the agent API
 # Public URL of the frontend (Auth.js). https:// unless loopback: the frontend refuses to start on a
 # plain-http AUTH_URL that is not localhost/127.0.0.1/[::1] (src/lib/auth-url.ts). Unset = derived
-# from the request, which needs AUTH_TRUST_HOST=true behind a proxy (the hosted bicep sets it).
+# from the request, which needs AUTH_TRUST_HOST=true behind a proxy.
 AUTH_URL=
 AUTH_TRUST_HOST=
 PORT=8123                         # agent API listen port

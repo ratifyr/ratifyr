@@ -26,11 +26,22 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-from jinja2 import Environment, FileSystemLoader, StrictUndefined
+from jinja2 import FileSystemLoader
 
 from . import config
-from .redaction import redact_text
-from .report_text import clean_text, clip, clip_middle, neutralize_github
+from codescan.redaction import redact_text
+from codescan.report_text import clean_text, clip, clip_middle
+# The Code Health part of the report is codescan's (ratifyr/images, MIT: its own report shows the same section):
+# the display helpers and caps, the category view, the scan-policy and scan-data rows, the shared category
+# template (category.html.j2, through codescan.report.environment) and the branded page.
+from codescan import report as codescan_report
+from codescan.scores import ISSUE_CHARS, TOP_ISSUES
+from codescan.report import (
+    CONTEXT_MAX, EVIDENCE_CELL_CHARS, EVIDENCE_NOTE_CHARS, LABEL_CHARS,
+    scan_policy_block,
+)
+from codescan.report import capped as _capped, code_health_issues as _code_health_issues, count as _count
+from codescan.report import display_code as _code, display_plain as _plain, display_text as _text, evidence as _evidence
 
 logger = logging.getLogger(__name__)
 
@@ -48,15 +59,10 @@ STORIES_MAX = 3
 STORY_CHARS = 80
 NEW_DEPS_MAX = 3
 DEP_CHARS = 60
-BASIS_CHARS = 100
-# Top issues (spec 3.1 rows 7-8, 3 x 120) are code_health.TOP_ISSUES x code_health.ISSUE_CHARS: T4 caps Code
+# Top issues (spec 3.1 rows 7-8, 3 x 120) are codescan.scores.TOP_ISSUES x ISSUE_CHARS: T4 caps Code
 # Health's into its cached section, and App Health's use the same two constants -- one cap, never redefined.
 RISKS_MAX = 3
 RISK_CHARS = 160
-LABEL_CHARS = 32  # category, row, context and criterion labels (code-built, clipped as defense)
-ROW_VALUE_CHARS = 96  # the longest designed value: DAST's counts with all three notes (report_scores.dast_summary)
-CONTEXT_MAX = 3
-CONTEXT_VALUE_CHARS = 40
 CRITERION_LABEL_CHARS = 48
 # App Health's DAST detail (P5 display): the open and filtered alert lists and the found-but-fixed
 # titles, each capped like every other list so the size bound in _demo holds. Code constants, not
@@ -71,9 +77,6 @@ DAST_RESOLVED_CHARS = 100
 # Code constants like the DAST caps; the rows also give way first in _fit, and every row stays in
 # report.json's raw App Health.
 SECURITY_SUMMARY_CHARS = 320  # a block's summary: its criterion's own detail (criterion 7's runs ~230)
-EVIDENCE_ROWS_MAX = 50  # per block table; the rest "+N more"
-EVIDENCE_CELL_CHARS = 80  # a route, URL, origin or final URL (middle clip: both ends survive)
-EVIDENCE_NOTE_CHARS = 200
 DAST_UNSEEN_MAX = 20
 CONFIG_NAMES_MAX = 5  # per configuration list: fill in, set secrets, proposed values (new settings are uncapped, I6)
 CONFIG_NAME_CHARS = 48
@@ -225,49 +228,9 @@ def _settings(inputs: ReportInputs, section: dict, full: bool) -> dict[str, Any]
 # --- text --------------------------------------------------------------------------------------
 
 
-def _text(value: object, limit: int | None, *, middle: bool = False) -> str:
-    """Untrusted text -> display text, in report_text's order: Unicode hygiene, secret redaction,
-    @mention / #ref / closing-keyword neutralizing, then the grapheme-safe clip -- last, so the cap
-    still holds after neutralizing adds its U+2060s, and before escaping, so a clip never splits an
-    entity. `middle` keeps both ends (paths and locations: the file name and line survive).
-    `limit=None` skips the clip, for text another module already clipped (Code Health's top issues,
-    T4, which neutralizes before its clip too)."""
-    s = neutralize_github(redact_text(clean_text(value)))
-    if limit is not None:
-        s = clip_middle(s, limit) if middle else clip(s, limit)
-    return s
-
-
-def _code(value: object, limit: int | None) -> str:
-    """An untrusted identifier shown inside <code> (a path, location, test or route): hygiene,
-    redaction and a middle clip. Not neutralized: GitHub links no mention or issue reference inside
-    <code> (spec 4.1), and a U+2060 there would break a copied path."""
-    s = redact_text(clean_text(value))
-    return s if limit is None else clip_middle(s, limit)
-
-
-def _plain(value: object, limit: int, *, middle: bool = False) -> str:
-    """Trusted identifiers (owner, repo, branch, sha): hygiene and clip only. Redaction would eat a
-    40-hex sha; neutralizing is pointless inside <code>."""
-    s = clean_text(value)
-    return clip_middle(s, limit) if middle else clip(s, limit)
-
-
-def _capped(values: object, max_items: int, chars: int, *, code: bool = False) -> dict:
-    """`code=True`: identifiers rendered in <code> (_code: middle clip, never neutralized)."""
-    texts = (_code(v, chars) if code else _text(v, chars) for v in (values or []))
-    items = [t for t in dict.fromkeys(texts) if t]
-    return {"items": items[:max_items], "more": max(0, len(items) - max_items)}
-
-
 def _strip_readiness(text: str) -> str:
     """The text without any sentence that claims the change is ready (used while the verdict is No)."""
     return " ".join(s for s in _SENTENCE_SPLIT.split(text) if not _READINESS_CLAIM.search(s))
-
-
-def _count(value: object) -> int | None:
-    """The value when it is a non-negative int (a bool is not), else None."""
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 def _criterion_order(result: Any) -> tuple[int, str]:
@@ -325,24 +288,10 @@ def _links(
 # --- parts -------------------------------------------------------------------------------------
 
 
-def _code_health_issues(category: dict | None) -> dict:
-    """Code Health's top issues as T4 built and capped them (merge ruling 29): text hygiene only, no
-    re-clip, no re-count. `[severity] title @ path:line` splits at the last " @ " so the location
-    renders in <code> (spec 4.1)."""
-    issues = (category or {}).get("issues") or {}
-    items = []
-    for raw in issues.get("items") or []:
-        head, sep, tail = clean_text(raw).rpartition(" @ ")
-        items.append({"text": _text(head, None), "code": _code(tail, None)} if sep else {"text": _text(raw, None), "code": ""})
-    return {"items": items, "more": _count(issues.get("more")) or 0}
-
-
 def _app_health_issues(criteria: list | None) -> dict:
     """App Health's top issues (spec 3.1): the items of its not-met criteria in criterion order
     (`criteria` is sorted), deduplicated, capped like Code Health's. Each is an identifier-led line
     (a file, test or route), so it renders in <code>."""
-    from .code_health import ISSUE_CHARS, TOP_ISSUES  # local: code_health pulls in repo_scan
-
     texts = [
         _code(item.text, ISSUE_CHARS)
         for c in criteria or [] if str(c.id) in _APP_HEALTH_CRITERIA and c.status == "not_met"
@@ -396,32 +345,6 @@ _ROUTE_VERDICTS = {"ok": "ok", "not_found": "not found on this tier (not blockin
 _UI_PROBE_VERDICTS = {"passed": "pass", "failed": "FAIL", "not_measured": "not measured (no route scanned)"}
 _ROUTE_SOURCES = {"launch": "launch report", "api": "launch API route", "rule": "plan access rule",
                   "rule_write": "plan access rule (non-GET)", "param": "sample id", "spec": "test suite"}
-
-
-def _evidence(title: str, summary: str, notes: list[str], head: list[str], code_cols: list[int], rows: list[list[str]]) -> dict:
-    """One evidence block as displayed: title, summary, non-empty notes, table head, the code columns and the
-    rows capped with a +N more tail."""
-    return {"title": title, "summary": summary, "notes": [n for n in notes if n], "head": head, "code_cols": code_cols,
-            "rows": {"items": rows[:EVIDENCE_ROWS_MAX], "more": max(0, len(rows) - EVIDENCE_ROWS_MAX)}}
-
-
-def _scan_policy_block(code_health: dict) -> dict | None:
-    """Code Health's scan policy evidence block (repo_scan_policy): every scope the repository's admins
-    declared, the number of findings it took out of the score, and why -- rendered whenever a policy
-    exists, a zero count included, so a scoped score always reads as one. None = no policy."""
-    scoped = [s for s in code_health.get("scoped") or [] if isinstance(s, dict)]
-    if not scoped:
-        return None
-    removed = sum(_count(s.get("count")) or 0 for s in scoped)
-    return _evidence(
-        "Scan policy", f"{len(scoped)} declared scope(s) took {removed} finding(s) out of the score",
-        ["Declared by a repository admin in Repository Settings; secrets and critical findings are never scoped"],
-        ["Tool", "Rule", "Under", "Removed", "Reason"], [0, 1, 2],
-        [[_code(s.get("tool"), LABEL_CHARS), _code(s.get("rule_id"), EVIDENCE_CELL_CHARS),
-          _code(", ".join(str(p) for p in s.get("paths") or []) or "whole repository", EVIDENCE_CELL_CHARS),
-          str(_count(s.get("count")) or 0), _text(s.get("reason"), EVIDENCE_NOTE_CHARS)]
-         for s in scoped],
-    )
 
 
 def _evidence_note(text: str) -> str:
@@ -608,26 +531,15 @@ def prompt_view(report: dict) -> dict:
     return view
 
 
-def _scan_data_context(code_health: dict, generated_at: str) -> list[dict]:
-    """The Code Health context row stating the vulnerability data's date -- and its age, once past
-    SCAN_DATA_MAX_AGE_DAYS at the time this report was generated. [] when the scan recorded none."""
-    from . import repo_scan  # local: repo_scan is heavy, as report_scores' import notes
-
-    try:
-        when = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
-    except (AttributeError, ValueError):
-        when = datetime.now(timezone.utc)
-    status = repo_scan.scan_data_status(code_health.get("vulnerability_data_as_of"), when)
-    if status is None:
-        return []
-    value = f"as of {status['as_of']}" + (f" ({status['age_days']} days old)" if status["notice"] else "")
-    return [{"label": "Vulnerability data", "value": _text(value, CONTEXT_VALUE_CHARS)}]
+# Where ratifyr's scan policy is declared (codescan.report.scan_policy_block names it under the block).
+_POLICY_NOTE = "Declared by a repository admin in Repository Settings; secrets and critical findings are never scoped"
 
 
 def _category_view(key: str, category: dict | None, issues: dict, code_health: dict | None = None, generated_at: str = "") -> dict:
-    """A Category (report_scores) as displayed: every string cleaned and clipped; `issues` is the
-    category's ready issue list (_code_health_issues / _app_health_issues). A missing category in the
-    full scope still renders, as "not measured" with its fixed rows (a row is never omitted)."""
+    """A Category (report_scores) as displayed (codescan.report.category_view); `issues` is the category's ready
+    issue list (_code_health_issues / _app_health_issues). A missing category in the full scope still renders, as
+    "not measured" with its fixed rows (a row is never omitted). Code Health names what it measured and with what
+    (spec 5.1, 12): identical in both scopes."""
     if category is None:
         from .report_scores import CATEGORY_ROWS  # local: report_scores pulls in repo_scan
 
@@ -639,45 +551,17 @@ def _category_view(key: str, category: dict | None, issues: dict, code_health: d
                 for k, label, scored in CATEGORY_ROWS[key]
             ],
         }
-    context = [
-        {"label": _text(x.get("label"), LABEL_CHARS), "value": _text(x.get("value"), CONTEXT_VALUE_CHARS)}
-        for x in (category.get("context") or [])[:CONTEXT_MAX]
-    ]
+    scanned_with: list[dict[str, str]] = []
     if code_health is not None:
-        # The section names what it measured and with what (spec 5.1, 12): identical in both scopes.
         digests = code_health.get("digests") or {}
-        context += [
+        scanned_with = [
             {"label": "Scanned commit", "value": clean_text(code_health.get("sha"))[:DIGEST_CHARS]},
             {"label": "Toolchain", "value": "sandbox toolchain " + clean_text(digests.get("toolchain"))[:DIGEST_CHARS]},
             {"label": "Settings digest", "value": clean_text(digests.get("settings"))[:DIGEST_CHARS]},
         ]
-        degraded = sorted(str(d) for d in code_health.get("degraded") or [])
-        if degraded:
-            context.append({"label": "Tools that failed", "value": _text(", ".join(degraded), CONTEXT_VALUE_CHARS)})
-        context += _scan_data_context(code_health, generated_at)
-    return {
-        "key": key,
-        "label": _text(category.get("label"), LABEL_CHARS),
-        "score": category.get("score"),
-        "status": category.get("status") or "not_measured",
-        "basis": _text(category.get("basis"), BASIS_CHARS),
-        "rows": [
-            {
-                "key": str(row.get("key")),
-                "label": _text(row.get("label"), LABEL_CHARS),
-                "value": _text(row.get("value"), ROW_VALUE_CHARS),
-                "score": row.get("score"),
-                "status": row.get("status") or "not_measured",
-                "scored": bool(row.get("scored", True)),
-            }
-            for row in category.get("rows") or []
-        ],
-        "issues": issues,
-        "context": context,
-        # App Health's evidence blocks (dast, route_probe, prod_routes, ui_probe) are added by build_report
-        # (_security_blocks: they read the criteria); no other category has them.
-        "dast": None,
-    }
+    # App Health's evidence blocks (dast, route_probe, prod_routes, ui_probe) are added by build_report
+    # (_security_blocks: they read the criteria); no other category has them.
+    return codescan_report.category_view(key, category, issues, code_health, generated_at, extra_context=scanned_with)
 
 
 def _blocker_texts(criteria: list | None, extra: list[str], scope: str) -> list[str]:
@@ -801,7 +685,7 @@ def _report_categories(inputs: ReportInputs, section: dict, criteria: list | Non
     }
     if categories["app_health"] is not None and inputs.app_health is not None:
         categories["app_health"].update(_security_blocks(inputs.app_health, criteria))
-    if (policy_block := _scan_policy_block(section)) is not None:
+    if (policy_block := scan_policy_block(section, _POLICY_NOTE)) is not None:
         categories["code_health"]["scan_policy"] = policy_block
     return categories
 
@@ -977,16 +861,9 @@ def _full_part(
 
 @lru_cache(maxsize=1)
 def _template():
-    """The report's Jinja template, built once: autoescaped, strict about undefined values, whitespace-trimmed."""
-    env = Environment(
-        loader=FileSystemLoader(str(_TEMPLATE_DIR)),
-        autoescape=True,  # explicit: select_autoescape would NOT escape a *.html.j2 file
-        undefined=StrictUndefined,
-        trim_blocks=True,
-        lstrip_blocks=True,
-        keep_trailing_newline=False,
-    )
-    return env.get_template(_TEMPLATE_NAME)
+    """The report's Jinja template, built once, in codescan's report environment (autoescaped, strict about undefined
+    values, whitespace-trimmed): it includes codescan's category.html.j2 for each category."""
+    return codescan_report.environment(FileSystemLoader(str(_TEMPLATE_DIR))).get_template(_TEMPLATE_NAME)
 
 
 def render_html(report: dict) -> str:
@@ -1012,35 +889,18 @@ def _with_config_defaults(report: dict) -> dict:
     return {**report, "config": {**cfg, **lists}}
 
 
-_CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
-_STANDALONE_CSS = (
-    ":root{color-scheme:light dark;--fg:#1f2328;--muted:#59636e;--bg:#ffffff;--line:#d1d9e0;--code:#f6f8fa;--link:#0969da}"
-    "@media (prefers-color-scheme:dark){:root{--fg:#f0f6fc;--muted:#9198a1;--bg:#0d1117;--line:#3d444d;--code:#151b23;--link:#4493f8}}"
-    "body{margin:0;padding:16px 20px;background:var(--bg);color:var(--fg);"
-    "font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}"
-    "h2{font-size:20px;margin:0 0 8px}"
-    "h3{font-size:16px;margin:20px 0 6px;padding-bottom:4px;border-bottom:1px solid var(--line)}"
-    "table{border-collapse:collapse;margin:6px 0;width:100%}"
-    "th,td{border:1px solid var(--line);padding:4px 8px;text-align:left;vertical-align:top}"
-    "th{color:var(--muted);font-weight:600}ul{margin:4px 0;padding-left:20px}"
-    "code{background:var(--code);padding:1px 4px;border-radius:4px;font-size:12px;overflow-wrap:anywhere}"
-    "a{color:var(--link)}details{margin:12px 0}summary{cursor:pointer;font-weight:600}"
-)
+# The page's lockup links home; the footer links (DESIGN.md section 21) are ratifyr's.
+_HOME = "https://github.com/ratifyr/ratifyr"
+_LINKS = (("bancroftway.com", "https://bancroftway.com"), ("Source", _HOME),
+          ("License (BUSL-1.1)", "https://github.com/ratifyr/ratifyr/blob/main/LICENSE"))
 
 
 def standalone_html(report: dict) -> str:
-    """The fragment in a self-contained document: its own light/dark stylesheet and a CSP that
-    allows no script, no network and no form. Served to the Report tab's sandboxed iframe and saved
-    by downloads; the fragment itself is never inserted into the app's DOM."""
-    return (
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
-        f"<meta http-equiv=\"Content-Security-Policy\" content=\"{_CSP}\">\n"
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
-        "<title>Metrics Report</title>\n"
-        f"<style>{_STANDALONE_CSS}</style>\n</head>\n<body>\n"
-        + render_html(report)
-        + "\n</body>\n</html>\n"
-    )
+    """The fragment in a self-contained page (codescan.report.standalone_html): the Bancroftway lockup and ratifyr's
+    wordmark, the section 21 footer, and a CSP that allows no script, no network and no form. Served to the Report
+    tab's sandboxed iframe and saved by downloads; the fragment itself is never inserted into the app's DOM."""
+    return codescan_report.standalone_html(render_html(report), "ratifyr", home=_HOME, links=_LINKS,
+                                           year=datetime.now(timezone.utc).year, title="Metrics Report")
 
 
 def _shrinkable(report: dict) -> list[tuple[dict, str]]:
@@ -1124,14 +984,13 @@ def _demo_category(key: str, label: str, n_rows: int, text: str, n_issues: int) 
 def _demo_inputs(text: str = "x", n: int = 3, *, scope: str = "full", **overrides: Any) -> ReportInputs:
     """Every untrusted slot filled with `text` and every list `n` long. Owner and repo stay at
     GitHub's maximum lengths in GitHub's own character set (they also feed the links)."""
-    from . import code_health
     from .exit_criteria import CriterionItem, CriterionResult
 
     category = _demo_category("code_health", "Code Health", 4, text, n)
     # Shaped as T4 builds it: the top issues already capped and clipped, the rest counted.
     category["issues"] = {
-        "items": [clip(f"{text} {i}", code_health.ISSUE_CHARS) for i in range(min(n, code_health.TOP_ISSUES))],
-        "more": max(0, n - code_health.TOP_ISSUES),
+        "items": [clip(f"{text} {i}", ISSUE_CHARS) for i in range(min(n, TOP_ISSUES))],
+        "more": max(0, n - TOP_ISSUES),
     }
     section = {
         "sha": "a" * 40, "scanned_at": "2026-10-08T00:00:00Z", "digests": {"toolchain": "b" * 64, "settings": "c" * 64},
@@ -1848,9 +1707,12 @@ def _demo() -> None:
             assert model_slots(None) is None
             assert model_slots({"pr_title": "T", "change_summary": "S", "needs_setup": ["a"], "risk_notes": ["b"]}) == ModelSlots("T", "S", ("a",), ("b",))
 
-            # --- standalone: own light/dark stylesheet, the CSP, the same fragment, no script. ---
+            # --- standalone: codescan's branded page (DESIGN.md section 21), the CSP, the same fragment (pure ASCII:
+            # anything else as a character reference), no script. ---
             doc = standalone_html(small)
-            assert render_html(small) in doc and f'content="{_CSP}"' in doc and "prefers-color-scheme:dark" in doc
+            assert render_html(small).encode("ascii", "xmlcharrefreplace").decode("ascii") in doc and doc.isascii()
+            assert f'content="{codescan_report.CSP}"' in doc and "<title>Metrics Report" in doc, doc[:400]
+            assert "ratifyr" in doc and "Built by Bancroftway Systems" in doc and _HOME in doc
             assert "<script" not in doc.lower()
 
             # --- shrink: past the limit, lowest-priority list first (the uncapped waiting-test list, then the

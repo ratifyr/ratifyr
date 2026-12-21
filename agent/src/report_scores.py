@@ -19,24 +19,22 @@ Row status vocabulary:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from . import config, repo_scan, zap_report
-from .report_text import round_half_up
+# The category model and the Code Health category are codescan's (ratifyr/images, MIT: its report shows the same
+# category); App Health and Framework below build on its row and blend helpers.
+from codescan.scores import MEASURED, NOT_APPLICABLE, NOT_MEASURED, Category, Row, code_health_category, score_category
+from codescan.scores import NOT_APPLICABLE_TEXT as _NOT_APPLICABLE_TEXT, NOT_MEASURED_TEXT as _NOT_MEASURED_TEXT
+from codescan.scores import category as _category, clamped as _clamped, row as _row
+from codescan.scores import code_health_row as code_health_row  # read as report_scores.code_health_row (exit_criteria)
 
-Row = dict  # {"key","label","value": str,"score": int|None,"status","scored": bool}
-Category = dict  # {"key","label","score","status","basis","rows","issues": {"items","more"},"context"}
+from . import config, repo_scan, zap_report
+
 #   App Health also carries "dast": {"open","filtered": [row], "resolved": [title]} when a complete
 #   scan has detail to show (dast_detail); the Metrics Report renders it as the DAST row's expander.
 
-MEASURED = "measured"
-NOT_MEASURED = "not_measured"
-NOT_APPLICABLE = "not_applicable"
-
-_NOT_MEASURED_TEXT = "not measured"
-_NOT_APPLICABLE_TEXT = "n/a"
 
 # Each category's fixed rows (key, label, scored), in display order. A row is never omitted (spec
 # §3.1): the builders below emit exactly these (the self-check holds them to it), and the report
@@ -50,172 +48,8 @@ CATEGORY_ROWS: dict[str, tuple[tuple[str, str, bool], ...]] = {
     "framework": (("delivery", "Delivery", True), ("first_pass", "First-pass rate", True)),
 }
 
-# lizard's own rule id (repo_scan.parse_lizard): its findings score in Complexity, not Maintainability.
-_COMPLEXITY_RULE_ID = "high-cyclomatic-complexity"
-
-
-def _row(key: str, label: str, value: str, score: int | None, status: str, *, scored: bool = True) -> Row:
-    """One scored row of a category: its key, label, displayed value, 0-100 score, status and whether it counts."""
-    return {"key": key, "label": label, "value": value, "score": score, "status": status, "scored": scored}
-
-
-def _clamped(value: float) -> int:
-    """A raw score rounded half-up and clamped to 0..100."""
-    return max(0, min(100, round_half_up(value)))
-
-
-def _blend(rows: Sequence[Row], weights: dict[str, float]) -> tuple[float | None, str]:
-    """Weighted mean of the measured scored rows' integers, weights renormalized over them."""
-    scored = [r for r in rows if r["scored"]]
-    if any(r["status"] == NOT_MEASURED for r in scored):
-        return None, NOT_MEASURED
-    measured = [r for r in scored if r["status"] == MEASURED]
-    if not measured:
-        return None, NOT_APPLICABLE
-    used = {r["key"]: max(float(weights.get(r["key"]) or 0.0), 0.0) for r in measured}
-    total = sum(used.values())
-    if total <= 0:
-        return None, NOT_MEASURED  # every applicable weight set to 0: nothing defensible to report
-    return sum(r["score"] * used[r["key"]] for r in measured) / total, MEASURED
-
-
-def score_category(rows: list[Row], weights: dict[str, float]) -> tuple[int | None, str]:
-    """(score, status). not_applicable rows redistribute; a scored not_measured row makes the score
-    None/"not_measured"; all rows not_applicable gives None/"not_applicable". ROUND_HALF_UP."""
-    raw, status = _blend(rows, weights)
-    return (None if raw is None else _clamped(raw)), status
-
-
-def _basis(status: str, rows: Sequence[Row], measured_text: str) -> str:
-    """The category's one-line basis: which scored rows could not be measured, 'Nothing to score', or
-    `measured_text` when it was measured."""
-    if status == NOT_MEASURED:
-        missing = [r["label"] for r in rows if r["scored"] and r["status"] == NOT_MEASURED]
-        return "Not measured: " + ", ".join(missing) + " could not be measured"
-    if status == NOT_APPLICABLE:
-        return "Nothing to score"
-    return measured_text
-
-
-def _category(
-    key: str, label: str, rows: list[Row], weights: dict[str, float], measured_text: str,
-    *, multiplier: float = 1.0, issues: Sequence[str] = (), total_issues: int = 0,
-    context: Sequence[dict[str, str]] = (),
-) -> Category:
-    """A report category: the weighted blend of its rows (times `multiplier`, clamped), its status and basis,
-    the rows, the first issues with a count of the rest, and context lines."""
-    raw, status = _blend(rows, weights)
-    return {
-        "key": key, "label": label,
-        "score": None if raw is None else _clamped(raw * multiplier),
-        "status": status,
-        "basis": _basis(status, rows, measured_text),
-        "rows": rows,
-        "issues": {"items": list(issues), "more": max(total_issues - len(issues), 0)},
-        "context": list(context),
-    }
-
 
 # --- Code Health -------------------------------------------------------------------------------
-
-
-def _code_health_nothing_to_scan(key: str, sub: float | None, feeders: Sequence[str], fraction: Any,
-                                 status_by_tool: dict[Any, Any]) -> bool:
-    """Whether an unscored Code Health row is not_applicable (its tools ran cleanly and found nothing to
-    measure) rather than not_measured. A number with a failed feeder misses its input; health_score
-    leaves Security None when no security tool applied (fraction stays 1.0) or when fewer than half of
-    them completed (fraction < 0.5)."""
-    if sub is not None:
-        return False  # a feeding tool failed: the number misses its input
-    if key == "security":
-        return isinstance(fraction, (int, float)) and fraction >= 0.5
-    return all(status_by_tool.get(t) in ("ok", "not_applicable") for t in feeders)
-
-
-def _code_health_rows(subscores: dict[str, Any], values: dict[str, str], degraded: set[Any], fraction: Any,
-                      status_by_tool: dict[Any, Any]) -> list[Row]:
-    """The four Code Health rows in order: measured when the subscore exists and no feeding tool is
-    degraded, else not_applicable or not_measured (_code_health_nothing_to_scan)."""
-    rows: list[Row] = []
-    for key, label, feeders in (
-        ("security", "Security", ()),
-        ("complexity", "Complexity", ("lizard",)),
-        ("duplication", "Duplication", ("jscpd",)),
-        ("maintainability", "Maintainability", ("interrogate", "nosem")),
-    ):
-        sub = subscores.get(key)
-        if sub is not None and not degraded.intersection(feeders):
-            rows.append(_row(key, label, values[key], _clamped(sub), MEASURED))
-            continue
-        nothing_to_scan = _code_health_nothing_to_scan(key, sub, feeders, fraction, status_by_tool)
-        status = NOT_APPLICABLE if nothing_to_scan else NOT_MEASURED
-        rows.append(_row(key, label, _NOT_APPLICABLE_TEXT if nothing_to_scan else _NOT_MEASURED_TEXT, None, status))
-    return rows
-
-
-def code_health_category(
-    health: dict[str, Any], metrics: dict[str, Any], top_issues: list[str], total_issues: int,
-    *, tools: Sequence[dict[str, Any]] = (),
-) -> Category:
-    """Security, Complexity, Duplication and Maintainability from `repo_scan.health_score(...)` run
-    over the Code Health finding set (T4), renormalized HEALTH_WEIGHT_* over these four rows, times
-    the security-tool coverage multiplier (whole score; the Security row shows the raw density
-    score). Coverage, dependencies, accessibility, performance and AC rows are not part of it.
-
-    Each row knows the tools that feed it. A row with a feeding tool in the scan's degraded set
-    (status not ok/not_applicable -- the section's `degraded`) is not_measured even when
-    health_score still computed a number: Maintainability without interrogate's docstring blend
-    would otherwise score HIGHER. Security has no feeder here. scc's kloc only relieves a large app:
-    health_score floors kloc (max(kloc or 0, min)), so a missing kloc scores exactly like the smallest
-    app and can only lower Security, never raise it. The security scanners are not its feeders
-    either: partial security-tool coverage is the whole-score multiplier, and under 50% health_score
-    leaves Security None.
-    A None subscore is not_applicable only when the tools behind it ran cleanly and found nothing
-    to measure (`tools`: the scan's [{name, status}]); otherwise it is not_measured. Empty `tools`
-    is fail-closed: every None is not_measured."""
-    subscores = health.get("subscores") or {}
-    basis = health.get("basis") or {}
-    status_by_tool = {t.get("name"): t.get("status") for t in tools}
-    degraded = {name for name, status in status_by_tool.items() if status not in ("ok", "not_applicable")}
-    complexity = metrics.get("complexity") or {}
-    duplication = metrics.get("duplication") or {}
-    values = {
-        "security": basis.get("security") or "",
-        "complexity": f"mean CCN {complexity.get('mean_ccn')}, max {complexity.get('max_ccn')}",
-        "duplication": f"{duplication.get('percent')}% duplicated",
-        "maintainability": basis.get("maintainability") or "",
-    }
-    rows = _code_health_rows(subscores, values, degraded, health.get("coverage_fraction"), status_by_tool)
-    multiplier = float(health.get("coverage_multiplier") or 1.0)
-    weights = {
-        "security": config.HEALTH_WEIGHT_SECURITY,
-        "complexity": config.HEALTH_WEIGHT_COMPLEXITY,
-        "duplication": config.HEALTH_WEIGHT_DUPLICATION,
-        "maintainability": config.HEALTH_WEIGHT_MAINTAINABILITY,
-    }
-    measured = sum(1 for r in rows if r["status"] == MEASURED)
-    return _category(
-        "code_health", "Code Health", rows, weights,
-        f"Weighted mean of {measured} rows x security-tool coverage factor {multiplier:.2f}",
-        multiplier=multiplier, issues=top_issues, total_issues=total_issues,
-    )
-
-
-def code_health_row(finding: dict[str, Any]) -> str | None:
-    """Which Code Health row a normalized finding dict (T4's section shape) counts against -- the
-    same split health_score scores: lizard -> Complexity, duplication -> Duplication, the rest of
-    maintainability (docstring coverage included) -> Maintainability, graded security categories
-    -> Security. None for anything outside the four rows."""
-    if finding.get("rule_id") == _COMPLEXITY_RULE_ID:
-        return "complexity"
-    category = finding.get("category")
-    if category == "duplication":
-        return "duplication"
-    if category == "maintainability":
-        return "maintainability"
-    if category in repo_scan.SECURITY_GRADING_CATEGORIES:
-        return "security"
-    return None
 
 
 # --- App Health --------------------------------------------------------------------------------

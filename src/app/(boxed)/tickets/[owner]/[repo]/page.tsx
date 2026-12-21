@@ -7,7 +7,7 @@ import { SessionHistory } from "@/components/SessionHistory";
 
 /**
  * Repo-scoped Tickets view (Task: Tickets View, Scope §1) -- every ticket (session) filed against
- * one repo. Entered from `/select`'s "Open Tickets" button (Scope §2); its "+ New Ticket" is the
+ * one repo. Reached by URL only: `/select`'s "Open Tickets" button was removed; its "+ New Ticket" is the
  * New Ticket form's entry point.
  */
 export default function RepoTicketsPage() {
