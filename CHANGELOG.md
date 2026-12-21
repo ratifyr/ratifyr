@@ -13,7 +13,7 @@ All notable changes to ratifyr are recorded here. The format follows
   of the code, no network and no credentials. Moving the scan image's digest (`AIDW_SCAN_IMAGE`)
   updates the scanners without rebuilding the sandbox, and Code Health no longer holds agent work
   while it scans. Live-tree scans now see only the files the next commit would hold, so a secret in
-  a gitignored `.env` is no longer reported. Hosts pull the scan image (about 9.4 GB) when a session
+  a gitignored `.env` is no longer reported. Hosts pull the scan image (about 0.8 GB to download, 4.8 GB on disk) when a session
   starts ([docs/SANDBOX.md](docs/SANDBOX.md)). The sandbox image ships no scanner: the quick checks
   while code is written run the scan image's own bandit and eslint-security toolchain, which the host
   mounts read-only into every sandbox.
