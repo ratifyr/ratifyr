@@ -368,6 +368,14 @@
     },
     {
       "tool": "checkov",
+      "rule_id": "CKV_DOCKER_4",
+      "paths": [
+        "agent/sandbox-image/Dockerfile"
+      ],
+      "reason": "Owner 2026-12-20: the codescan-src stage ADDs codescan's stdlib hook files from ratifyr/images by full git commit id, the one agent/uv.lock pins (pipeline_layout checks): content-addressed, no archive."
+    },
+    {
+      "tool": "checkov",
       "rule_id": "CKV_GHA_7",
       "paths": [
         ".github/workflows/revoke.yml"

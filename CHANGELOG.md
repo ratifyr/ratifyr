@@ -141,7 +141,8 @@ All notable changes to ratifyr are recorded here. The format follows
 - A cached organization result is honoured for at most 30 minutes during a GitHub outage.
 - Sandbox hardening: setuid and setgid bits stripped except `sudo`, all capabilities dropped but
   four, and a seccomp profile.
-- Dependencies updated, clearing 153 known vulnerabilities. One advisory remains open, zod 3.x,
+- Dependencies updated, clearing 153 known vulnerabilities, and semver raised to 7.8.6 and 6.3.2
+  (CVE-2026-137201, a slow range parse). One advisory remains open, zod 3.x,
   as the vendor-blocked exception described in [SECURITY.md](SECURITY.md).
 - Complexity, duplication and static-analysis findings fixed across the codebase.
 - The final branch check before a pull request accepts only the platform's own provenance line
