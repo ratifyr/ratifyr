@@ -32,6 +32,9 @@ dependencies = [
     "pyjwt[crypto]>=2.10",
     "python-dotenv>=1.2.2",
     "pyyaml>=6.0.2",
+    # codescan's scan core, Code Health scorer and report (ratifyr/images, MIT): ratifyr imports them, never copies.
+    # [tool.uv.sources] pins the images commit; it moves only together with .github/codescan.digest.
+    "ratifyr-codescan",
     # Plain uvicorn: [standard] added uvloop, httptools and watchfiles, which nothing imports (the
     # agent is LLM-bound and never runs with --reload); python-dotenv and pyyaml are listed above.
     "uvicorn>=0.52.1",
@@ -63,6 +66,15 @@ build-constraint-dependencies = [
     { requirement = "wheel==0.48.0", hashes = ["sha256:3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab"] },
     { requirement = "packaging==26.4", hashes = ["sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"] },
 ]
+
+[tool.uv.sources]
+# An images commit whose codescan package is byte-identical to the one inside the pinned codescan image
+# (.github/codescan.digest; ci.yml's codescan-pin check), so the parsers run against the scanner versions
+# codescan's smoke tested them with. Renovate leaves it alone (renovate.json5): a daily image with unchanged
+# codescan code still passes, and when the image's codescan code moves a person moves this commit (usually to
+# the image's org.opencontainers.image.revision label) and the sandbox Dockerfile's codescan-src commit with it.
+# Local development against an images checkout: `uv pip install -e ../../images/codescan` (AGENTS.md).
+ratifyr-codescan = { git = "https://github.com/ratifyr/images.git", subdirectory = "codescan", rev = "ff22fa6880c56749470d6ae6f0a308c70d5a702f" }
 
 [tool.pytest.ini_options]
 # Only tests/: the agent root also holds production modules named test_*.py (live-run harnesses).
@@ -123,7 +135,7 @@ files = ["src", "main.py", "run_headless.py"]
 [[tool.mypy.overrides]]
 module = [
     "azure.*", "defusedxml", "defusedxml.*", "pyodbc", "yaml",
-    "failure_classification", "probe_schema", "sast_parsers", "suppression_checks", "test_quality_checks",
+    "failure_classification", "probe_schema", "suppression_checks", "test_quality_checks",
     "text_truncate", "wireframe_linkage_checks", "write_scope_checks",
 ]
 ignore_missing_imports = true
@@ -213,7 +225,6 @@ module = [
     "src.sandbox.azure_aci",
     "src.sandbox.factory",
     "src.sandbox.local_docker",
-    "src.sarif",
     "src.schemas",
     "src.schemas_audit",
     "src.schemas_codegen",
@@ -236,12 +247,13 @@ ignore_errors = true
 extend_exclude = ["sandbox-image", "templates", "agent-work"]
 # The dependency-free leaf modules the gates import by bare name inside the sandbox image.
 known_first_party = [
-    "failure_classification", "probe_schema", "remediation_evaluate_checks", "sast_parsers", "suppression_checks",
+    "failure_classification", "probe_schema", "remediation_evaluate_checks", "suppression_checks",
     "test_quality_checks", "text_truncate", "wireframe_linkage_checks", "write_scope_checks",
 ]
 
 [tool.deptry.package_module_name_map]
 azure-identity = "azure"
+ratifyr-codescan = "codescan"
 
 [tool.deptry.per_rule_ignores]
 # DEP002: aiohttp is a security floor for a transitive dependency (no direct import); azure-identity is

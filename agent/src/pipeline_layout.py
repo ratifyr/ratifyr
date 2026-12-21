@@ -291,7 +291,35 @@ def _assert_sandbox_leaves_dependency_free() -> int:
         assert path.is_file(), f"the sandbox Dockerfile COPYs {rel} but agent/src/{rel} does not exist"
         offenders = re.findall(r"^(?:from \.|from src\b|import src\b)[^\n]*", path.read_text(encoding="utf-8"), flags=re.M)
         assert not offenders, f"{rel} is COPYed into the sandbox but has a module-level project import: {offenders}"
+    _assert_sandbox_codescan(dockerfile, [src / rel for rel in leaves])
     return len(leaves)
+
+
+def _assert_sandbox_codescan(dockerfile: str, leaves: list[Path]) -> None:
+    """The codescan modules the sandbox leaves import (`from codescan.<module> import`) come from the Dockerfile's
+    codescan-src stage: each is COPYed into /opt/aidw-hooks/codescan/, imports no other codescan module (only those
+    files are there), and the stage fetches the very commit agent/uv.lock pins for ratifyr-codescan, so a Stop
+    hook and the agent run the same parser."""
+    import re
+
+    import codescan
+
+    line = re.search(r"^COPY --from=codescan-src (.+) /opt/aidw-hooks/codescan/$", dockerfile, flags=re.M)
+    assert line, "no `COPY --from=codescan-src <files> /opt/aidw-hooks/codescan/` line in the sandbox Dockerfile"
+    copied = set(line.group(1).split())
+    for leaf in leaves:
+        for module in re.findall(r"^\s*from codescan\.(\w+) import", leaf.read_text(encoding="utf-8"), flags=re.M):
+            assert f"{module}.py" in copied, f"{leaf.name} imports codescan.{module}, which the sandbox Dockerfile does not COPY"
+    package = Path(codescan.__file__).resolve().parent
+    for name in copied:
+        local = re.findall(r"^\s*(?:from \.|from codescan\b|import codescan\b)[^\n]*", (package / name).read_text(encoding="utf-8"), flags=re.M)
+        assert not local, f"codescan/{name} is COPYed into the sandbox alone but imports other codescan modules: {local}"
+    lock = (Path(__file__).resolve().parents[1] / "uv.lock").read_text(encoding="utf-8")
+    locked = re.search(r"images\.git\?subdirectory=codescan&rev=([0-9a-f]{40})", lock)
+    added = re.search(r"^ADD https://github\.com/ratifyr/images\.git#([0-9a-f]{40}):codescan/src/codescan /$", dockerfile, flags=re.M)
+    assert locked and added and locked.group(1) == added.group(1), (
+        "the sandbox Dockerfile's codescan-src commit must equal the ratifyr-codescan commit agent/uv.lock pins: "
+        f"{added and added.group(1)} vs {locked and locked.group(1)}")
 
 
 def _unreferenced_checks(checks: list[Check]) -> list[str]:

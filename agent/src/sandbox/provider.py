@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Generic, Protocol, TypeVar
 
 from .. import config
-from ..redaction import forget_secrets
+from codescan.redaction import forget_secrets
 from ..telemetry import traced_exec
 
 

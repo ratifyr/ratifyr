@@ -98,6 +98,11 @@
       "labels": ["dependencies", "needs-human"]
     },
     {
+      "description": "ratifyr-codescan (agent/pyproject.toml [tool.uv.sources], a ratifyr/images commit): its codescan package must be byte-identical to the one inside the pinned codescan image (.github/codescan.digest; ci.yml's codescan-pin check). A person moves it when the image's codescan code moves.",
+      "matchPackageNames": ["ratifyr-codescan"],
+      "enabled": false
+    },
+    {
       "description": "GitHub Actions pinned by SHA with the version as a comment; patch, minor and digest updates merge on green checks.",
       "matchManagers": ["github-actions"],
       "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],

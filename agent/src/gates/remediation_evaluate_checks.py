@@ -35,10 +35,14 @@ the function's default (`True`), since its own scan is always freshly taken.
 from __future__ import annotations
 
 import json
-import re
 import sys
 from collections.abc import Callable
 from typing import Any, ParamSpec
+
+# The platform's backdoor rules and the no_auth_bypass pack (semgrep namespace `aidw-platform`): never accounted
+# for. codescan.rules holds the ids (ratifyr/images, MIT; repo_scan.is_gating gates on the same functions); in the
+# sandbox it is the /opt/aidw-hooks/codescan/ copy beside this file (sandbox-image/Dockerfile, codescan-src).
+from codescan.rules import is_bypass_rule, is_platform_artifact_rule
 
 # Editing scanner config or adding a skip comment is how you make a scanner quiet without making the
 # code safe. Remediation has write access, so this is a real temptation and not a hypothetical one:
@@ -53,28 +57,6 @@ except ImportError:
     # invocation): no package context, so the relative import above raises; both files land flat in
     # /opt/aidw-hooks/, and a script's own directory (sys.path[0]) resolves the absolute form.
     from suppression_checks import diff_by_file, suppression_hits  # type: ignore[no-redef]
-
-# The platform's own backdoor rules (semgrep namespace `aidw-platform`, `aidw-*` ids: the legacy
-# test sign-in seam and its fixed password). Their findings are removed, never explained away:
-# accounted_for refuses them, and repo_scan.is_gating imports this to gate them unconditionally.
-_PLATFORM_ARTIFACT_RULE_RE = re.compile(r"\.aidw-platform\.aidw-")
-
-
-def is_platform_artifact_rule(rule_id: str | None) -> bool:
-    """True for a platform-generated-backdoor rule id. Pure."""
-    return bool(rule_id) and bool(_PLATFORM_ARTIFACT_RULE_RE.search(rule_id))
-
-
-# The no_auth_bypass pack (same namespace, `auth-bypass-*` ids, Phase 2 U2): app code that switches
-# sign-in checks off. Never accounted for either; repo_scan.is_gating gates it outside test files
-# and, on a brownfield repo, unless the run's baseline snapshot already had it (exit criterion 1).
-_BYPASS_RULE_RE = re.compile(r"\.aidw-platform\.auth-bypass-")
-
-
-def is_bypass_rule(rule_id: str | None) -> bool:
-    """True for a no_auth_bypass rule id. Pure."""
-    return bool(rule_id) and bool(_BYPASS_RULE_RE.search(rule_id))
-
 
 def _presence_values(entry: Any) -> list[Any]:
     """Copy of `schemas.presence_values`'s own body (see this module's docstring for why this one

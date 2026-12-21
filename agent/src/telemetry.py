@@ -23,7 +23,7 @@ from langgraph.errors import GraphBubbleUp
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
-from .redaction import redact_text
+from codescan.redaction import redact_text
 
 logger = logging.getLogger(__name__)
 

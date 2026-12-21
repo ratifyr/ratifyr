@@ -2526,6 +2526,7 @@ dependencies = [
     { name = "pyjwt", extra = ["crypto"] },
     { name = "python-dotenv" },
     { name = "pyyaml" },
+    { name = "ratifyr-codescan" },
     { name = "uvicorn" },
 ]
 
@@ -2571,6 +2572,7 @@ requires-dist = [
     { name = "pyodbc", marker = "extra == 'move'", specifier = ">=5.2.0" },
     { name = "python-dotenv", specifier = ">=1.2.2" },
     { name = "pyyaml", specifier = ">=6.0.2" },
+    { name = "ratifyr-codescan", git = "https://github.com/ratifyr/images.git?subdirectory=codescan&rev=ff22fa6880c56749470d6ae6f0a308c70d5a702f" },
     { name = "uvicorn", specifier = ">=0.52.1" },
 ]
 provides-extras = ["move"]
@@ -2584,6 +2586,14 @@ dev = [
     { name = "pytest-timeout", specifier = ">=2.4" },
     { name = "ruff", specifier = ">=0.14" },
     { name = "vulture", specifier = ">=2.14" },
+]
+
+[[package]]
+name = "ratifyr-codescan"
+version = "1.0.0"
+source = { git = "https://github.com/ratifyr/images.git?subdirectory=codescan&rev=ff22fa6880c56749470d6ae6f0a308c70d5a702f#ff22fa6880c56749470d6ae6f0a308c70d5a702f" }
+dependencies = [
+    { name = "jinja2" },
 ]
 
 [[package]]

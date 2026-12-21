@@ -33,6 +33,13 @@ ARG BASE_IMAGE=ghcr.io/ratifyr/toolchain@sha256:00000000000000000000000000000000
 # fails at the notices stage's first COPY, so no image ships without its notices.
 FROM scratch AS repo
 
+# codescan's stdlib-only parsers the Stop hooks import as `codescan.<module>` (quick_scan.py: sast_parsers;
+# remediation_evaluate_checks.py: rules): ratifyr/images' codescan/src/codescan at the commit agent/uv.lock pins
+# for the ratifyr-codescan package, so the hooks run the code the agent runs (pipeline_layout's self-check holds
+# the two commits equal). A commit id names its content; the build fetches it from GitHub.
+FROM scratch AS codescan-src
+ADD https://github.com/ratifyr/images.git#ff22fa6880c56749470d6ae6f0a308c70d5a702f:codescan/src/codescan /
+
 # ── final stage ────────────────────────────────────────────────────────────────────────────────
 # Named so the image.env stage at the very end can build on it (see there).
 FROM ${BASE_IMAGE} AS sandbox
@@ -718,16 +725,10 @@ COPY hooks/check-wireframe-testids-stop.mjs /opt/aidw-hooks/check-wireframe-test
 COPY hooks/check-otel-signal-stop.mjs /opt/aidw-hooks/check-otel-signal-stop.mjs
 COPY --from=src gates/otel_signal_checks.py /opt/aidw-hooks/otel_signal_checks.py
 COPY hooks/check-quick-scan-stop.mjs /opt/aidw-hooks/check-quick-scan-stop.mjs
-# Byte-identical staged copy of agent/src/gates/sast_parsers.py -- the shared bandit/eslint-security
-# raw-extraction module quick_scan.py below imports (Task 6 consolidation: quick_scan.py and
-# repo_scan.py used to each parse this tool output independently). Same build-context constraint
-# and drift-guard convention as every other staged .py file here (sast_parsers.py's own _demo()
-# asserts this file matches its source); re-run `cp ../src/gates/sast_parsers.py
-# hooks/sast_parsers.py` (from agent/sandbox-image) after editing the source and before rebuilding.
-# Must be COPY'd BEFORE quick_scan.py: quick_scan.py imports it as a flat sibling-file module
-# (`import sast_parsers`, no package) when run standalone here, which requires this file to already
-# exist alongside it in /opt/aidw-hooks/. Needs nothing beyond python3's standard library.
-COPY --from=src gates/sast_parsers.py /opt/aidw-hooks/sast_parsers.py
+# codescan's bandit/eslint-security raw extraction (sast_parsers) and its platform rule ids (rules), which
+# quick_scan.py and remediation_evaluate_checks.py import as the `codescan` package beside them (the codescan-src
+# stage above; pipeline_layout checks every `codescan.<module>` a leaf imports is copied here). Stdlib only.
+COPY --from=codescan-src __init__.py sast_parsers.py rules.py /opt/aidw-hooks/codescan/
 # Byte-identical staged copy of agent/src/gates/quick_scan.py -- same build-context constraint and
 # same drift-guard convention as test_quality_checks.py/coverage_parsing.py above (that module's
 # own _demo() asserts this file matches its source, that its two command strings match
@@ -840,7 +841,7 @@ RUN set -eux; \
       '}' \
       > /home/agent/.copilot/config.json; \
     chown -R root:root /etc/claude-code /opt/aidw-hooks; \
-    chmod 0755 /etc/claude-code /opt/aidw-hooks /opt/aidw-hooks/lib /opt/aidw-hooks/schemas; \
+    chmod 0755 /etc/claude-code /opt/aidw-hooks /opt/aidw-hooks/lib /opt/aidw-hooks/schemas /opt/aidw-hooks/codescan; \
     chmod 0644 /etc/claude-code/managed-settings.json /opt/aidw-hooks/require-skills-stop.mjs \
       /opt/aidw-hooks/rtk-pretooluse.mjs \
       /opt/aidw-hooks/check-citation-drop-stop.mjs /opt/aidw-hooks/check-narrative-format-stop.mjs \
@@ -858,7 +859,7 @@ RUN set -eux; \
       /opt/aidw-hooks/check-design-static-stop.mjs /opt/aidw-hooks/design_static_checks.py \
       /opt/aidw-hooks/check-wireframe-testids-stop.mjs /opt/aidw-hooks/wireframe_testid_checks.py \
       /opt/aidw-hooks/check-otel-signal-stop.mjs /opt/aidw-hooks/otel_signal_checks.py \
-      /opt/aidw-hooks/check-quick-scan-stop.mjs /opt/aidw-hooks/sast_parsers.py /opt/aidw-hooks/quick_scan.py \
+      /opt/aidw-hooks/check-quick-scan-stop.mjs /opt/aidw-hooks/codescan/*.py /opt/aidw-hooks/quick_scan.py \
       /opt/aidw-hooks/check-adversarial-stop.mjs /opt/aidw-hooks/adversarial_audit_checks.py \
       /opt/aidw-hooks/check-remediation-stop.mjs /opt/aidw-hooks/remediation_evaluate_checks.py \
       /opt/aidw-hooks/suppression_checks.py \

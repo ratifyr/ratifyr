@@ -38,18 +38,10 @@ import json
 import sys
 from dataclasses import dataclass
 
-try:  # package context (agent/src/gates) -- the normal import path for every in-process caller
-    # (this module's own _demo(), any future caller from within the app).
-    from .sast_parsers import ESLINT_SECURITY_PREFIXES, parse_bandit as _parse_bandit_hits
-    from .sast_parsers import parse_eslint_security as _parse_eslint_hits
-except ImportError:  # standalone script context: staged alone into /opt/aidw-hooks/ (see this
-    # module's own _demo() drift guard and the Dockerfile's byte-identical staged-copy convention,
-    # same as sast_parsers.py itself, staged as a SIBLING file there) -- a relative import has no
-    # parent package to resolve against when this file is executed directly
-    # (`python3 quick_scan.py --check-hook`), so fall back to a flat import of the sibling module
-    # Python's own script-directory sys.path entry already finds.
-    from sast_parsers import ESLINT_SECURITY_PREFIXES, parse_bandit as _parse_bandit_hits  # type: ignore[no-redef]
-    from sast_parsers import parse_eslint_security as _parse_eslint_hits  # type: ignore[no-redef]
+# codescan's stdlib-only parsers (ratifyr/images, MIT): the installed package in-process; in the sandbox the
+# image's /opt/aidw-hooks/codescan/ copy beside this file (sandbox-image/Dockerfile, the codescan-src stage).
+from codescan.sast_parsers import ESLINT_SECURITY_PREFIXES, parse_bandit as _parse_bandit_hits
+from codescan.sast_parsers import parse_eslint_security as _parse_eslint_hits
 
 # Kept as a module attribute (same name as before this refactor) for any external reader that
 # imports it directly from here, though the derivation itself now lives in sast_parsers.py.

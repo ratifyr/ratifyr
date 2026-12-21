@@ -11,7 +11,6 @@
 {% if r.generator %}
 <meta name="generator" content="{{ r.generator.meta }}">
 {% endif %}
-{% set STATUS = {"met": "met", "not_met": "not met", "not_measured": "not measured", "not_applicable": "n/a"} %}
 <h2>Metrics Report</h2>
 <ul>
 <li><code>{{ r.header.owner }}/{{ r.header.repo }}</code> @ <code>{{ r.header.branch }}</code> · commit {% if r.header.sha %}<code>{{ r.header.sha }}</code>{% else %}not measured{% endif %} · {{ r.header.scope_label }} · generated {{ r.header.generated_at }}</li>
@@ -104,59 +103,7 @@
 {% for key in ["code_health", "app_health", "framework"] %}
 {% set c = r.categories[key] %}
 {% if c %}
-<h3>{{ c.label }}</h3>
-<table>
-<tr><th>Measure</th><th>Value</th><th>Subscore</th></tr>
-{% for row in c.rows %}
-<tr><td>{{ row.label }}</td><td>{{ row.value }}</td><td>{{ (row.score if row.status == "measured" else STATUS[row.status]) if row.scored else "context, not scored" }}</td></tr>
-{% endfor %}
-</table>
-{% if key != "framework" %}
-<ul>
-{% for i in c.issues["items"] %}
-<li>{{ i.text }}{% if i.text and i.code %} @ {% endif %}{% if i.code %}<code>{{ i.code }}</code>{% endif %}</li>
-{% else %}
-<li>{{ "Open issues: not measured" if c.status == "not_measured" else "No open issues" }}</li>
-{% endfor %}
-{% if c.issues.more %}
-<li>+{{ c.issues.more }} more</li>
-{% endif %}
-</ul>
-{% endif %}
-{% if c.context %}
-<ul>
-{% for x in c.context %}
-<li>{{ x.label }}: {{ x.value }}</li>
-{% endfor %}
-</ul>
-{% endif %}
-{% for b in [c.scan_policy if c.scan_policy is defined else none, c.route_probe if c.route_probe is defined else none, c.prod_routes if c.prod_routes is defined else none, c.ui_probe if c.ui_probe is defined else none] %}
-{% if b %}
-<details>
-<summary><b>{{ b.title }}</b>: {{ b.summary }}</summary>
-{% if b.notes %}
-<ul>
-{% for n in b.notes %}
-<li>{{ n }}</li>
-{% endfor %}
-</ul>
-{% endif %}
-{% if b.rows["items"] %}
-<table>
-<tr>{% for h in b.head %}<th>{{ h }}</th>{% endfor %}</tr>
-{% for row in b.rows["items"] %}
-<tr>{% for cell in row %}<td>{% if loop.index0 in b.code_cols %}<code>{{ cell }}</code>{% else %}{{ cell }}{% endif %}</td>{% endfor %}</tr>
-{% endfor %}
-</table>
-{% if b.rows.more %}
-<ul>
-<li>+{{ b.rows.more }} more (every row is in report.json)</li>
-</ul>
-{% endif %}
-{% endif %}
-</details>
-{% endif %}
-{% endfor %}
+{% include "category.html.j2" %}
 {% if c.dast is defined and c.dast %}
 <details>
 {% if c.dast.title is defined %}

@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 
 from . import branch_naming, config, github_tokens, secret_store
-from .redaction import mask_known, register_secrets, secrets_for
+from codescan.redaction import mask_known, register_secrets, secrets_for
 from .sandbox.provider import PLATFORM_TMP, TREE_WRITE, SandboxProvider
 
 from .repo_files import validate_repo_relative_path, write_repo_file
@@ -2057,7 +2057,7 @@ async def _demo_sync_from_origin() -> None:
 
     # R10/R12: the push token rides the exec's stdin (the credential helper), never a command, and
     # a failed push's error keeps no trace of it in last_push.
-    from .redaction import forget_secrets
+    from codescan.redaction import forget_secrets
     from .sandbox.provider import sandbox_command
 
     planted = "ghs_planted;'$(push) token"

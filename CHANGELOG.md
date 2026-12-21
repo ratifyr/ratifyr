@@ -78,6 +78,13 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Changed
 
+- **One scan core, one scorer**: the scanner parsers, gating, scan-policy validation, the Code Health
+  score and the Code Health part of the Metrics Report now come from ratifyr/images' codescan package
+  (MIT), which ratifyr imports at exactly the code inside its pinned codescan image (a CI check). codescan's own
+  score and report (its CLI, GitHub Action and MCP server) are therefore exactly ratifyr's Code Health.
+- **Metrics Report page**: the Report tab and downloaded reports carry the Bancroftway lockup and the
+  product footer, light only, like the rest of the app.
+
 - License: ratifyr is now under the Business Source License 1.1 (`BUSL-1.1`), not MIT. Evaluation
   and non-production use are free for anyone; individuals, non-profit organizations, government
   institutions and OSI-licensed public projects also get free production use; a for-profit needs a

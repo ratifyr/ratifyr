@@ -39,9 +39,13 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 
-from . import agent_sweep, code_health_cache, config, repo_scan, repo_scan_policy, report_scores, report_text
-from .redaction import redact_text
-from .sarif import Finding
+from codescan import report_text
+
+from . import agent_sweep, code_health_cache, config, repo_scan, repo_scan_policy, report_scores
+from codescan.redaction import redact_text
+from codescan.sarif import Finding
+# The top-issue line and its caps are codescan's (its report's Code Health section shows the same lines).
+from codescan.scores import ISSUE_CHARS, TOP_ISSUES, issue_text as _issue_text
 
 logger = logging.getLogger(__name__)
 
@@ -54,11 +58,6 @@ logger = logging.getLogger(__name__)
 # only the scan's own output dirs are group-writable (repo_scan.run_repo_scan's root mode).
 EXTRACT_ROOT = "/workspace/scratch/code-health"
 
-# Report shape (spec §3.1 row 7): code constants, like every other cap of the report. The Metrics
-# Report builder renders `category.issues` as given; it must not re-cap these differently.
-TOP_ISSUES = 3
-ISSUE_CHARS = 120
-ISSUE_LOCATION_CHARS = 60
 
 # Bump on any change to how a section is computed or shaped: it is part of the settings digest, so
 # a new version never reuses an old cached section.
@@ -354,16 +353,6 @@ def _finding_dict(finding: Finding) -> dict[str, Any]:
         "category": finding.category,
         "fixable": _fixable(finding),
     }
-
-
-def _issue_text(finding: Finding) -> str:
-    """`[severity] title @ path:line`, neutralized then clipped (report_text's order); the title gives
-    way first, so the middle-clipped location (file name and line) always survives."""
-    path = report_text.clean_text(finding.file)
-    location = report_text.clip_middle(f"{path}:{finding.line}" if finding.line is not None else path, ISSUE_LOCATION_CHARS)
-    title = report_text.neutralize_github(redact_text(report_text.clean_text(finding.title or finding.rule_id)))
-    head, tail = f"[{finding.severity}] ", (f" @ {location}" if location else "")
-    return head + report_text.clip(title, max(ISSUE_CHARS - len(head) - len(tail), 1)) + tail
 
 
 def build_section(

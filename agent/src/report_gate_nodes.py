@@ -32,13 +32,15 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 
-from . import access_policy, code_health, config, exit_criteria, fixer_guard, git_ops, metrics_report, model_config, redaction, repo_files
+from codescan import redaction
+
+from . import access_policy, code_health, config, exit_criteria, fixer_guard, git_ops, metrics_report, model_config, repo_files
 from . import report_inputs, run_event_store, run_event_stream, run_failure, session_store, tech_stack_signals
 from .chat_model import get_chat_model_for_thread, lap_role
 from .gates.remediation_evaluate_checks import is_bypass_rule
 from .infra_retry import call_with_infra_retry
 from .prompt_loader import load_prompt_pair, render_prompt
-from .report_text import clean_text, clip, clip_middle
+from codescan.report_text import clean_text, clip, clip_middle
 from .run_events import RunEvent, RunEventType, encode_io_text
 from .sandbox import registry as sandbox_registry
 from .sandbox.factory import get_sandbox_provider

@@ -20,7 +20,7 @@ from typing import Any
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
-from .redaction import mask_known, mask_value, secrets_for
+from codescan.redaction import mask_known, mask_value, secrets_for
 
 
 class RunEventType(StrEnum):
@@ -120,7 +120,7 @@ def _demo() -> None:
     )
 
     # R12: a value registered for the session is masked in every text field, sizes follow.
-    from .redaction import forget_secrets, register_secrets
+    from codescan.redaction import forget_secrets, register_secrets
 
     planted = "kv;'$(v) 1\nend"
     io_in, io_out, _, _ = encode_io_text([HumanMessage(content=f"use {planted}")], f"got {planted}")

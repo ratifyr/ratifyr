@@ -85,7 +85,7 @@ from .cli_agent_exec import (
     run_turn,
 )
 from .prompt_loader import load_prompt
-from .redaction import redact_text, redact_value
+from codescan.redaction import redact_text, redact_value
 from .run_events import RunEvent, RunEventType
 from .sandbox import SandboxProvider, get_sandbox_provider
 from .tool_grant import grant_env_prefix

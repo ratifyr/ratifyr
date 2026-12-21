@@ -31,6 +31,8 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 import httpx
 from pydantic import BaseModel
 
+from codescan import redaction
+
 from . import (
     access_policy,
     agent_api_guard,
@@ -55,7 +57,6 @@ from . import (
     repo_test_config,
     repo_design_settings,
     org_settings,
-    redaction,
     repo_auth_settings,
     repo_governance,
     repo_scan_policy,
