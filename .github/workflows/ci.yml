@@ -790,7 +790,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           BEFORE: ${{ github.event.before }}
         run: |
-          inputs='^agent/sandbox-image/|^agent/src/gates/|^agent/src/(config_names|full_read_checks|failure_classification|text_truncate|probe_schema|fake_idp)\.py$|^\.github/workflows/ci\.yml$|^\.github/base-images\.lock$|^agent/src/sandbox/tools\.lock\.json$'
+          inputs='^agent/sandbox-image/|^agent/src/gates/|^agent/src/(config_names|full_read_checks|failure_classification|text_truncate|probe_schema|fake_idp)\.py$|^\.github/workflows/ci\.yml$|^\.github/base-images\.lock$|^scripts/sandbox-selftests\.sh$|^agent/src/sandbox/tools\.lock\.json$'
           case "$EVENT" in
             pull_request) range="$BASE...HEAD" ;;
             push) range="$BEFORE..HEAD" ;;
