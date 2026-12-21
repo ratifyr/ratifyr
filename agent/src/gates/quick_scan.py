@@ -17,8 +17,9 @@ the drafting model about something fixable RIGHT NOW, in this turn," using the t
 severity string as plain text. repo_scan.py's parsers stay the source of truth for anything
 persisted/graded; this is a genuinely simpler, ephemeral-use parse, not a competing
 implementation of the same concern. The RAW extraction the two used to duplicate independently
-now lives in `sast_parsers.py` (Task 6) -- `parse_bandit`/`parse_eslint_security` below are thin
-re-exports of it, reshaped into this module's own `QuickFinding`.
+lives in codescan's `sast_parsers` (the ratifyr-codescan package; in the sandbox, its copy in
+/opt/aidw-hooks/codescan/) -- `parse_bandit`/`parse_eslint_security` below are thin re-exports of
+it, reshaped into this module's own `QuickFinding`.
 
 CLI mode (`python3 quick_scan.py --check-hook`, stdin: JSON `{"bandit_json": str|null,
 "eslint_json": str|null}`, stdout: JSON `{"findings": [{"tool":..., "rule_id":..., "file":...,
@@ -44,7 +45,7 @@ from codescan.sast_parsers import ESLINT_SECURITY_PREFIXES, parse_bandit as _par
 from codescan.sast_parsers import parse_eslint_security as _parse_eslint_hits
 
 # Kept as a module attribute (same name as before this refactor) for any external reader that
-# imports it directly from here, though the derivation itself now lives in sast_parsers.py.
+# imports it directly from here, though the derivation itself lives in codescan.sast_parsers.
 _ESLINT_SECURITY_PREFIXES = ESLINT_SECURITY_PREFIXES
 
 # Verbatim reuse target: repo_scan.py's own bandit/eslint-security ToolSpec.command strings (see

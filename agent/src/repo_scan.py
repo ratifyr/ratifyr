@@ -1,7 +1,7 @@
 """Deterministic repository health scan: one engine, several callers.
 
 Runs a licence-vetted, offline tool set inside the sandbox, normalizes every result into the one
-`Finding` vocabulary defined by sarif.py, **deduplicates across tools**, and
+`Finding` vocabulary defined by codescan's sarif module, **deduplicates across tools**, and
 assembles a single structured report suitable for a repo metrics/health dashboard.
 
 Callers select a subset with `profile=` (or an explicit `tools=`):

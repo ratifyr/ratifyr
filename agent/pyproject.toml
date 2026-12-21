@@ -53,7 +53,10 @@ dev = ["pytest>=8.4", "pytest-cov>=7.0", "pytest-timeout>=2.4", "ruff>=0.14", "m
 # first, and no square bracket may come before it: semgrep's cooldown rule reads this table only up to the first one.
 exclude-newer = "7 days"
 # Hashed build constraints need uv 0.12.16, require-build-hashes 0.13.0 (a preview feature, opted into here).
-required-version = ">=0.13.0"
+# 0.13.9: ratifyr-codescan's build-system asks for uv_build>=0.13.9, and no hash for uv_build is listed below, so
+# only a uv that builds it in-process (its own version satisfies that) installs the lock; an older one is refused
+# here with its version named, not deep in a resolve.
+required-version = ">=0.13.9"
 preview-features = ["build-dependency-hashes"]
 # psycopg-c (Linux) is the lock's one sdist, and its build makes the shipped .so. Every package of its isolated
 # build environment (psycopg-c's build-system: setuptools ==84.1.0 and wheel, which needs packaging) is pinned

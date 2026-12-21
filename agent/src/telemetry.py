@@ -32,7 +32,7 @@ tracer = trace.get_tracer("ratifyr-agent")
 
 # Redacts contiguous base64-ish runs (>=40 chars) from exec commands before they become span
 # attributes -- git_ops.push_head embeds its credential-helper script as one such blob. Detector
-# itself now lives in redaction.py (Part 2 Task 5 extracted it so the same 40-char-threshold scrub
+# itself lives in codescan's redaction module (Part 2 Task 5 extracted it so the same 40-char-threshold scrub
 # also covers Tasks 1/3/4's real captured tool-call payloads, not just this module's own span
 # attributes) -- see that module's docstring for why 40 is deliberate and must never be raised.
 _COMMAND_ATTR_MAX = 300
@@ -178,9 +178,9 @@ def _demo() -> None:
     """Self-check for traced_exec's own command redaction. This module had no self-check before
     Part 2 Task 5 (nothing here needed one -- setup() needs a real FastAPI app, traced_node/
     traced_exec are thin decorators exercised end-to-end by their real call sites); Task 5 adds one
-    now because it moved `_B64_RUN` out to redaction.py and must prove that extraction changed
+    now because it moved `_B64_RUN` out to redaction (now codescan.redaction) and must prove that extraction changed
     nothing here. `original_pattern` below is an independent, hardcoded copy of the ORIGINAL inline
-    regex (deliberately NOT imported from redaction.py) so this check would actually fail if the
+    regex (deliberately NOT imported from codescan.redaction) so this check would actually fail if the
     shared helper's pattern ever silently drifted from telemetry's own historical behavior --
     proving byte-for-byte identical output, not just "still runs without crashing".
 

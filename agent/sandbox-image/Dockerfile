@@ -729,13 +729,9 @@ COPY hooks/check-quick-scan-stop.mjs /opt/aidw-hooks/check-quick-scan-stop.mjs
 # quick_scan.py and remediation_evaluate_checks.py import as the `codescan` package beside them (the codescan-src
 # stage above; pipeline_layout checks every `codescan.<module>` a leaf imports is copied here). Stdlib only.
 COPY --from=codescan-src __init__.py sast_parsers.py rules.py /opt/aidw-hooks/codescan/
-# Byte-identical staged copy of agent/src/gates/quick_scan.py -- same build-context constraint and
-# same drift-guard convention as test_quality_checks.py/coverage_parsing.py above (that module's
-# own _demo() asserts this file matches its source, that its two command strings match
-# repo_scan.py's own live ToolSpec.command for bandit/eslint-security, AND that sast_parsers.py
-# above is likewise unstaged-drift-free, on every self-check run); re-run `cp
-# ../src/gates/quick_scan.py hooks/quick_scan.py` (from agent/sandbox-image) after editing the
-# source and before rebuilding. Needs nothing beyond python3's standard library.
+# agent/src/gates/quick_scan.py, from the src build context. Its _demo() asserts its two command strings match
+# repo_scan's live ToolSpec.command for bandit/eslint-security and the in-turn Stop hook's copy. Needs nothing
+# beyond python3's standard library and the codescan leaves above.
 COPY --from=src gates/quick_scan.py /opt/aidw-hooks/quick_scan.py
 COPY hooks/check-adversarial-stop.mjs /opt/aidw-hooks/check-adversarial-stop.mjs
 # Byte-identical staged copy of agent/src/gates/adversarial_audit_checks.py -- same build-context
