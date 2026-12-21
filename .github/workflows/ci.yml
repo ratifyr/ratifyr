@@ -449,7 +449,7 @@ jobs:
         run: |
           source scripts/security-checks/versions.sh
           # The image's jscpd path becomes the pinned npx package; everything else is the scan's own command.
-          cmd=$(cd agent && JSCPD="npx --yes jscpd@${JSCPD_VERSION}" uv run python -c "import os; from src import repo_scan as r; print(r._build_jscpd_command(dir_ignores=r._JSCPD_DIR_IGNORES).replace(r._BIN['jscpd'], os.environ['JSCPD']))")
+          cmd=$(cd agent && JSCPD="npx --yes jscpd@${JSCPD_VERSION}" uv run python -c "import os; from src import repo_scan as r; print(r._build_jscpd_command().replace(r._BIN['jscpd'], os.environ['JSCPD']))")
           case "$cmd" in *"npx --yes jscpd@"*) ;; *) echo "jscpd path not substituted: $cmd"; exit 1;; esac
           mkdir -p agent-work
           eval "$cmd"
