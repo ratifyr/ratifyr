@@ -1259,6 +1259,15 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | yarl | 1.25.1 | Apache-2.0 |
 | yauzl | 2.10.0 | MIT |
 | zod | 3.25.76 | MIT |
+| zod | 3.25.76 | MIT |
+| zod | 3.25.76 | MIT |
+| zod | 3.25.76 | MIT |
+| zod | 3.25.76 | MIT |
+| zod | 3.25.76 | MIT |
+| zod | 3.25.76 | MIT |
+| zod | 3.25.76 | MIT |
+| zod | 3.25.76 | MIT |
+| zod | 4.6.7 | MIT |
 | zod | UNKNOWN | MIT |
 | zod-to-json-schema | 3.25.2 | ISC |
 | zod-validation-error | UNKNOWN | MIT |
