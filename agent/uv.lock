@@ -2572,7 +2572,7 @@ requires-dist = [
     { name = "pyodbc", marker = "extra == 'move'", specifier = ">=5.2.0" },
     { name = "python-dotenv", specifier = ">=1.2.2" },
     { name = "pyyaml", specifier = ">=6.0.2" },
-    { name = "ratifyr-codescan", git = "https://github.com/ratifyr/images.git?subdirectory=codescan&rev=9f05f2c7f3331127b5bb0677eb28a537dd442458" },
+    { name = "ratifyr-codescan", git = "https://github.com/ratifyr/images.git?subdirectory=codescan&rev=953c46021fef2ca93e0ab959e244b3e634ecc5e6" },
     { name = "uvicorn", specifier = ">=0.52.1" },
 ]
 provides-extras = ["move"]
@@ -2590,8 +2590,8 @@ dev = [
 
 [[package]]
 name = "ratifyr-codescan"
-version = "1.0.1"
-source = { git = "https://github.com/ratifyr/images.git?subdirectory=codescan&rev=9f05f2c7f3331127b5bb0677eb28a537dd442458#9f05f2c7f3331127b5bb0677eb28a537dd442458" }
+version = "1.0.2"
+source = { git = "https://github.com/ratifyr/images.git?subdirectory=codescan&rev=953c46021fef2ca93e0ab959e244b3e634ecc5e6#953c46021fef2ca93e0ab959e244b3e634ecc5e6" }
 dependencies = [
     { name = "jinja2" },
 ]

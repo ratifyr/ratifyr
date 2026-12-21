@@ -77,7 +77,7 @@ build-constraint-dependencies = [
 # codescan code still passes, and when the image's codescan code moves a person moves this commit (usually to
 # the image's org.opencontainers.image.revision label) and the sandbox Dockerfile's codescan-src commit with it.
 # Local development against an images checkout: `uv pip install -e ../../images/codescan` (AGENTS.md).
-ratifyr-codescan = { git = "https://github.com/ratifyr/images.git", subdirectory = "codescan", rev = "9f05f2c7f3331127b5bb0677eb28a537dd442458" }
+ratifyr-codescan = { git = "https://github.com/ratifyr/images.git", subdirectory = "codescan", rev = "953c46021fef2ca93e0ab959e244b3e634ecc5e6" }
 
 [tool.pytest.ini_options]
 # Only tests/: the agent root also holds production modules named test_*.py (live-run harnesses).
