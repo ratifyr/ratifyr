@@ -149,6 +149,14 @@ def _languages(found: set[str], node_dirs: set[str], py_dirs: set[str], csproj: 
     return languages
 
 
+_MARKER_MANAGERS = (("go.mod", "Go modules"), ("Cargo.toml", "Cargo"), ("Gemfile", "Bundler"), ("pom.xml", "Maven"))
+
+
+def _locked(locks: list[str], ecosystem: tuple[str, ...], fallback: list[str]) -> list[str]:
+    """The ecosystem's managers that left a lockfile, else `fallback`."""
+    return [x for x in locks if x in ecosystem] or fallback
+
+
 def _managers(names: list[str], node_dirs: set[str], py_dirs: set[str], csproj: list[str],
               declared: list[str], py_text: str) -> list[str]:
     """Package managers: a lockfile wins, then a declared `packageManager`, then the ecosystem's default."""
@@ -156,13 +164,12 @@ def _managers(names: list[str], node_dirs: set[str], py_dirs: set[str], csproj: 
     found = set(names)
     managers: list[str] = []
     if node_dirs:
-        managers += [x for x in locks if x in ("pnpm", "Yarn", "npm", "Bun")] or declared or ["npm"]
+        managers += _locked(locks, ("pnpm", "Yarn", "npm", "Bun"), declared or ["npm"])
     if py_dirs:
-        managers += [x for x in locks if x in ("uv", "Poetry", "Pipenv")] or (["Poetry"] if "[tool.poetry]" in py_text else ["pip"])
+        managers += _locked(locks, ("uv", "Poetry", "Pipenv"), ["Poetry"] if "[tool.poetry]" in py_text else ["pip"])
     if csproj:
         managers.append("NuGet")
-    managers += [label for marker, label in (("go.mod", "Go modules"), ("Cargo.toml", "Cargo"), ("Gemfile", "Bundler"), ("pom.xml", "Maven"))
-                 if marker in found]
+    managers += [label for marker, label in _MARKER_MANAGERS if marker in found]
     if any(n.startswith("build.gradle") for n in found):
         managers.append("Gradle")
     return managers
@@ -191,6 +198,24 @@ def _dotnet(csproj: list[str]) -> dict[str, Any]:
     return {"status": "detected", "solution_root": root, "reason": "" if root else "solution at the repository root"}
 
 
+def _summary(languages: list[str], frameworks: list[str]) -> str:
+    """The one-line summary: the languages, then the frameworks in brackets."""
+    named = f" ({', '.join(dict.fromkeys(frameworks))})" if frameworks else ""
+    return f"Detected from the repository's manifests: {', '.join(dict.fromkeys(languages))}{named}."
+
+
+def _convention_roots(node_dirs: set[str], py_dirs: set[str]) -> list[dict[str, Any]]:
+    """The node and python EcosystemRoots: a present root keeps reason "", an absent one keeps its reason."""
+    roots: list[dict[str, Any]] = [
+        {"ecosystem": "node", "reason": "", **_single_root(node_dirs, "package.json")},
+        {"ecosystem": "python", "reason": "", **_single_root(py_dirs, "pyproject.toml/setup.cfg/requirements.txt")},
+    ]
+    for entry in roots:
+        if entry["status"] == "present":
+            entry["reason"] = ""
+    return roots
+
+
 def build_tech_stack(paths: list[str], texts: dict[str, str]) -> dict[str, Any] | None:
     """A TechStack-valid dict from the marker `paths` and the manifest `texts` ({path: text}), or None when
     no language can be determined (the caller then falls back to the LLM draft). Pure."""
@@ -206,23 +231,15 @@ def build_tech_stack(paths: list[str], texts: dict[str, str]) -> dict[str, Any] 
     if not languages:
         return None
     frameworks = _frameworks(deps, py_text, cs_text)
-    convention_roots: list[dict[str, Any]] = [
-        {"ecosystem": "node", "reason": "", **_single_root(node_dirs, "package.json")},
-        {"ecosystem": "python", "reason": "", **_single_root(py_dirs, "pyproject.toml/setup.cfg/requirements.txt")},
-    ]
-    for entry in convention_roots:  # EcosystemRoot: a present root keeps reason "", an absent one keeps its reason
-        if entry["status"] == "present":
-            entry["reason"] = ""
     ts: dict[str, Any] = {
-        "summary": f"Detected from the repository's manifests: {', '.join(dict.fromkeys(languages))}"
-        + (f" ({', '.join(dict.fromkeys(frameworks))})" if frameworks else "") + ".",
+        "summary": _summary(languages, frameworks),
         "languages": _presence(languages, "none"),
         "frameworks": _presence(frameworks, "No known framework dependency found in the manifests."),
         "package_managers": _presence(_managers(names, node_dirs, py_dirs, csproj, declared_managers, py_text), "none"),
         "testing_frameworks": _presence(_tests(deps, py_text, cs_text), "No testing framework dependency found in the manifests."),
         "conventions": {"status": "absent", "values": [], "reason": "The repository's existing conventions are followed as found."},
         "dotnet": _dotnet(csproj),
-        "convention_roots": convention_roots,
+        "convention_roots": _convention_roots(node_dirs, py_dirs),
         "conventions_applied": [],
         "auth_kind": "none",
         "config_inventory": {"status": "absent", "values": [], "reason": "no config keys detected"},
