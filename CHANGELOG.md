@@ -119,6 +119,9 @@ All notable changes to ratifyr are recorded here. The format follows
 - The Entra ID sign-in provider and App Roles.
 - The Claude subscription-token credential. A pasted subscription token is refused; use an
   Anthropic API key.
+- The Azure Container Apps template (`infra/`) and its CI check. It provisioned Azure SQL Database,
+  which releases after the last SQL Server release no longer use; see
+  [docs/DEPLOY-AZURE.md](docs/DEPLOY-AZURE.md).
 
 ### Fixed
 

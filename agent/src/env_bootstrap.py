@@ -1,8 +1,8 @@
 """Boot-time configuration: the repo-root .env, then the process environment (public-release design D15).
 
 The product reads no Key Vault. Boot values come from the environment only: a `.env` or compose's
-`env_file` on a self-host, and on the hosted edition the Container Apps definition injects Key Vault
-secrets as plain environment variables (infra/main.bicep's `keyVaultUrl` secret references). A
+`env_file` on a self-host, and on a container platform the app definition, which injects them as plain
+environment variables (Azure Container Apps: Key Vault secret references). A
 variable already present in the process environment wins over `.env` (load_dotenv never overrides).
 
 AZURE_CONFIG_VAULT_URI is the retired vault loader's variable: if it is still set, boot says so once

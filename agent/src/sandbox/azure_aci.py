@@ -210,7 +210,7 @@ class AzureContainerInstanceProvider(TrackedSandboxProvider[_RunningSandbox]):
     the production requirement):
       AZURE_ACI_VNET_NAME, AZURE_ACI_SUBNET_NAME
     Optional, for a private (non-public) registry -- prefer AZURE_ACI_IDENTITY (a pre-created
-    user-assigned managed identity's resource ID, already granted AcrPull -- see infra/main.bicep)
+    user-assigned managed identity's resource ID, already granted AcrPull by the deployment)
     over registry username/password, which exists mainly for this implementation's own ad hoc
     validation against a registry with the admin account enabled:
       AZURE_ACI_IDENTITY  -- resource ID of a user-assigned identity with AcrPull; used for both
@@ -421,7 +421,7 @@ class AzureContainerInstanceProvider(TrackedSandboxProvider[_RunningSandbox]):
             args += ["--ip-address", "Public"]
         if self._identity:
             # Preferred, production path: the container group pulls the image using its own
-            # user-assigned identity (already granted AcrPull -- infra/main.bicep), no
+            # user-assigned identity (already granted AcrPull by the deployment), no
             # credential of any kind passed at create time.
             args += ["--assign-identity", self._identity, "--acr-identity", self._identity]
         elif self._registry_server:

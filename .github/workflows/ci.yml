@@ -336,22 +336,6 @@ jobs:
       - if: failure()
         run: for c in mssql postgres; do docker logs "$c" 2>&1 | tail -50; done
 
-  bicep:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: az bicep build --file infra/main.bicep
-      # The real target parameter files live in the private ops repo; the example (placeholders)
-      # proves every required parameter of main.bicep has a value.
-      - run: az bicep build-params --file infra/example.bicepparam
-      - if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: ./.github/actions/badge
-        with:
-          name: bicep
-          status: ${{ job.status }}
-
   # Static analysis, pinned (scripts/security-checks/versions.sh). The aidw-platform semgrep pack finds
   # platform seams and sign-in bypasses in GENERATED apps; on this repository its own self-checks carry
   # those patterns as test strings, so it runs here as `semgrep --test` (its rules against their
@@ -852,7 +836,7 @@ jobs:
   # Commits every badge artifact this run produced to the `badges` branch: pushes to main only. The
   # `badges` ruleset admits pushes from GitHub Actions alone; `main`'s blocks GITHUB_TOKEN pushes.
   publish-badges:
-    needs: [frontend, agent, tests, db-badge, bicep, sast, quality, oss, license, secrets, dogfood, images]
+    needs: [frontend, agent, tests, db-badge, sast, quality, oss, license, secrets, dogfood, images]
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
