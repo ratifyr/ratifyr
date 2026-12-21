@@ -645,7 +645,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | elkjs | 0.12.1 | (EPL-2.0 OR GPL-3.0-or-later) |
 | encodeurl | 2.0.0 | MIT |
 | end-of-stream | 1.4.5 | MIT |
-| entities | 6.0.1 | BSD-2-Clause |
+| entities | 9.0.0 | BSD-2-Clause |
 | es-define-property | 1.0.1 | MIT |
 | es-errors | 1.3.0 | MIT |
 | es-object-atoms | 1.1.2 | MIT |
@@ -709,12 +709,12 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | hasown | 2.0.4 | MIT |
 | hast | 1.0.0 | MIT |
 | hast-util-from-dom | 5.0.1 | ISC |
-| hast-util-from-html | 2.0.3 | MIT |
+| hast-util-from-html | 2.1.0 | MIT |
 | hast-util-from-html-isomorphic | 2.0.0 | MIT |
 | hast-util-from-parse5 | 8.0.3 | MIT |
 | hast-util-is-element | 3.0.0 | MIT |
 | hast-util-parse-selector | 4.0.0 | MIT |
-| hast-util-raw | 9.1.0 | MIT |
+| hast-util-raw | 9.2.2 | MIT |
 | hast-util-sanitize | 5.0.2 | MIT |
 | hast-util-to-html | 9.0.5 | MIT |
 | hast-util-to-jsx-runtime | 2.3.6 | MIT |
@@ -975,7 +975,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | package-manager-detector | 1.8.0 | MIT |
 | packaging | 26.3 | (Apache-2.0 OR BSD-2-Clause) |
 | parse-entities | 4.0.2 | MIT |
-| parse5 | 7.3.0 | MIT |
+| parse5 | 8.1.1 | MIT |
 | parseurl | 1.3.3 | MIT |
 | partial-json | 0.1.7 | MIT |
 | partialjson | 1.2.0 | MIT |
@@ -2991,7 +2991,7 @@ available under the Apache 2.0 license (https://github.com/puppeteer/puppeteer/b
 
 ### hast-util-from-html
 
-- Copyright (c) 2022 Titus Wormer <tituswormer@gmail.com>
+- (no copyright line in the license text)
 
 ### hast-util-from-html-isomorphic
 
@@ -11759,7 +11759,7 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### decode-named-character-reference, hast-util-from-parse5, hast-util-raw, hast-util-sanitize, hast-util-to-html, hast-util-to-jsx-runtime, hast-util-to-parse5, hastscript, markdown-table, mdast-util-find-and-replace, mdast-util-gfm, mdast-util-gfm-footnote, mdast-util-to-markdown, micromark, micromark-core-commonmark, micromark-extension-gfm-table, micromark-factory-destination, micromark-factory-label, micromark-factory-space, micromark-factory-title, micromark-factory-whitespace, micromark-util-character, micromark-util-chunked, micromark-util-classify-character, micromark-util-combine-extensions, micromark-util-decode-numeric-character-reference, micromark-util-decode-string, micromark-util-encode, micromark-util-html-tag-name, micromark-util-normalize-identifier, micromark-util-resolve-all, micromark-util-sanitize-uri, micromark-util-subtokenize, micromark-util-symbol, micromark-util-types, remark-gfm (sha256 dd1081884a92)
+### decode-named-character-reference, hast-util-from-html, hast-util-from-parse5, hast-util-raw, hast-util-sanitize, hast-util-to-html, hast-util-to-jsx-runtime, hast-util-to-parse5, hastscript, markdown-table, mdast-util-find-and-replace, mdast-util-gfm, mdast-util-gfm-footnote, mdast-util-to-markdown, micromark, micromark-core-commonmark, micromark-extension-gfm-table, micromark-factory-destination, micromark-factory-label, micromark-factory-space, micromark-factory-title, micromark-factory-whitespace, micromark-util-character, micromark-util-chunked, micromark-util-classify-character, micromark-util-combine-extensions, micromark-util-decode-numeric-character-reference, micromark-util-decode-string, micromark-util-encode, micromark-util-html-tag-name, micromark-util-normalize-identifier, micromark-util-resolve-all, micromark-util-sanitize-uri, micromark-util-subtokenize, micromark-util-symbol, micromark-util-types, remark-gfm (sha256 dd1081884a92)
 
 ```
 (The MIT License)
@@ -14653,33 +14653,6 @@ INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
 OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
 TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
-```
-
-### hast-util-from-html (sha256 e620971c29d7)
-
-```
-(The MIT License)
-
-Copyright (c) 2022 Titus Wormer <tituswormer@gmail.com>
-
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of this software and associated documentation files (the
-'Software'), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
-TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
-SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
 ### hast-util-from-html-isomorphic (sha256 fb5678944a63)
