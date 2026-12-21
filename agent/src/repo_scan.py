@@ -1566,7 +1566,7 @@ TOOLS: tuple[ToolSpec, ...] = (
         # (the parse failure already dropped every ignore rule; measured: the same 3 on the fixture),
         # so the flag reads nothing new and only removes the bogus error. A Code Health extraction
         # has no .git at all.
-        f"{_BIN['osv-scanner']} scan source --recursive --no-ignore --offline-vulnerabilities {OSV_DB_ARG} "
+        f"{_BIN['osv-scanner']} scan source --recursive --no-ignore --offline-vulnerabilities --no-resolve {OSV_DB_ARG} "
         "--config /dev/null --format json --output agent-work/osv.json .",
         "agent-work/osv.json", parse_osv, f"{_BIN['osv-scanner']} --version",
         # osv-scanner 2.x exit codes: 0 no vulnerabilities, 1 vulnerabilities found, 127 a general
@@ -3873,6 +3873,9 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
         # what it checks and its `--version` output (so the Code Health toolchain digest) per container.
         assert "--skip-check-update" in TOOLS_BY_NAME["trivy"].command and "--skip-version-check" in TOOLS_BY_NAME["trivy"].command
         assert "--offline-vulnerabilities" in TOOLS_BY_NAME["osv-scanner"].command
+        # Without --no-resolve osv-scanner resolves some requirements.txt files through api.deps.dev and, with no
+        # network, exits 127 (codescan 1.0.2 has the same fix).
+        assert "--no-resolve" in TOOLS_BY_NAME["osv-scanner"].command
         # Fresher scan data (sandbox/scan_data.py): the scan and the version probe -- the recorded
         # db_version -- pick the same trivy database, the volume's when present; osv-scanner too.
         assert TRIVY_CACHE_ARG in TOOLS_BY_NAME["trivy"].command and TRIVY_CACHE_ARG in TOOLS_BY_NAME["trivy"].version_command
