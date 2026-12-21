@@ -134,17 +134,8 @@ def _presence(values: list[str], absent_reason: str) -> dict[str, Any]:
     return {"status": "present", "values": values, "reason": ""} if values else {"status": "absent", "values": [], "reason": absent_reason}
 
 
-def build_tech_stack(paths: list[str], texts: dict[str, str]) -> dict[str, Any] | None:
-    """A TechStack-valid dict from the marker `paths` and the manifest `texts` ({path: text}), or None when
-    no language can be determined (the caller then falls back to the LLM draft). Pure."""
-    names = {p: _name(p) for p in paths}
-    node_dirs = {_dir(p) for p, n in names.items() if n == "package.json"}
-    py_dirs = {_dir(p) for p, n in names.items() if _is_python_manifest(n)}
-    csproj = [p for p in paths if p.endswith(".csproj")]
-    deps, declared_managers = _node_deps(texts)
-    py_text = "\n".join(t.lower() for p, t in texts.items() if _is_python_manifest(_name(p)))
-    cs_text = "\n".join(t for p, t in texts.items() if p.endswith(".csproj"))
-
+def _languages(found: set[str], node_dirs: set[str], py_dirs: set[str], csproj: list[str], deps: set[str]) -> list[str]:
+    """The languages the marker file names show, in the order the summary lists them."""
     languages: list[str] = []
     if csproj:
         languages.append("C#")
@@ -152,66 +143,90 @@ def build_tech_stack(paths: list[str], texts: dict[str, str]) -> dict[str, Any] 
         languages.append("TypeScript" if "typescript" in deps else "JavaScript")
     if py_dirs:
         languages.append("Python")
-    for marker, label in (("go.mod", "Go"), ("Cargo.toml", "Rust"), ("Gemfile", "Ruby")):
-        if marker in names.values():
-            languages.append(label)
-    if any(n in ("pom.xml", "build.gradle", "build.gradle.kts") for n in names.values()):
+    languages += [label for marker, label in (("go.mod", "Go"), ("Cargo.toml", "Rust"), ("Gemfile", "Ruby")) if marker in found]
+    if found & {"pom.xml", "build.gradle", "build.gradle.kts"}:
         languages.append("Java/Kotlin")
-    if not languages:
-        return None
+    return languages
 
+
+def _managers(names: list[str], node_dirs: set[str], py_dirs: set[str], csproj: list[str],
+              declared: list[str], py_text: str) -> list[str]:
+    """Package managers: a lockfile wins, then a declared `packageManager`, then the ecosystem's default."""
+    locks = [label for n in names if (label := _LOCKFILES.get(n)) is not None]
+    found = set(names)
     managers: list[str] = []
     if node_dirs:
-        locked = [label for p, n in names.items() if (label := _LOCKFILES.get(n)) in ("pnpm", "Yarn", "npm", "Bun")]
-        managers += locked or declared_managers or ["npm"]
+        managers += [x for x in locks if x in ("pnpm", "Yarn", "npm", "Bun")] or declared or ["npm"]
     if py_dirs:
-        locked = [label for n in names.values() if (label := _LOCKFILES.get(n)) in ("uv", "Poetry", "Pipenv")]
-        managers += locked or (["Poetry"] if "[tool.poetry]" in py_text else ["pip"])
+        managers += [x for x in locks if x in ("uv", "Poetry", "Pipenv")] or (["Poetry"] if "[tool.poetry]" in py_text else ["pip"])
     if csproj:
         managers.append("NuGet")
-    for marker, label in (("go.mod", "Go modules"), ("Cargo.toml", "Cargo"), ("Gemfile", "Bundler"), ("pom.xml", "Maven")):
-        if marker in names.values():
-            managers.append(label)
-    if any(n.startswith("build.gradle") for n in names.values()):
+    managers += [label for marker, label in (("go.mod", "Go modules"), ("Cargo.toml", "Cargo"), ("Gemfile", "Bundler"), ("pom.xml", "Maven"))
+                 if marker in found]
+    if any(n.startswith("build.gradle") for n in found):
         managers.append("Gradle")
+    return managers
 
+
+def _frameworks(deps: set[str], py_text: str, cs_text: str) -> list[str]:
     frameworks = _first_match(_NODE_FRAMEWORKS, deps)
     frameworks += [label for needle, label in _PY_FRAMEWORKS if re.search(rf"\b{needle}\b", py_text)]
     if re.search(r'Sdk\s*=\s*"Microsoft\.NET\.Sdk\.Web"|FrameworkReference\s+Include\s*=\s*"Microsoft\.AspNetCore\.App"', cs_text):
         frameworks.append("ASP.NET Core")
     if "BlazorWebAssembly" in cs_text:
         frameworks.append("Blazor")
+    return frameworks
 
+
+def _tests(deps: set[str], py_text: str, cs_text: str) -> list[str]:
     tests = _first_match(_NODE_TESTS, deps)
     tests += [label for needle, label in _PY_TESTS if re.search(rf"\b{needle}\b", py_text)]
-    tests += [label for needle, label in _DOTNET_TESTS if needle in cs_text.lower()]
+    return tests + [label for needle, label in _DOTNET_TESTS if needle in cs_text.lower()]
 
-    if csproj:
-        root = _common_ancestor([_dir(p) for p in csproj])
-        dotnet: dict[str, Any] = {"status": "detected", "solution_root": root, "reason": "" if root else "solution at the repository root"}
-    else:
-        dotnet = {"status": "not_detected", "solution_root": None, "reason": "No .csproj files found in the repository."}
 
-    ts = {
+def _dotnet(csproj: list[str]) -> dict[str, Any]:
+    if not csproj:
+        return {"status": "not_detected", "solution_root": None, "reason": "No .csproj files found in the repository."}
+    root = _common_ancestor([_dir(p) for p in csproj])
+    return {"status": "detected", "solution_root": root, "reason": "" if root else "solution at the repository root"}
+
+
+def build_tech_stack(paths: list[str], texts: dict[str, str]) -> dict[str, Any] | None:
+    """A TechStack-valid dict from the marker `paths` and the manifest `texts` ({path: text}), or None when
+    no language can be determined (the caller then falls back to the LLM draft). Pure."""
+    names = [_name(p) for p in paths]
+    node_dirs = {_dir(p) for p in paths if _name(p) == "package.json"}
+    py_dirs = {_dir(p) for p in paths if _is_python_manifest(_name(p))}
+    csproj = [p for p in paths if p.endswith(".csproj")]
+    deps, declared_managers = _node_deps(texts)
+    py_text = "\n".join(t.lower() for p, t in texts.items() if _is_python_manifest(_name(p)))
+    cs_text = "\n".join(t for p, t in texts.items() if p.endswith(".csproj"))
+
+    languages = _languages(set(names), node_dirs, py_dirs, csproj, deps)
+    if not languages:
+        return None
+    frameworks = _frameworks(deps, py_text, cs_text)
+    convention_roots: list[dict[str, Any]] = [
+        {"ecosystem": "node", "reason": "", **_single_root(node_dirs, "package.json")},
+        {"ecosystem": "python", "reason": "", **_single_root(py_dirs, "pyproject.toml/setup.cfg/requirements.txt")},
+    ]
+    for entry in convention_roots:  # EcosystemRoot: a present root keeps reason "", an absent one keeps its reason
+        if entry["status"] == "present":
+            entry["reason"] = ""
+    ts: dict[str, Any] = {
         "summary": f"Detected from the repository's manifests: {', '.join(dict.fromkeys(languages))}"
         + (f" ({', '.join(dict.fromkeys(frameworks))})" if frameworks else "") + ".",
         "languages": _presence(languages, "none"),
         "frameworks": _presence(frameworks, "No known framework dependency found in the manifests."),
-        "package_managers": _presence(managers, "none"),
-        "testing_frameworks": _presence(tests, "No testing framework dependency found in the manifests."),
+        "package_managers": _presence(_managers(names, node_dirs, py_dirs, csproj, declared_managers, py_text), "none"),
+        "testing_frameworks": _presence(_tests(deps, py_text, cs_text), "No testing framework dependency found in the manifests."),
         "conventions": {"status": "absent", "values": [], "reason": "The repository's existing conventions are followed as found."},
-        "dotnet": dotnet,
-        "convention_roots": [
-            {"ecosystem": "node", "reason": "", **_single_root(node_dirs, "package.json")},
-            {"ecosystem": "python", "reason": "", **_single_root(py_dirs, "pyproject.toml/setup.cfg/requirements.txt")},
-        ],
+        "dotnet": _dotnet(csproj),
+        "convention_roots": convention_roots,
         "conventions_applied": [],
         "auth_kind": "none",
         "config_inventory": {"status": "absent", "values": [], "reason": "no config keys detected"},
     }
-    for entry in ts["convention_roots"]:  # EcosystemRoot: a present root keeps reason "", an absent one keeps its reason
-        if entry["status"] == "present":
-            entry["reason"] = ""
     return TechStack.model_validate(ts).model_dump(mode="json")
 
 
@@ -248,7 +263,8 @@ def _demo() -> None:
         ["src/Api/Api.csproj", "src/Api.Tests/Api.Tests.csproj"],
         {"src/Api/Api.csproj": '<Project Sdk="Microsoft.NET.Sdk.Web"/>', "src/Api.Tests/Api.Tests.csproj": '<PackageReference Include="xunit"/>'},
     )
-    assert cs and cs["dotnet"] == {"status": "detected", "solution_root": "src", "reason": ""}, cs["dotnet"]
+    assert cs is not None
+    assert cs["dotnet"] == {"status": "detected", "solution_root": "src", "reason": ""}, cs["dotnet"]
     assert cs["frameworks"]["values"] == ["ASP.NET Core"] and cs["testing_frameworks"]["values"] == ["xUnit"]
     root_cs = build_tech_stack(["A.csproj"], {"A.csproj": "<Project/>"})
     assert root_cs and root_cs["dotnet"]["solution_root"] == "" and root_cs["dotnet"]["reason"]
