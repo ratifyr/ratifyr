@@ -34,12 +34,16 @@ import logging
 import posixpath
 import re
 import shlex
+import tempfile
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import quote
 
 from ratifyr_report import report_text
+from ratifyr_report.badges import score_badge, status_badge, write_badges
 
 from . import agent_sweep, code_health_cache, config, repo_scan, repo_scan_policy, report_scores
 from ratifyr_report.redaction import redact_text
@@ -527,6 +531,71 @@ async def compute_code_health(provider: Any, thread_id: str, *, owner: str, repo
         logger.warning("code health: cache write failed for %s/%s@%s", owner, repo, sha, exc_info=True)
         stored = None
     return stored if stored is not None else section
+
+
+# --- badges ------------------------------------------------------------------------------------
+
+# The codescan badges a generated repository's README shows, in display order: (name, label). The names are
+# the files codescan's own `--badges` writes; the labels are its labels.
+BADGES: tuple[tuple[str, str], ...] = (
+    ("codescan", "codescan"), ("health", "code health"), ("security", "security"),
+    ("complexity", "complexity"), ("duplication", "duplication"), ("maintainability", "maintainability"),
+)
+# The branch the badge images live on (codescan's README names the same one for its Action): never the work
+# branch, so publishing them never moves the branch under review.
+BADGES_BRANCH = "badges"
+
+
+def badge_folder(branch: str) -> str:
+    """Where a work branch's badges sit on the badges branch: one folder per branch, so a branch that is
+    never merged cannot change what another branch's README shows."""
+    return f"badges/{branch}"
+
+
+def badge_files(section: Mapping[str, Any], folder: str) -> dict[str, str]:
+    """The measured section's codescan badges (passed / N gating / incomplete, the score and one per row,
+    each self-reported) as `<folder>/<name>.json` and `.svg` -> text, written by ratifyr-report's own
+    writer, so they match codescan's. A row that is not measured is a grey 'unmeasured'."""
+    category = section.get("category") or {}
+    rows = {r.get("key"): r.get("score") for r in category.get("rows") or []}
+    badges = {
+        "codescan": status_badge("codescan", len(section.get("gating_findings") or []), section.get("degraded") or []),
+        "health": score_badge("code health", category.get("score")),
+        **{name: score_badge(label, rows.get(name)) for name, label in BADGES[2:]},
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        write_badges(tmp, badges)
+        return {f"{folder}/{p.name}": p.read_text(encoding="utf-8") for p in sorted(Path(tmp).iterdir())}
+
+
+def badge_line(owner: str, repo: str, branch: str) -> str:
+    """The README's badge images for a work branch: absolute github.com/<owner>/<repo>/raw/ URLs, which
+    GitHub renders in a private repository too (shields.io cannot read one, and a root-relative path does
+    not render)."""
+    base = f"https://github.com/{owner}/{repo}/raw/{BADGES_BRANCH}/{quote(badge_folder(branch))}"
+    return " ".join(f"![{label}]({base}/{name}.svg)" for name, label in BADGES)
+
+
+def _demo_badges() -> None:
+    """badge_files: the six badges as JSON and SVG under the folder, gating, degraded and unmeasured rows;
+    badge_line's URLs."""
+    section = {
+        "category": {"score": 87.4, "rows": [{"key": "security", "score": 90.0}, {"key": "complexity", "score": None}]},
+        "gating_findings": [{}, {}], "degraded": [],
+    }
+    files = badge_files(section, "badges/ai-dev-workflow/s1")
+    assert sorted(files) == sorted(f"badges/ai-dev-workflow/s1/{n}.{x}" for n, _ in BADGES for x in ("json", "svg")), sorted(files)
+    msg = {p.rsplit("/", 1)[1]: json.loads(t)["message"] for p, t in files.items() if p.endswith(".json")}
+    assert msg["codescan.json"].startswith("2 gating") and msg["health.json"].startswith("87/100"), msg
+    assert msg["security.json"].startswith("90/100") and msg["complexity.json"].startswith("unmeasured"), msg
+    assert msg["duplication.json"].startswith("unmeasured"), msg
+    assert all(t.startswith("<svg") for p, t in files.items() if p.endswith(".svg"))
+    degraded = badge_files({**section, "degraded": ["semgrep"]}, "f")
+    assert json.loads(degraded["f/codescan.json"])["message"].startswith("incomplete (semgrep)"), degraded["f/codescan.json"]
+    line = badge_line("o", "r", "ai-dev-workflow/s 1")
+    assert line.count("![") == len(BADGES), line
+    assert line.startswith("![codescan](https://github.com/o/r/raw/badges/badges/ai-dev-workflow/s%201/codescan.svg)"), line
+    print("code_health badges self-check: all assertions passed")
 
 
 def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.code_health`
@@ -1143,3 +1212,4 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.co
 
 if __name__ == "__main__":
     _demo()
+    _demo_badges()

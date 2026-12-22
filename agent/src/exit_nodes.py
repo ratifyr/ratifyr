@@ -1305,6 +1305,32 @@ async def _refresh_pull_request(
     return pr_url
 
 
+async def _publish_badges(
+    thread_id: str, state: dict[str, Any], *, session_row: dict[str, Any], owner: str, repo: str, measurement: dict[str, Any],
+) -> None:
+    """The measured Code Health as codescan badges on the repository's badges branch, in this work branch's
+    folder: the URLs the README's badge line names (metrics_nodes._finalize_readme). Only where the pipeline
+    owns the README: a human-authored repository gets no branch it never asked for. Never raises: a badge
+    never decides a verdict."""
+    from . import code_health
+
+    readme = ((state.get("metrics_report") or {}).get("metrics") or {}).get("readme") or {}
+    section = measurement.get("code_health") or {}
+    branch = str(session_row.get("work_branch") or "")
+    if not (readme.get("owned") and section.get("category") and branch and owner and repo):
+        return
+    try:
+        token = await git_ops.get_push_token(thread_id)
+        if token:
+            await git_ops.commit_files_to_branch(
+                owner=owner, repo=repo, branch=code_health.BADGES_BRANCH, token=token,
+                files=code_health.badge_files(section, code_health.badge_folder(branch)),
+                message=f"ai-dev-workflow: codescan badges for {branch}",
+            )
+    except Exception:  # noqa: BLE001
+        logger.error("exit finalize: publishing the badges failed for thread_id=%s", thread_id, exc_info=True)
+
+
 async def _minimal_report_to_pr(
     thread_id: str, *, owner: str, repo: str, session_row: dict[str, Any], pr_url: str | None, pr_title: str, html: str,
 ) -> str | None:
@@ -1667,6 +1693,8 @@ async def exit_finalize_node(
         # nothing), before the PR is opened or marked ready. Never raises.
         if merge_ready and session_row and not yolo:
             await _write_access_matrix(thread_id, state, measurement, session_row)
+        # Before the PR, so its README shows this run's badges. Never raises.
+        await _publish_badges(thread_id, state, session_row=session_row, owner=owner, repo=repo, measurement=measurement)
 
         pr_url = await _refresh_pull_request(
             thread_id, session_row=session_row, owner=owner, repo=repo, pr_url=pr_url, pr_title=pr_title, html=html,
@@ -2688,8 +2716,38 @@ def _demo_prompt_context_and_paths() -> None:
         assert foreign not in allowed, foreign
 
 
+def _demo_publish_badges() -> None:
+    """_publish_badges: an owned README's measured section goes to the badges branch in the work branch's
+    folder; a human-authored README, no token or an unmeasured section publishes nothing; a failure is
+    swallowed."""
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+
+    owned = {"metrics_report": {"metrics": {"readme": {"owned": True}}}}
+    row = {"work_branch": "ai-dev-workflow/s1"}
+    measured = {"code_health": {"category": {"score": 90, "rows": []}, "gating_findings": [], "degraded": []}}
+
+    def run(state: dict[str, Any], measurement: dict[str, Any], token: str | None = "tok", fails: bool = False) -> AsyncMock:
+        """One _publish_badges call with git_ops stubbed; returns the commit stub."""
+        commit = AsyncMock(side_effect=RuntimeError("down") if fails else None, return_value=True)
+        with patch.object(git_ops, "get_push_token", AsyncMock(return_value=token)), \
+             patch.object(git_ops, "commit_files_to_branch", commit):
+            asyncio.run(_publish_badges("t1", state, session_row=row, owner="o", repo="r", measurement=measurement))
+        return commit
+
+    commit = run(owned, measured)
+    kwargs = commit.await_args.kwargs
+    assert (kwargs["owner"], kwargs["repo"], kwargs["branch"], kwargs["token"]) == ("o", "r", "badges", "tok"), kwargs
+    assert "badges/ai-dev-workflow/s1/health.svg" in kwargs["files"] and len(kwargs["files"]) == 12, sorted(kwargs["files"])
+    assert not run({"metrics_report": {"metrics": {"readme": {"owned": False}}}}, measured).await_count
+    assert not run(owned, {"code_health": {}}).await_count
+    assert not run(owned, measured, token=None).await_count
+    assert run(owned, measured, fails=True).await_count == 1  # raised inside, swallowed
+
+
 def _demo() -> None:
     """Self-check for this module's pure halves and the finalize flow: `cd agent && uv run python -m src.exit_nodes`."""
+    _demo_publish_badges()
     _demo_pure_helpers()
     _demo_report_model_helpers()
     _demo_finalize()

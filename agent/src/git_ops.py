@@ -12,7 +12,7 @@ import fnmatch
 import logging
 import shlex
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
@@ -278,6 +278,62 @@ async def delete_remote_branch(*, owner: str, repo: str, branch: str, token: str
         owner, repo, branch, resp.status_code, resp.text
     )
     return False
+
+
+async def commit_files_to_branch(
+    *, owner: str, repo: str, branch: str, files: Mapping[str, str], token: str, message: str,
+) -> bool:
+    """Commits `files` (repo path -> text) onto `branch` through the Git Data API, from the agent host: no
+    clone, the branch's other files kept, the branch created (as an orphan) when missing, and no commit when
+    nothing changed. A 422 on the ref update means the branch moved (or appeared) between the read and the
+    write: the whole read-write runs once more. Log-and-continue, like the PR calls: False on any failure."""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    api = f"https://api.github.com/repos/{owner}/{repo}/git"
+    status: int | None = None
+    async with httpx.AsyncClient(timeout=config.GIT_OPS_HTTP_TIMEOUT_SECONDS, headers=headers) as client:
+        for _attempt in range(2):
+            try:
+                ref = await client.get(f"{api}/ref/heads/{branch}")
+                status = ref.status_code
+                if status not in (200, 404):
+                    break
+                parent = ref.json()["object"]["sha"] if status == 200 else None
+                body: dict[str, Any] = {
+                    "tree": [{"path": path, "mode": "100644", "type": "blob", "content": text} for path, text in files.items()],
+                }
+                if parent:
+                    body["base_tree"] = (await _github_json(client.get(f"{api}/commits/{parent}")))["tree"]["sha"]
+                tree = (await _github_json(client.post(f"{api}/trees", json=body)))["sha"]
+                if tree == body.get("base_tree"):
+                    return True  # the same files: no commit
+                commit = (await _github_json(client.post(
+                    f"{api}/commits", json={"message": message, "tree": tree, "parents": [parent] if parent else []},
+                )))["sha"]
+                done = await (
+                    client.patch(f"{api}/refs/heads/{branch}", json={"sha": commit}) if parent
+                    else client.post(f"{api}/refs", json={"ref": f"refs/heads/{branch}", "sha": commit})
+                )
+                status = done.status_code
+            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                logger.warning("commit_files_to_branch failed for %s/%s@%s", owner, repo, branch, exc_info=True)
+                return False
+            if status in (200, 201):
+                return True
+            if status != 422:
+                break
+    logger.warning("commit_files_to_branch failed for %s/%s@%s: HTTP %s", owner, repo, branch, status)
+    return False
+
+
+async def _github_json(request: Any) -> Any:
+    """The JSON of an awaited GitHub reply; raises httpx.HTTPStatusError on a non-2xx status."""
+    resp = await request
+    resp.raise_for_status()
+    return resp.json()
 
 
 # The origin state of this session's branch that the sandbox last pushed or integrated: push_head's
@@ -2162,8 +2218,66 @@ async def _demo_push_token_refresh() -> None:
     print("git_ops push-token refresh self-check: all assertions passed")
 
 
+async def _demo_commit_files_to_branch() -> None:
+    """commit_files_to_branch against a GitHub stand-in: an orphan commit and a new ref when the branch is
+    missing; the parent's tree as base_tree and one retry on a 422 race; giving up after a second race; no
+    commit when the tree is unchanged."""
+    import json
+    from unittest.mock import patch
+
+    sent: list[tuple[str, str, Any]] = []
+    gh = {"ref": None, "races": 0, "tree": "T2"}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        """Answers the ref read, the parent commit, tree and commit creation, and the ref update or create."""
+        path = request.url.path
+        sent.append((request.method, path, json.loads(request.content) if request.content else None))
+        if request.method == "GET" and path.endswith("/git/ref/heads/badges"):
+            return httpx.Response(200, json={"object": {"sha": gh["ref"]}}) if gh["ref"] else httpx.Response(404, json={})
+        if request.method == "GET":
+            return httpx.Response(200, json={"tree": {"sha": "T1"}})
+        if path.endswith("/git/trees"):
+            return httpx.Response(201, json={"sha": gh["tree"]})
+        if path.endswith("/git/commits"):
+            return httpx.Response(201, json={"sha": "C2"})
+        if request.method == "PATCH" and gh["races"]:
+            gh["races"] = int(gh["races"] or 0) - 1
+            return httpx.Response(422, json={})
+        return httpx.Response(200 if request.method == "PATCH" else 201, json={})
+
+    real_client = httpx.AsyncClient
+    with patch.object(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(_handler), **kw)):
+        async def _call() -> bool:
+            """One commit of a single badge file."""
+            return await commit_files_to_branch(owner="o", repo="r", branch="badges", files={"b/x.svg": "<svg/>"}, token="t", message="m")
+
+        assert await _call()
+        assert [s[:2] for s in sent] == [
+            ("GET", "/repos/o/r/git/ref/heads/badges"), ("POST", "/repos/o/r/git/trees"),
+            ("POST", "/repos/o/r/git/commits"), ("POST", "/repos/o/r/git/refs"),
+        ], sent
+        assert "base_tree" not in sent[1][2] and sent[2][2]["parents"] == [], sent
+        assert sent[1][2]["tree"] == [{"path": "b/x.svg", "mode": "100644", "type": "blob", "content": "<svg/>"}], sent
+        assert sent[3][2] == {"ref": "refs/heads/badges", "sha": "C2"}, sent
+
+        sent.clear()
+        gh.update(ref="C1", races=1)
+        assert await _call()
+        assert sent[1][1] == "/repos/o/r/git/commits/C1" and sent[2][2]["base_tree"] == "T1", sent
+        assert sent[3][2]["parents"] == ["C1"] and [s[0] for s in sent].count("PATCH") == 2, sent
+
+        gh.update(races=2)
+        assert not await _call(), "two races in a row: gives up"
+
+        sent.clear()
+        gh.update(tree="T1")
+        assert await _call() and sent[-1][1] == "/repos/o/r/git/trees", "an unchanged tree makes no commit"
+    print("git_ops commit_files_to_branch self-check: all assertions passed")
+
+
 if __name__ == "__main__":
     _demo()
+    asyncio.run(_demo_commit_files_to_branch())
     asyncio.run(_demo_push_token_refresh())
     asyncio.run(_demo_record_run_failure())
     asyncio.run(_demo_async())

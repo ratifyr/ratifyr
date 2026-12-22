@@ -26,6 +26,12 @@ All notable changes to ratifyr are recorded here. The format follows
   admins and an organization whose owners are admins, changed while the app runs and applied within a
   minute. A saved value wins over the frontend's `.env`; admins listed in `.env` always stay admins.
   `.env` now needs only six values to start ([docs/CONFIG.md](docs/CONFIG.md)).
+- **codescan badges in generated repositories**: when ratifyr writes a repository's README, it puts
+  the codescan badges (status, Code Health and its four rows, each marked self-reported, with the
+  Bancroftway mark) under the title. At the end of each run it commits the measured badges to the
+  repository's `badges` branch, in a folder for that run's work branch, so a branch that is never
+  merged does not change the badges `main` shows. GitHub shows them in private repositories too.
+  A README written by a person gets no badges and no `badges` branch.
 
 ### Fixed
 

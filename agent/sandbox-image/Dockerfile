@@ -38,7 +38,7 @@ FROM scratch AS repo
 # for the ratifyr-codescan package, so the hooks run the code the agent runs (pipeline_layout's self-check holds
 # the two commits equal). A commit id names its content; the build fetches it from GitHub.
 FROM scratch AS codescan-src
-ADD https://github.com/ratifyr/images.git#d36c010482031c96994c73568cb513433ce55579:codescan/src/codescan /
+ADD https://github.com/ratifyr/images.git#ad5c6e28d8a67fbecdbf43bf256c784bf41e440f:codescan/src/codescan /
 
 # ── final stage ────────────────────────────────────────────────────────────────────────────────
 # Named so the image.env stage at the very end can build on it (see there).

@@ -1096,6 +1096,22 @@ def _readme_owned(existing: str | None) -> bool:
     )
 
 
+_BADGES_MARKER = "<!-- codescan badges -->"
+
+
+def _with_badge_line(readme: str, line: str) -> str:
+    """The README with `line` (the codescan badges) right under its `# ` title, in place of an earlier badge
+    line, with a blank line on each side. Unchanged without an ATX title: readme_gate reports that one."""
+    lines = [kept for kept in readme.splitlines() if _BADGES_MARKER not in kept]
+    title = next((i for i, kept in enumerate(lines) if kept.startswith("# ")), None)
+    if title is None:
+        return readme
+    rest = lines[title + 1:]
+    while rest and not rest[0].strip():
+        rest.pop(0)
+    return "\n".join([*lines[:title + 1], "", f"{line} {_BADGES_MARKER}", *([""] + rest if rest else [])]) + "\n"
+
+
 def _readme_feedback(problems: list[str], advisories: list[str]) -> str:
     """The previous lap's hard problems and advisories as the next lap's feedback ("" on the first lap)."""
     feedback_parts = []
@@ -1116,14 +1132,30 @@ async def _finalize_readme(
     provider: Any, thread_id: str, problems: list[str], advisories: list[str], infra_errors: list[str],
     last_usage: dict[str, Any] | None,
 ) -> None:
-    """Stamps the ownership marker, records the ledger entry and commits the README. Best-effort."""
+    """Puts the codescan badge line under the title, stamps the ownership marker, records the ledger entry
+    and commits the README. Best-effort."""
+    from . import code_health, session_store
+
     # Tail is best-effort for the same reason the loop is: this node sits before the final scan,
     # the exit report, manifest completion and session close -- README polish never bricks those.
     try:
-        # Stamp the ownership marker (idempotent) so later tickets know this README is ours.
         raw = await repo_files.read_repo_file(provider, thread_id, "README.md")
-        if raw and _README_MARKER not in raw:
-            await repo_files.write_repo_file(provider, thread_id, "README.md", raw.rstrip("\n") + f"\n\n{_README_MARKER}\n")
+        text = raw
+        # The badges this run's exit finalize publishes for this branch (exit_nodes._publish_badges): the
+        # line names only their URLs, so it is right before the final scan measures anything.
+        try:
+            session_row = await session_store.get_session(thread_id) or {}
+        except Exception:  # noqa: BLE001 -- a failed session lookup only drops the badge line
+            logger.warning("readme_write: could not look up session for thread_id=%s", thread_id, exc_info=True)
+            session_row = {}
+        owner, repo, branch = (str(session_row.get(k) or "") for k in ("owner", "repo", "work_branch"))
+        if text and owner and repo and branch:
+            text = _with_badge_line(text, code_health.badge_line(owner, repo, branch))
+        # Stamp the ownership marker (idempotent) so later tickets know this README is ours.
+        if text and _README_MARKER not in text:
+            text = text.rstrip("\n") + f"\n\n{_README_MARKER}\n"
+        if text and text != raw:
+            await repo_files.write_repo_file(provider, thread_id, "README.md", text)
         await repo_files.append_ledger_entry(
             provider, thread_id,
             {"stage": "metrics_report", "node": "readme_write", "problems": problems,
@@ -1754,5 +1786,22 @@ def _demo_mc_sandbox_lost_and_git() -> None:
     assert asyncio.run(_change_summary(_GitFails(), "t1", "base")) is None
 
 
+def _demo_badge_line() -> None:
+    """_with_badge_line: under the title, idempotent, replaces an older line, leaves a title-less README
+    alone, and readme_gate sees the same description."""
+    readme = "# App\n\nShort description.\n\n## Install\n"
+    once = _with_badge_line(readme, "![a](u1)")
+    assert once == f"# App\n\n![a](u1) {_BADGES_MARKER}\n\nShort description.\n\n## Install\n", once
+    assert _with_badge_line(once, "![a](u1)") == once
+    assert _with_badge_line(once, "![a](u2)") == once.replace("u1", "u2")
+    assert _with_badge_line("# App", "![a](u)") == f"# App\n\n![a](u) {_BADGES_MARKER}\n"
+    assert _with_badge_line("App\n===\n", "![a](u)") == "App\n===\n"
+    long_description = "# App\n\n" + "x" * 130 + "\n\n## Install\n"
+    assert readme_gate.readme_advisories(_with_badge_line(long_description, "![a](u)")) == readme_gate.readme_advisories(long_description) != []
+    assert readme_gate.readme_problems(once) == readme_gate.readme_problems(readme)
+    print("metrics_nodes badge line self-check: all assertions passed")
+
+
 if __name__ == "__main__":
     _demo()
+    _demo_badge_line()
