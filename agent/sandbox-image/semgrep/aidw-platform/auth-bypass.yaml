@@ -61,12 +61,13 @@ rules:
     message: >-
       The sign-in authority accepts any Microsoft tenant or personal account ("common",
       "organizations" or "consumers"), so a user from outside the app's own organization could sign
-      in. Use the app's own tenant id. (The shared signing-key and token endpoints,
-      .../common/discovery/... and .../common/oauth2/..., are not an authority.)
+      in. Use the app's own tenant id. (The shared signing-key, token, logout and native-client
+      endpoints, .../common/discovery/... and .../common/oauth2/[v2.0/]token|logout|nativeclient,
+      are not an authority; an authorize or devicecode URL is.)
     pattern-either:
       - pattern-regex: '(?i)(?<![a-z])tenant_?id["'']?\s*(?:[:=]|\bstring\s*=)\s*["'']?(common|organizations|consumers)\b(?![\w.(-])'
       - pattern-regex: '(?i)tenant_?id["'']?\s*\n\s*value:\s*["'']?(common|organizations|consumers)\b(?![\w.(-])'
-      - pattern-regex: '(?i)\blogin\.microsoftonline\.com/(common|organizations|consumers)\b(?!/(discovery|oauth2)/)'
+      - pattern-regex: '(?i)\blogin\.microsoftonline\.com/(common|organizations|consumers)\b(?!/discovery/|/oauth2/(?:v2\.0/)?(?:token|logout|nativeclient)\b)'
     metadata:
       category: security
       cwe: "CWE-287: Improper Authentication"

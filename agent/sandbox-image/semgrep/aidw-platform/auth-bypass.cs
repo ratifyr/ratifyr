@@ -45,6 +45,16 @@ public static class Tenant {
     // ok: auth-bypass-any-tenant-authority
     const string GraphToken = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
     // ok: auth-bypass-any-tenant-authority
+    const string NativeRedirect = "https://login.microsoftonline.com/common/oauth2/nativeclient";
+    // ok: auth-bypass-any-tenant-authority
+    const string SignOut = "https://login.microsoftonline.com/common/oauth2/v2.0/logout";
+    // ruleid: auth-bypass-any-tenant-authority
+    const string Authorize = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
+    // ruleid: auth-bypass-any-tenant-authority
+    const string AuthorizeV1 = "https://login.microsoftonline.com/organizations/oauth2/authorize";
+    // ruleid: auth-bypass-any-tenant-authority
+    const string DeviceCode = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
+    // ok: auth-bypass-any-tenant-authority
     const string Pinned = "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0";
 }
 public static class Login {
