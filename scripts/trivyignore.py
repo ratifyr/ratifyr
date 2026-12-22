@@ -38,7 +38,7 @@ MAX_DAYS = 90
 START, END = "<!-- trivyignore:start -->", "<!-- trivyignore:end -->"
 REQUIRED = ("id", "package", "statement", "judged_on", "expired_at")
 IMAGES = ("frontend", "agent", "sandbox",  # ratifyr
-          "base", "base-python", "base-node", "toolchain", "scanbase", "codescan", "imagescan")  # ratifyr/images
+          "base", "base-python", "base-node", "toolchain", "scanbase", "codescan", "imagescan", "appscan")  # ratifyr/images
 JUSTIFICATIONS = {"component_not_present", "vulnerable_code_not_present", "vulnerable_code_not_in_execute_path",
                   "vulnerable_code_cannot_be_controlled_by_adversary", "inline_mitigations_already_exist"}
 
