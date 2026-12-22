@@ -56,7 +56,7 @@ from pydantic import Field
 from . import agent_sweep, app_config, app_discovery, config_harvest, prod_boot
 from . import config as workflow_config
 from . import access_rules, fake_idp, fixer_guard, git_ops, sandbox_env, model_config, repo_auth_settings, repo_design_settings, repo_files, repo_test_config, repo_test_users, route_model, run_failure, session_store, spec_ledger, zap_plan, zap_report
-from codescan import redaction
+from ratifyr_report import redaction
 from . import run_activity, workflow_persistence
 from .chat_model import get_chat_model_for_thread, lap_role
 from .cli_agent_exec import AGENT_SCRATCH_DIR, write_scratch_file

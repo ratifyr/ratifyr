@@ -82,6 +82,9 @@ All notable changes to ratifyr are recorded here. The format follows
   score and the Code Health part of the Metrics Report now come from ratifyr/images' codescan package
   (MIT), which ratifyr imports at exactly the code inside its pinned codescan image (a CI check). codescan's own
   score and report (its CLI, GitHub Action and MCP server) are therefore exactly ratifyr's Code Health.
+  The report page every scanner shares (gauges, brand, badges, SARIF, redaction, report text and the
+  generic scoring) is ratifyr/images' ratifyr-report package, pinned at the same commit and checked the
+  same way.
 - **Metrics Report page**: the Report tab and downloaded reports carry the Bancroftway lockup and the
   product footer, light only, like the rest of the app.
 

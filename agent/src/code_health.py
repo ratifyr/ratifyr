@@ -39,11 +39,11 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 
-from codescan import report_text
+from ratifyr_report import report_text
 
 from . import agent_sweep, code_health_cache, config, repo_scan, repo_scan_policy, report_scores
-from codescan.redaction import redact_text
-from codescan.sarif import Finding
+from ratifyr_report.redaction import redact_text
+from ratifyr_report.sarif import Finding
 # The top-issue line and its caps are codescan's (its report's Code Health section shows the same lines).
 from codescan.scores import ISSUE_CHARS, TOP_ISSUES, issue_text as _issue_text
 

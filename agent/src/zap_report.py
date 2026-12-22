@@ -23,7 +23,7 @@ import re
 from typing import Any, Callable, Iterable, Literal, TypedDict
 from urllib.parse import unquote, urlsplit
 
-from codescan import redaction, sarif
+from ratifyr_report import redaction, sarif
 
 from . import config, zap_plan
 from .text_truncate import truncate_middle

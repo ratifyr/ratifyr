@@ -24,7 +24,7 @@ from typing import Any, Awaitable, Callable
 from . import registry
 from .. import agent_sweep, run_activity
 from .. import config as workflow_config
-from codescan.redaction import forget_secrets, mask_known, register_secrets, secrets_for
+from ratifyr_report.redaction import forget_secrets, mask_known, register_secrets, secrets_for
 from .provider import (
     PLATFORM_PATH,
     ExecResult,

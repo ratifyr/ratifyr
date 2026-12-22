@@ -110,8 +110,8 @@ from codescan.rules import is_bypass_rule as is_bypass_rule  # read as repo_scan
 from codescan.core import QUALITY_CATEGORIES as QUALITY_CATEGORIES, _BYPASS_TEST_DIR_GLOBS as _BYPASS_TEST_DIR_GLOBS
 from codescan.core import _BYPASS_TEST_FILE_GLOBS as _BYPASS_TEST_FILE_GLOBS, apply_scan_policy as apply_scan_policy
 from codescan.health import SECURITY_GRADING_CATEGORIES as SECURITY_GRADING_CATEGORIES, _density_score as _density_score
-from codescan.sarif import Finding
-from codescan.severity import SEVERITY_ORDER
+from ratifyr_report.sarif import Finding
+from ratifyr_report.severity import SEVERITY_ORDER
 from .tree_build_lock import FLOCK, with_tree_build_lock
 
 logger = logging.getLogger(__name__)

@@ -32,9 +32,11 @@ dependencies = [
     "pyjwt[crypto]>=2.10",
     "python-dotenv>=1.2.2",
     "pyyaml>=6.0.2",
-    # codescan's scan core, Code Health scorer and report (ratifyr/images, MIT): ratifyr imports them, never copies.
-    # [tool.uv.sources] pins the images commit; it moves only together with .github/codescan.digest.
+    # codescan's scan core, Code Health scorer and report, and ratifyr-report's page, badges, SARIF, redaction and
+    # scoring helpers (ratifyr/images, MIT): ratifyr imports them, never copies. [tool.uv.sources] pins both to one
+    # images commit; it moves only together with .github/codescan.digest.
     "ratifyr-codescan",
+    "ratifyr-report",
     # Plain uvicorn: [standard] added uvloop, httptools and watchfiles, which nothing imports (the
     # agent is LLM-bound and never runs with --reload); python-dotenv and pyyaml are listed above.
     "uvicorn>=0.52.1",
@@ -76,8 +78,12 @@ build-constraint-dependencies = [
 # codescan's smoke tested them with. Renovate leaves it alone (renovate.json5): a daily image with unchanged
 # codescan code still passes, and when the image's codescan code moves a person moves this commit (usually to
 # the image's org.opencontainers.image.revision label) and the sandbox Dockerfile's codescan-src commit with it.
-# Local development against an images checkout: `uv pip install -e ../../images/codescan` (AGENTS.md).
-ratifyr-codescan = { git = "https://github.com/ratifyr/images.git", subdirectory = "codescan", rev = "953c46021fef2ca93e0ab959e244b3e634ecc5e6" }
+# ratifyr-report (codescan's own dependency) sits at the same commit: uv needs this project to name the git source
+# of a git dependency's path dependency, and the codescan image carries both packages from one commit.
+# Local development against an images checkout:
+# `uv pip install -e ../../images/report -e ../../images/codescan` (AGENTS.md).
+ratifyr-codescan = { git = "https://github.com/ratifyr/images.git", subdirectory = "codescan", rev = "d36c010482031c96994c73568cb513433ce55579" }
+ratifyr-report = { git = "https://github.com/ratifyr/images.git", subdirectory = "report", rev = "d36c010482031c96994c73568cb513433ce55579" }
 
 [tool.pytest.ini_options]
 # Only tests/: the agent root also holds production modules named test_*.py (live-run harnesses).
@@ -257,6 +263,7 @@ known_first_party = [
 [tool.deptry.package_module_name_map]
 azure-identity = "azure"
 ratifyr-codescan = "codescan"
+ratifyr-report = "ratifyr_report"
 
 [tool.deptry.per_rule_ignores]
 # DEP002: aiohttp is a security floor for a transitive dependency (no direct import); azure-identity is

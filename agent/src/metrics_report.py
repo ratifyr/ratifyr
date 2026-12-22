@@ -29,19 +29,19 @@ from urllib.parse import quote, urlsplit
 from jinja2 import FileSystemLoader
 
 from . import config
-from codescan.redaction import redact_text
-from codescan.report_text import clean_text, clip, clip_middle
-# The Code Health part of the report is codescan's (ratifyr/images, MIT: its own report shows the same section):
-# the display helpers and caps, the category view, the scan-policy and scan-data rows, the shared category
-# template (category.html.j2, through codescan.report.environment) and the branded page.
+from ratifyr_report.redaction import redact_text
+from ratifyr_report.report_text import clean_text, clip, clip_middle
+# The page is ratifyr-report's (ratifyr/images, MIT; codescan's and appscan's reports use it too): the display
+# helpers and caps, the shared category template (category.html.j2, through page.environment) and the branded page.
+# The Code Health section is codescan's (its own report shows the same section): the category view with its
+# scan-policy and scan-data rows.
 from codescan import report as codescan_report
 from codescan.scores import ISSUE_CHARS, TOP_ISSUES
-from codescan.report import (
-    CONTEXT_MAX, EVIDENCE_CELL_CHARS, EVIDENCE_NOTE_CHARS, LABEL_CHARS,
-    scan_policy_block,
-)
-from codescan.report import capped as _capped, code_health_issues as _code_health_issues, count as _count
-from codescan.report import display_code as _code, display_plain as _plain, display_text as _text, evidence as _evidence
+from codescan.report import code_health_issues as _code_health_issues, scan_policy_block
+from ratifyr_report import page
+from ratifyr_report.page import CONTEXT_MAX, EVIDENCE_CELL_CHARS, EVIDENCE_NOTE_CHARS, LABEL_CHARS
+from ratifyr_report.page import capped as _capped, count as _count
+from ratifyr_report.page import display_code as _code, display_plain as _plain, display_text as _text, evidence as _evidence
 
 logger = logging.getLogger(__name__)
 
@@ -861,9 +861,9 @@ def _full_part(
 
 @lru_cache(maxsize=1)
 def _template():
-    """The report's Jinja template, built once, in codescan's report environment (autoescaped, strict about undefined
+    """The report's Jinja template, built once, in ratifyr-report's page environment (autoescaped, strict about undefined
     values, whitespace-trimmed): it includes codescan's category.html.j2 for each category."""
-    return codescan_report.environment(FileSystemLoader(str(_TEMPLATE_DIR))).get_template(_TEMPLATE_NAME)
+    return page.environment(FileSystemLoader(str(_TEMPLATE_DIR))).get_template(_TEMPLATE_NAME)
 
 
 def render_html(report: dict) -> str:
@@ -896,10 +896,10 @@ _LINKS = (("bancroftway.com", "https://bancroftway.com"), ("Source", _HOME),
 
 
 def standalone_html(report: dict) -> str:
-    """The fragment in a self-contained page (codescan.report.standalone_html): the Bancroftway lockup and ratifyr's
+    """The fragment in a self-contained page (ratifyr_report.page.standalone_html): the Bancroftway lockup and ratifyr's
     wordmark, the section 21 footer, and a CSP that allows no script, no network and no form. Served to the Report
     tab's sandboxed iframe and saved by downloads; the fragment itself is never inserted into the app's DOM."""
-    return codescan_report.standalone_html(render_html(report), "ratifyr", home=_HOME, links=_LINKS,
+    return page.standalone_html(render_html(report), "ratifyr", home=_HOME, links=_LINKS,
                                            year=datetime.now(timezone.utc).year, title="Metrics Report")
 
 
@@ -1711,7 +1711,7 @@ def _demo() -> None:
             # anything else as a character reference), no script. ---
             doc = standalone_html(small)
             assert render_html(small).encode("ascii", "xmlcharrefreplace").decode("ascii") in doc and doc.isascii()
-            assert f'content="{codescan_report.CSP}"' in doc and "<title>Metrics Report" in doc, doc[:400]
+            assert f'content="{page.CSP}"' in doc and "<title>Metrics Report" in doc, doc[:400]
             assert "ratifyr" in doc and "Built by Bancroftway Systems" in doc and _HOME in doc
             assert "<script" not in doc.lower()
 

@@ -58,7 +58,7 @@ from typing import Any
 
 from .. import agent_sweep
 from .. import config as workflow_config
-from codescan.redaction import mask_known, register_secrets, secrets_for
+from ratifyr_report.redaction import mask_known, register_secrets, secrets_for
 from .provider import (
     PLATFORM_PATH,
     PLATFORM_TMP,
@@ -811,7 +811,7 @@ def _demo_secret_claim_and_push(aci: Any) -> None:
     import time as _time
 
     from .. import git_ops, repo_scan
-    from codescan.redaction import forget_secrets, register_secrets
+    from ratifyr_report.redaction import forget_secrets, register_secrets
 
     gate = agent_sweep._gate("t")  # noqa: SLF001
     order: list[str] = []

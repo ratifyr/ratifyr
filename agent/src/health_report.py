@@ -25,7 +25,7 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
-from codescan import sarif
+from ratifyr_report import sarif
 
 from . import agent_sweep, code_health, health_report_store, metrics_report, repo_files, repo_scan, runtime_settings
 from .sandbox import get_sandbox_provider

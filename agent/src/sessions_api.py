@@ -31,7 +31,7 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 import httpx
 from pydantic import BaseModel
 
-from codescan import redaction
+from ratifyr_report import redaction
 
 from . import (
     access_policy,

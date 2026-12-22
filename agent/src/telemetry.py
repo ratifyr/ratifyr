@@ -23,7 +23,7 @@ from langgraph.errors import GraphBubbleUp
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
-from codescan.redaction import redact_text
+from ratifyr_report.redaction import redact_text
 
 logger = logging.getLogger(__name__)
 
@@ -178,9 +178,9 @@ def _demo() -> None:
     """Self-check for traced_exec's own command redaction. This module had no self-check before
     Part 2 Task 5 (nothing here needed one -- setup() needs a real FastAPI app, traced_node/
     traced_exec are thin decorators exercised end-to-end by their real call sites); Task 5 adds one
-    now because it moved `_B64_RUN` out to redaction (now codescan.redaction) and must prove that extraction changed
+    now because it moved `_B64_RUN` out to redaction (now ratifyr_report.redaction) and must prove that extraction changed
     nothing here. `original_pattern` below is an independent, hardcoded copy of the ORIGINAL inline
-    regex (deliberately NOT imported from codescan.redaction) so this check would actually fail if the
+    regex (deliberately NOT imported from ratifyr_report.redaction) so this check would actually fail if the
     shared helper's pattern ever silently drifted from telemetry's own historical behavior --
     proving byte-for-byte identical output, not just "still runs without crashing".
 

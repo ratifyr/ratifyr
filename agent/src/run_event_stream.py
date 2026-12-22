@@ -117,7 +117,7 @@ async def _demo() -> None:
     )
     assert probe_event.seq is None and probe_event.ts is None  # pre-append shape
     # R12: a secret registered for the session never goes out live, even from an unmasked event.
-    from codescan.redaction import register_secrets
+    from ratifyr_report.redaction import register_secrets
 
     register_secrets(probe_event.session_id, "pw;'$(v) 1")
 

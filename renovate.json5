@@ -98,8 +98,8 @@
       "labels": ["dependencies", "needs-human"]
     },
     {
-      "description": "ratifyr-codescan (agent/pyproject.toml [tool.uv.sources], a ratifyr/images commit): its codescan package must be byte-identical to the one inside the pinned codescan image (.github/codescan.digest; ci.yml's codescan-pin check). A person moves it when the image's codescan code moves.",
-      "matchPackageNames": ["ratifyr-codescan"],
+      "description": "ratifyr-codescan and ratifyr-report (agent/pyproject.toml [tool.uv.sources], one ratifyr/images commit): both packages must be byte-identical to the ones inside the pinned codescan image (.github/codescan.digest; ci.yml's codescan-pin check). A person moves them together when the image's code moves.",
+      "matchPackageNames": ["ratifyr-codescan", "ratifyr-report"],
       "enabled": false
     },
     {

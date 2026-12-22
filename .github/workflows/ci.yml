@@ -805,27 +805,30 @@ jobs:
           scripts/security-checks/build-image.sh ratifyr-sandbox:latest agent/sandbox-image "${args[@]}" --build-context src=agent/src --build-context repo=.
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         if: steps.changed.outputs.run == 'true' || steps.changed.outputs.pin == 'true'
-      # One codescan, two pins: the agent imports codescan's parsers and scorer (agent/uv.lock: ratifyr-codescan at
-      # an images commit) and its scan boxes run the scanners of the image .github/codescan.digest pins. The codescan
-      # package inside that image must be byte-identical to the one the lock installs, so the parsers read the
+      # One codescan, two pins: the agent imports codescan's parsers and scorer and ratifyr-report's page and helpers
+      # (agent/uv.lock: ratifyr-codescan and ratifyr-report at one images commit) and its scan boxes run the scanners of
+      # the image .github/codescan.digest pins. Both packages inside that image must be byte-identical to the ones the
+      # lock installs, so the parsers read the
       # scanner versions codescan's smoke tested them with. A daily image with unchanged codescan code passes; one
       # whose codescan code moved fails until a person moves the lock's commit too. Here, in a job main's ruleset
       # requires (dogfood is not), so such a Renovate digest PR waits instead of merging on green. (The sandbox's
       # copy of codescan's stdlib leaves is held to the lock's commit by pipeline_layout's self-check.)
-      - name: codescan pin (the image's codescan package is the one agent/uv.lock installs)
+      - name: codescan pin (the image's codescan and ratifyr-report packages are the ones agent/uv.lock installs)
         if: steps.changed.outputs.pin == 'true'
         run: |
           IMAGE="ghcr.io/ratifyr/codescan@$(tr -d '[:space:]' < .github/codescan.digest)"
-          sum='import codescan, hashlib, pathlib; r = pathlib.Path(codescan.__file__).parent; h = hashlib.sha256()
-          for k, p in sorted((x.relative_to(r).as_posix(), x) for x in r.rglob("*") if x.is_file() and "__pycache__" not in x.parts): h.update(k.encode() + b"\0" + p.read_bytes())
+          sum='import codescan, ratifyr_report, hashlib, pathlib; h = hashlib.sha256()
+          for m in (codescan, ratifyr_report):
+              r = pathlib.Path(m.__file__).parent
+              for k, p in sorted((x.relative_to(r.parent).as_posix(), x) for x in r.rglob("*") if x.is_file() and "__pycache__" not in x.parts): h.update(k.encode() + b"\0" + p.read_bytes())
           print(h.hexdigest())'
           image_sum=$(docker run --rm --network none --entrypoint /opt/ratifyr/codescan/venv/bin/python "$IMAGE" -c "$sum")
           locked_sum=$(cd agent && uv sync --frozen -q && uv run python -c "$sum")
           if [ -z "$image_sum" ] || [ "$image_sum" != "$locked_sum" ]; then
-            echo "::error file=agent/pyproject.toml::The codescan package in the image .github/codescan.digest pins differs from the one agent/uv.lock installs (ratifyr-codescan's images commit). Move agent/pyproject.toml's [tool.uv.sources] rev to the image's org.opencontainers.image.revision label (then uv lock, and the sandbox Dockerfile's codescan-src commit), or pin an image built from the locked code."
+            echo "::error file=agent/pyproject.toml::The codescan or ratifyr-report package in the image .github/codescan.digest pins differs from the one agent/uv.lock installs (their images commit). Move agent/pyproject.toml's [tool.uv.sources] revs (both) to the image's org.opencontainers.image.revision label (then uv lock, and the sandbox Dockerfile's codescan-src commit), or pin an image built from the locked code."
             exit 1
           fi
-          echo "codescan pin: the image and agent/uv.lock carry the same codescan package ($image_sum)"
+          echo "codescan pin: the image and agent/uv.lock carry the same codescan and ratifyr-report packages ($image_sum)"
       # The same script release.yml runs on every candidate: ZAP (no network), fake IdP, Playwright
       # wrapper, the run-as-agent boundary, the turn watchdog's scope and the bootstrap fixtures.
       - name: sandbox selftests (L0 + L1)

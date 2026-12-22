@@ -29,7 +29,7 @@ import sys
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from codescan import redaction
+from ratifyr_report import redaction
 
 from . import repo_auth_settings
 from .db import dialect, pool
@@ -263,7 +263,7 @@ def _demo() -> None:
     from typing import Any
     from unittest.mock import MagicMock, patch
 
-    from codescan import redaction
+    from ratifyr_report import redaction
 
     set_sql = dialect.upsert("dbo.repo_config_secrets", ["owner", "repo", "env_name"],
                              ["env_name", "ciphertext", "key_id", "set_by"], set_now=["set_at"])

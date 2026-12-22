@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import config as workflow_config
-from codescan import redaction
+from ratifyr_report import redaction
 from . import config_inventory, config_names, config_secrets, sandbox_env, repo_files, repo_test_config, session_store
 from .sandbox.provider import SandboxProvider
 

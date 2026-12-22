@@ -26,8 +26,8 @@ from . import config_harvest, license, provenance, seats
 from .gates import exit_readiness_checks
 from .gates.checks import Check, CheckLog, resolve_code_gen_mode
 from .preflight_nodes import MANIFEST_PATH
-from codescan.redaction import redact_text
-from codescan.report_text import clean_text, clip
+from ratifyr_report.redaction import redact_text
+from ratifyr_report.report_text import clean_text, clip
 from .sandbox.provider import SandboxProvider
 # Imported under this module's existing private name, not renamed at every call site: a LOCAL
 # `from .tech_stack_signals import ... presence_values` inside verify_exit_readiness (a completely
@@ -1170,7 +1170,7 @@ async def _commit_artifacts(
     """The first commit: SARIF from the measured commit's normalized findings (never a tool's raw
     SARIF -- no code snippets: a secret line must not be re-committed), report.json, the manifest,
     history, changelog, traceability and the SBOM when it exists. Returns has_sbom."""
-    from codescan import sarif
+    from ratifyr_report import sarif
     from .metrics_nodes import TRACEABILITY_MATRIX_PATH
 
     sarif_path = f"{HISTORY_DIR}/{run_id}-findings.sarif"

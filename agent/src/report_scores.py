@@ -23,12 +23,13 @@ from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-# The category model and the Code Health category are codescan's (ratifyr/images, MIT: its report shows the same
-# category); App Health and Framework below build on its row and blend helpers.
-from codescan.scores import MEASURED, NOT_APPLICABLE, NOT_MEASURED, Category, Row, code_health_category, score_category
-from codescan.scores import NOT_APPLICABLE_TEXT as _NOT_APPLICABLE_TEXT, NOT_MEASURED_TEXT as _NOT_MEASURED_TEXT
-from codescan.scores import category as _category, clamped as _clamped, row as _row
+# The category model is ratifyr-report's and the Code Health category codescan's (ratifyr/images, MIT: their reports
+# show the same categories); App Health and Framework below build on its row and blend helpers.
+from codescan.scores import code_health_category
 from codescan.scores import code_health_row as code_health_row  # read as report_scores.code_health_row (exit_criteria)
+from ratifyr_report.scores import MEASURED, NOT_APPLICABLE, NOT_MEASURED, Category, Row, score_category
+from ratifyr_report.scores import NOT_APPLICABLE_TEXT as _NOT_APPLICABLE_TEXT, NOT_MEASURED_TEXT as _NOT_MEASURED_TEXT
+from ratifyr_report.scores import category as _category, clamped as _clamped, row as _row
 
 from . import config, repo_scan, zap_report
 

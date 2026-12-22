@@ -35,7 +35,7 @@ if TYPE_CHECKING:  # runtime stays stdlib-only, so the image selftest can load t
 
 try:
     from .probe_schema import MINT_HEADER  # the prober's wire leaf owns it (server.js mirrors the literal)
-    from codescan.redaction import register_secrets
+    from ratifyr_report.redaction import register_secrets
 except ImportError:  # the image selftest (fakeidp/selftest/check.py) loads this file outside the package,
     from probe_schema import MINT_HEADER  # with its sibling probe_schema.py on sys.path
 
@@ -361,7 +361,7 @@ def _demo_env_and_tokens(catalog: Any, cfg: Any) -> None:
         mint_secret's single platform read of the config."""
         # Auth Phase 3a: who runs each exec, pinned -- the IdP is the platform's own process (setup, boot,
         # probe, its own log), and the config with the client secret rides stdin, never a command (R10).
-        from codescan.redaction import forget_secrets, secrets_for
+        from ratifyr_report.redaction import forget_secrets, secrets_for
         from .sandbox.provider import ExecResult, sandbox_command
 
         seen: list[tuple[str, str | None]] = []
