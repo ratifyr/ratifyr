@@ -22,7 +22,9 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from . import config, repo_scan, report_scores, zap_report
+from appscan import zap_report
+
+from . import config, repo_scan, report_scores
 from .gates import coverage_parsing, exit_readiness_checks
 from .gates.remediation_evaluate_checks import accounted_for
 from .schemas import presence_values
@@ -646,7 +648,7 @@ def _dast_items(alerts: Iterable[dict[str, Any]]) -> list[CriterionItem]:
     zap_report.fix_entries' text for that page: masked as the report was read, cut with truncate_middle."""
     items = []
     for alert in alerts:
-        for (method, path), instances in zap_report._by_path(alert):  # noqa: SLF001 -- the one grouping
+        for (method, path), instances in zap_report.by_path(alert):
             entry = zap_report.fix_entries([{**alert, "instances": instances}])[0]
             items.append(CriterionItem(entry["title"], True, {"rule": alert["rule_id"], "method": method, "path": path},
                                        entry["error"]))

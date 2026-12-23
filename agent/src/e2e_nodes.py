@@ -55,11 +55,13 @@ from pydantic import Field
 
 from . import agent_sweep, app_config, app_discovery, config_harvest, prod_boot
 from . import config as workflow_config
-from . import access_rules, fake_idp, fixer_guard, git_ops, sandbox_env, model_config, repo_auth_settings, repo_design_settings, repo_files, repo_test_config, repo_test_users, route_model, run_failure, session_store, spec_ledger, zap_plan, zap_report
+from . import access_rules, fake_idp, fixer_guard, git_ops, sandbox_env, model_config, repo_auth_settings, repo_design_settings, repo_files, repo_test_config, repo_test_users, route_model, run_failure, session_store, spec_ledger
+from . import app_scan
+from appscan import lighthouse as appscan_lighthouse, probe as appscan_probe, routes as appscan_routes, ui_probe as appscan_ui, zap_report
 from ratifyr_report import redaction
 from . import run_activity, workflow_persistence
 from .chat_model import get_chat_model_for_thread, lap_role
-from .cli_agent_exec import AGENT_SCRATCH_DIR, write_scratch_file
+from .cli_agent_exec import write_scratch_file
 from .exit_nodes import HISTORY_DIR
 from .gates import design_static_checks
 from .preflight_nodes import MANIFEST_PATH, persist_toolchain_value, read_toolchain_value
@@ -111,16 +113,17 @@ class E2EState(TypedDict):
     # failures_before (the dev checks' count, _fix_log_path)}, or None (the lap ended before it).
     prod_boot: dict[str, Any] | None
     zap: dict[str, Any] | None
-    # This lap's production route check (_check_prod_routes): {status, boot, rows: [{origin, tier, path,
-    # source, status, final, verdict}], probed, over_cap, passed, reason, run_id, lap}, or None.
+    # This lap's production route check (appscan's routes check, _production_scans): {status, boot, rows:
+    # [{origin, tier, path, source, status, final, verdict}], probed, over_cap, passed, unchecked_tiers, reason,
+    # run_id, lap}, or None.
     prod_routes: dict[str, Any] | None
-    # This lap's runtime UI probe (_run_ui_probe): {status: passed|failed|skipped|not_measured, reason,
+    # This lap's runtime UI probe (appscan's ui check, _store_ui_probe): {status: passed|failed|skipped|not_measured, reason,
     # blocking, advisory, viewports: [{viewport, status, measured, blocking, advisory}], screenshots:
-    # [{route, viewport, path}], errors, routes_checked, over_cap, run_id, lap}, or None (the lap ended
+    # [{route, viewport, path}], errors, routes_checked, over_cap, notices, run_id, lap}, or None (the lap ended
     # before it).
     ui_probe: dict[str, Any] | None
     service_urls: list[str]  # base urls of the supporting services this run booted (API probes)
-    auth_check: dict[str, Any] | None  # gates/auth_gate report + passed/feedback, or None (not run)
+    auth_check: dict[str, Any] | None  # appscan's signed-out probe record (_signed_out_probe), or None (not run)
     # This lap's suite outcomes {run_id, lap, commit, outcomes: {test title -> pass|fail}}, parsed from
     # E2E_REPORT_PATH right after the suite wrote it; the Eval layer's only browser evidence (spec
     # 2026-10-08 §6.1: never a find over the tree). None = no report this lap.
@@ -151,7 +154,7 @@ class E2EState(TypedDict):
     idp_url: str | None
     # The widest-access persona's saved session (relative to the repo root) once the suite's global
     # setup wrote it. Each audit's own session comes from the per-route choice (_route_storage_states);
-    # this one still keys _lighthouse_routes' route selection.
+    # this one is the production scans' default session (appscan's lighthouse_routes regime).
     storage_state: str | None
     # Spec 2026-10-21 Goal 8, this lap's: {failing test title: the settings it waits on} -- moved out
     # of failed_tests (never a fix lap) and marked "waiting" in browser_outcomes; the listed names
@@ -453,8 +456,8 @@ def _extract_route_from_goto(call_text: str) -> str | None:
     path, not a full origin) and replaces any remaining `${...}` interpolation -- a dynamic path
     segment like the `${id}` in `/polls/${id}` -- with a generic placeholder. Best-effort by
     design: Lighthouse only needs a real, renderable URL to audit static markup/contrast, not the
-    exact runtime id: a placeholder that happens to 404 is silently dropped by _run_lighthouse's
-    own per-route handling, no worse off than a route that was never in the list at all.
+    exact runtime id: a placeholder that happens to 404 is dropped by appscan's per-route Lighthouse
+    handling, no worse off than a route that was never in the list at all.
     """
     match = _GOTO_CALL_RE.search(call_text)
     if not match:
@@ -1385,34 +1388,68 @@ def _idp_mode(posture: str | None, kind: str) -> str:
     return "values" if kind == "entra" else "off"
 
 
+def _check_record(check: str, result: dict[str, Any] | None, why: str) -> tuple[str, dict[str, Any] | None]:
+    """(appscan's status for `check`, the record to store). A scan that could not run (`result` None, `why`
+    says why) is "failed" with app_scan.not_measured; a check that failed or timed out keeps the record appscan
+    left, else not_measured with its reason; an ok one is appscan's record; not_applicable and skipped have
+    none, for the caller to judge. Pure."""
+    if result is None:
+        return "failed", app_scan.not_measured(check, why)
+    entry = (result.get("checks") or {}).get(check) or {}
+    status = str(entry.get("status") or "failed")
+    if status not in ("ok", "failed", "timed_out"):
+        return status, None
+    reason = str(entry.get("reason") or f"the app scan's {check} check came back {status} with no record")
+    return status, result.get(app_scan.RECORD_KEYS[check]) or app_scan.not_measured(check, reason)
+
+
 async def _signed_out_probe(
-    provider: Any, thread_id: str, state: dict[str, Any], e2e: dict[str, Any], **probe: Any,
-) -> Any:
-    """Run the signed-out auth probe (gates/auth_gate.check_auth with `probe`) and record
-    e2e["auth_check"], stamped with this run and report lap (R50: the report gate counts only a probe
-    of THIS tree). Returns the probe's VerificationResult, or None when it could not run: a platform
-    fault (final review I1 -- a docker exec timeout drops stdout, so the batch raises) is recorded as a
-    probe that proved nothing (`probe_error`, criterion 7 not measured), never a crash of the e2e node
-    and never an "authentication enforcement" item the fixer would chase."""
-    from .gates import auth_gate
+    provider: Any, thread_id: str, state: dict[str, Any], e2e: dict[str, Any], *,
+    port: int, routes: list[str], launch: Any, anonymous: list[str], idp_overrides: dict[str, str],
+) -> dict[str, Any]:
+    """The signed-out probe of the development boot: appscan's routes_signed_out check (one app_scan.run with
+    DEV_CHECKS: the app on localhost, each supporting service as api, no credential, the run's merged CA
+    bundle), recorded as e2e["auth_check"] stamped with this run and report lap (R50: the report gate counts
+    only a probe of THIS tree), and returned. A scan that could not run (a CA bundle that cannot be read, a
+    refused document, a provider fault) or a check that failed or timed out is a probe that proved nothing
+    (`probe_error`, criterion 7 not measured): never a crash of the e2e node and never an "authentication
+    enforcement" item the fixer would chase. No route that needs sign-in (not_applicable) proves nothing
+    either, but fails: authentication enforcement could not be verified (R51)."""
     from .report_gate_nodes import report_lap  # local: report_gate_nodes' imports reach back here
 
-    stamp = {"run_id": state.get("run_id"), "lap": report_lap(state)}
+    check = app_scan.DEV_CHECKS[0]
     try:
-        result = await auth_gate.check_auth(provider, thread_id, **probe)
+        doc = app_scan.build_input(
+            targets=app_scan.dev_targets(port, list(e2e.get("service_urls") or [])),
+            routes=app_scan.input_routes(
+                ui_routes=routes, launch_routes=list(launch.routes or []),
+                api_routes=list(getattr(launch, "api_routes", None) or []), rules=[], touched=set(), personas_by_route={},
+            ),
+            anonymous=anonymous, idp_origin=e2e.get("idp_url"),
+            ca_pem=await app_scan.read_ca(provider, thread_id, idp_overrides.get("SSL_CERT_FILE")),
+            credentials=[], design=None, checks=app_scan.DEV_CHECKS,
+            settings=app_scan.input_settings(filters=[], safe_methods_only=False),
+        )
     except run_activity.SandboxInUseElsewhere:
         raise  # another process owns this sandbox: not this probe's failure
-    except Exception as exc:  # noqa: BLE001 -- a probe fault is a measurement gap, never a crash or a fix item
-        logger.warning("e2e auth gate: the signed-out probe could not run for thread_id=%s", thread_id, exc_info=True)
-        e2e["auth_check"] = {
-            "spa_shell": False, "probed": 0, "dropped_over_cap": 0, "anonymous_routes": list(probe.get("anonymous_routes") or []),
-            "verdicts": [], "passed": False, "probe_error": True, **stamp,
-            "feedback": "the signed-out probe could not run: "
-                        + redaction.mask_known(str(exc), redaction.secrets_for(thread_id)),
-        }
-        return None
-    e2e["auth_check"] = {**result.report, "passed": result.passed, "feedback": result.feedback, **stamp}
-    return result
+    except Exception as exc:  # noqa: BLE001 -- as before appscan: a probe that cannot be prepared proves nothing
+        # (app_scan.read_ca: probing the IdP without its CA would read as errors), never a crash of the node
+        result, why = None, _masked(thread_id, str(exc))
+    else:
+        result, why = await app_scan.run(provider, thread_id, doc)
+    status, record = _check_record(check, result, why)
+    if status == "not_applicable":  # R51: a pass needs a route proven protected, and none needs sign-in
+        passed, feedback = appscan_probe._auth_feedback([], False, 0, 0)  # noqa: SLF001 -- appscan's own text
+        record = {"spa_shell": False, "probed": 0, "dropped_over_cap": 0, "verdicts": [], "passed": passed,
+                  "feedback": feedback}
+    if status != "ok":  # not appscan's measured record: the allowlist is the caller's
+        record = {**(record or app_scan.not_measured(check, why or f"the signed-out probe came back {status}")),
+                  "anonymous_routes": list(anonymous)}
+    if record.get("probe_error"):
+        logger.warning("e2e auth gate: the signed-out probe could not run for thread_id=%s: %s", thread_id, record["feedback"])
+    stored = app_scan.stamped(record, state.get("run_id"), report_lap(state)) or {}
+    e2e["auth_check"] = stored
+    return stored
 
 
 def _auth_violation_blocks(state: dict[str, Any]) -> bool:
@@ -1493,14 +1530,32 @@ def _log_unheld_roles(rules: list[dict[str, Any]], route: str, persona: dict[str
 def _audit_session(
     thread_id: str, audit: str, route: str, route_states: dict[str, tuple[str | None, dict[str, Any] | None]] | None,
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """The one place a signed-in audit ("screen" | "probe" | "lighthouse" | "ui-probe") picks its route's session,
-    and the one line that says who opened it. Task 11's acceptance greps these lines."""
+    """The one place a signed-in audit ("screen" | "probe") picks its route's session, and the one line that says
+    who opened it ("lighthouse" and "ui-probe": _log_scan_sessions, from the app scan's document). Task 11's
+    acceptance greps these lines."""
     session = (route_states or {}).get(route, (None, None))
     logger.info(
         "e2e %s audit for %s: %s as %s, session %s",
         audit, thread_id, route, session[1]["name"] if session[1] else "signed out", session[0] or "none",
     )
     return session
+
+
+def _log_scan_sessions(thread_id: str, doc: dict[str, Any]) -> None:
+    """_audit_session's line for each page a browser check of `doc` (an app_scan document) opens: the route and
+    the persona slug it opens as -- the route's own credential, else the ui default (the first ui credential),
+    else signed out -- never a value. Logged before the call, one line per page and audit, as the Lighthouse and
+    UI-probe audits logged before appscan (Task 11's acceptance greps these lines)."""
+    audits = [audit for check, audit in (("lighthouse", "lighthouse"), ("ui", "ui-probe")) if check in doc["checks"]]
+    default = next((c.get("name") for c in doc["credentials"] if c.get("tier") == "ui"), None)
+    seen: set[str] = set()
+    for route in doc["routes"]:
+        if route["tier"] != "ui" or route["method"] != "GET" or route["path"] in seen:
+            continue  # appscan opens ui GET routes only, and a page by its first route
+        seen.add(route["path"])
+        slug = route["credential"] if "credential" in route else default
+        for audit in audits:
+            logger.info("e2e %s audit for %s: %s as %s", audit, thread_id, route["path"], slug or "signed out")
 
 
 def _signed_out_screens_error(not_measured: list[dict[str, Any]], route_states: dict[str, Any]) -> str:
@@ -2556,20 +2611,21 @@ async def _record_spec_conventions(provider: Any, thread_id: str, e2e: dict[str,
     e2e["nav_wait_violations"] = nav_wait_violations
 
 
-def _exempt_protected_captures(e2e: dict[str, Any], routes: list[str], auth_result: Any) -> None:
-    """Drops from degenerate_screenshots the captures of routes the probe verified protected, and of the
-    auth plumbing, by exact file name: they legitimately show the IdP/login page."""
-    from . import route_model
-
+def _exempt_protected_captures(e2e: dict[str, Any], routes: list[str], auth_check: dict[str, Any]) -> None:
+    """Drops from degenerate_screenshots the captures of routes the probe (e2e["auth_check"]) verified
+    protected, and of the auth plumbing, by exact file name: they legitimately show the IdP/login page. appscan
+    names each probed page by its concrete path (a parameter filled, the query dropped), so a route and a verdict
+    are compared on that same form (appscan.routes.concrete_paths), on both sides."""
     protected_routes = {
-        str(v.get("route"))
-        for v in auth_result.report.get("verdicts", [])
+        page
+        for v in auth_check.get("verdicts") or []
         if v.get("verdict") == "protected"
+        for page in appscan_routes.concrete_paths(str(v.get("route")))
     }
     exempt_names = {
         f"{index:03d}-{_route_slug(route)}.png"
         for index, route in enumerate(routes[:workflow_config.E2E_ROUTES_MAX], start=1)
-        if route in protected_routes or route_model.is_plumbing(route)
+        if route_model.is_plumbing(route) or any(p in protected_routes for p in appscan_routes.concrete_paths(route))
     }
     if exempt_names and e2e.get("degenerate_screenshots"):
         e2e["degenerate_screenshots"] = [
@@ -2582,42 +2638,34 @@ async def _run_auth_gate(
     provider: Any, thread_id: str, state: dict[str, Any], e2e: dict[str, Any], *,
     port: int, routes: list[str], launch: Any, anonymous: list[str], idp_overrides: dict[str, str],
 ) -> None:
-    """Authentication enforcement gate (gates/auth_gate.py) -- while the app is still up, probing
-    with no credential (tests sign in only through the IdP), trusting the run's merged CA bundle.
-    Deliberately NOT fail-open: an unauthenticated 200 on a protected route is a verified defect that
+    """Authentication enforcement gate (appscan's signed-out probe, _signed_out_probe) -- while the app is
+    still up, probing with no credential (tests sign in only through the IdP), trusting the run's merged CA
+    bundle. Deliberately NOT fail-open: an unauthenticated 200 on a protected route is a verified defect that
     joins failed_tests and feeds the same fix loop (not in YOLO, which runs no auth fix laps: R104 --
     exit criterion 7 still judges the probe)."""
-    from .gates import auth_gate
-
-    auth_result = await _signed_out_probe(
-        provider, thread_id, state, e2e,
-        ui_port=port,
-        routes=routes,
-        api_routes=list(getattr(launch, "api_routes", None) or []),
-        service_urls=list(e2e.get("service_urls") or []),
-        anonymous_routes=anonymous,
-        idp_port=e2e.get("idp_port"),
-        ca_bundle=idp_overrides.get("SSL_CERT_FILE"),
+    auth_check = await _signed_out_probe(
+        provider, thread_id, state, e2e, port=port, routes=routes, launch=launch, anonymous=anonymous,
+        idp_overrides=idp_overrides,
     )
-    if auth_result is None:  # it could not run -- recorded, criterion 7 not measured
+    if auth_check.get("probe_error"):  # it could not run -- recorded, criterion 7 not measured
         return
     # Routes VERIFIED protected legitimately screenshot as the IdP/login page -- often a tiny
     # PNG. Exempt exactly those captures from the blank-screenshot blocker (never from
     # reporting). Exact filenames, not slug substrings: a protected /new must not exempt
     # 002-expenses-new.png for an unprotected /expenses/new. The auth plumbing (/signin, ...) is
     # never probed (D12) but renders the IdP page by design, so its captures are exempt too.
-    _exempt_protected_captures(e2e, routes, auth_result)
-    if not auth_result.passed and _auth_violation_blocks(state):
-        _append_failures(e2e, [{"title": "authentication enforcement", "error": auth_result.feedback}])
-    elif not auth_result.passed:
+    _exempt_protected_captures(e2e, routes, auth_check)
+    if not auth_check.get("passed") and _auth_violation_blocks(state):
+        _append_failures(e2e, [{"title": "authentication enforcement", "error": str(auth_check.get("feedback") or "")}])
+    elif not auth_check.get("passed"):
         # R39/R104 (spec T4, metrics spec D3): YOLO runs no auth fix laps. The probe stays on
         # e2e.auth_check and exit criterion 7 judges it as in every mode. R60: "violations found"
         # only when a route answered signed out.
-        violated = any(v.get("verdict") == "violation" for v in auth_result.report.get("verdicts", []))
+        violated = any(v.get("verdict") == "violation" for v in auth_check.get("verdicts") or [])
         logger.warning("e2e auth gate (YOLO, no fix laps): access control %s: %s",
-                       "violations found" if violated else "not verified", auth_result.feedback)
+                       "violations found" if violated else "not verified", auth_check.get("feedback"))
     else:
-        logger.info("e2e auth gate: %s", auth_result.feedback)
+        logger.info("e2e auth gate: %s", auth_check.get("feedback"))
 
 
 async def _record_failure_page_state(
@@ -2810,23 +2858,220 @@ async def _development_checks(
         await _record_failure_page_state(provider, thread_id, e2e, port=port, routes=routes, route_states=route_states)
 
 
+async def _prod_scan_sessions(
+    provider: Any, thread_id: str, personas: list[dict[str, Any]], config_dir: str, saved: set[str],
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """({persona slug: storage state}, ""): the sessions this boot's sign-in saved (`saved`), the widest persona
+    first -- the ui tier's default, which the route check and ZAP send and which puts appscan's browser checks
+    in their signed-in regime: exactly the widest session e2e["storage_state"] names. None of them when the
+    widest one cannot be read, as before appscan (no cookie, the public pages only): a narrower persona must never
+    pass for the default. ({}, why) when the reads themselves fail (a provider fault): every check then goes
+    unmeasured, never a crash of the node."""
+    ordered = sorted(personas, key=lambda p: len(p.get("roles") or []), reverse=True)  # stable: the first on a tie
+    files = [_auth_file(config_dir, p) for p in ordered if _auth_file(config_dir, p) in saved]
+    try:
+        read = await app_scan.read_sessions(provider, thread_id, files) if files else {}
+    except run_activity.SandboxInUseElsewhere:
+        raise  # another process owns this sandbox: not this scan's failure
+    except Exception as exc:  # noqa: BLE001 -- a read that fails is a measurement gap, never a crash
+        logger.warning("production-boot checks: the saved sessions could not be read for thread_id=%s", thread_id, exc_info=True)
+        return {}, f"the saved sessions could not be read: {_masked(thread_id, str(exc))}"
+    widest = _widest_persona(personas)
+    if widest is None or _auth_file(config_dir, widest) not in read:
+        return {}, ""
+    return {p["slug"]: read[_auth_file(config_dir, p)] for p in ordered if _auth_file(config_dir, p) in read}, ""
+
+
+def _prod_scan_groups(
+    rows: list[dict[str, Any]], primary_url: str, *, lighthouse: bool, ui: bool,
+) -> list[tuple[list[dict[str, Any]], tuple[str, ...]]]:
+    """(targets, checks) of each app_scan.run of the production boot, checks in PROD_CHECKS order. One run
+    while the app the suite drives (`primary_url`, on localhost) is a production-booted ui target: every
+    target, the primary first (appscan's browser checks open the first ui target). A primary that booted for
+    development (no recipe, P9) gets the browser checks in a run of its own, first (the order Lighthouse and
+    the UI probe always ran in), so the route check and ZAP never scan a development boot. Pure."""
+    targets = sorted(app_scan.prod_targets(rows), key=lambda t: not (t["tier"] == "ui" and t["url"] == primary_url))
+    browser = tuple(c for c, wanted in (("lighthouse", lighthouse), ("ui", ui)) if wanted)
+    scans = ("routes", "zap") if rows else ()
+    if not browser or any(t["tier"] == "ui" and t["url"] == primary_url for t in targets):
+        together = tuple(c for c in app_scan.PROD_CHECKS if c in (*scans, *browser))
+        return [(targets, together)] if together else []
+    return [([{"url": primary_url, "tier": "ui"}], browser), *([(targets, scans)] if scans else [])]
+
+
 async def _production_scans(
     provider: Any, thread_id: str, state: dict[str, Any], e2e: dict[str, Any], *,
-    launch: Any, routes: list[str], rules: list[dict[str, Any]], idp_overrides: dict[str, str],
-    personas: list[dict[str, Any]], app_env: Any, sess_row: dict[str, Any] | None,
+    launch: Any, routes: list[str], rules: list[dict[str, Any]], anonymous: list[str], idp_overrides: dict[str, str],
+    personas: list[dict[str, Any]], config_dir: str, runner: str, saved: set[str], app_env: Any,
+    sess_row: dict[str, Any] | None,
 ) -> None:
-    """PRODUCTION-BOOT CHECKS: after Lighthouse, before teardown -- the apps e2e["prod_boot"] describes
-    are still running here (or it says why not). The route check first (ZAP's active scan must not
-    disturb the app before it), then the ZAP DAST scan (design 2026-10-24), on the same targets and
-    seeds: every production-booted tier, and every route the run knows (API routes included)."""
-    targets, target_error = await _prod_scan_targets(provider, thread_id, e2e, idp_overrides=idp_overrides, personas=personas)
-    launch_routes = [r for r in (launch.routes or []) if str(r).startswith("/")] or ["/"]
-    seeds = _seed_rows(launch_routes=launch_routes, api_routes=list(getattr(launch, "api_routes", None) or []),
-                       spec_routes=[r for r in routes if r not in launch_routes], rules=rules)
-    await _check_prod_routes(provider, thread_id, state, e2e, targets=targets, target_error=target_error,
-                             seeds=seeds, ca_bundle=idp_overrides.get("SSL_CERT_FILE"))
-    await _run_zap_scan(provider, thread_id, state, e2e, app_env=app_env, sess_row=sess_row,
-                        targets=targets, target_error=target_error, seeds=seeds)
+    """PRODUCTION-BOOT CHECKS, before teardown -- the apps e2e["prod_boot"] describes are still running here
+    (or it says why not). appscan's checks of this boot, through app_scan.run: the route check and ZAP on
+    every production-booted tier (_prod_scan_targets; appscan runs ZAP last, so its active scan disturbs
+    nothing before it) and, on a UI stack, Lighthouse and the runtime UI probe on the app the suite drives.
+    Every route the run knows goes in (the launch report's, the specs', the plan's access rules), each page
+    with the session its audits load (_route_storage_states) and touched as this run's scope says
+    (_touched_routes). A scan that could not run is not measured: no failed_tests entry, no fix lap. Then each
+    record is stored as e2e kept it before appscan, and blocking results become their failed_tests entries:
+    Lighthouse's, the UI probe's (_store_ui_probe), the route check's; ZAP's alerts route in
+    make_e2e_route_after_run."""
+    from .report_gate_nodes import report_lap  # local: report_gate_nodes' imports reach back here
+
+    run_id, lap = state.get("run_id"), report_lap(state)
+    unchecked = _unchecked_tiers(e2e)
+    prod = e2e.get("prod_boot") or {}
+    rows, target_error = await _prod_scan_targets(provider, thread_id, e2e, idp_overrides=idp_overrides, personas=personas)
+    got: dict[str, tuple[str, dict[str, Any] | None]] = {}
+    if not rows:
+        got.update(routes=("failed", app_scan.not_measured("routes", target_error)),
+                   zap=("failed", app_scan.not_measured("zap", target_error)))
+    if prod.get("status") == "booted":
+        primary = prod["tiers"][-1]  # the app the suite drives: booted last
+        ui_app = tech_stack_has_ui_framework(state)
+        scope = await _run_scope(provider, thread_id, state) if ui_app else _RunScope()
+        states, unready = await _prod_scan_sessions(provider, thread_id, personas, config_dir, saved)
+        readable = {_auth_file(config_dir, p) for p in personas if p.get("slug") in states}
+        rule_paths = [str(r.get("route_as_written") or r.get("route")) for r in rules
+                      if isinstance(r, dict) and (r.get("route_as_written") or r.get("route"))]
+        paths = list(dict.fromkeys([*routes, *rule_paths]))
+        route_states = _route_storage_states(paths, rules, personas, config_dir, readable)
+        touched = _touched_routes(paths, scope)
+        local_ui = None  # the UI probe's record when appscan is not asked for it
+        if ui_app and "design" not in state:
+            local_ui = {**(app_scan.not_measured("ui", "this run started before the runtime UI probe existed") or {}),
+                        "status": "skipped"}
+        elif ui_app and scope.error:
+            local_ui = app_scan.not_measured("ui", f"the UI probe could not run: {_masked(thread_id, scope.error)}")
+        groups = _prod_scan_groups(rows, f"http://localhost:{primary['port']}", lighthouse=ui_app,
+                                   ui=ui_app and local_ui is None)
+        bearer = next((r["credential"]["header_value"] for r in rows if r["tier"] == "api" and r["credential"]), None)
+        try:
+            doc_routes = app_scan.input_routes(
+                ui_routes=routes, launch_routes=list(launch.routes or []),
+                api_routes=list(getattr(launch, "api_routes", None) or []), rules=rules, touched=touched,
+                personas_by_route={path: (persona or {}).get("slug") for path, (_file, persona) in route_states.items()},
+            )
+            credentials = app_scan.input_credentials(states, bearer)
+        except Exception as exc:  # noqa: BLE001 -- a document that cannot be built is a measurement gap, never a crash
+            logger.warning("production-boot checks: the app scan could not be prepared for thread_id=%s", thread_id, exc_info=True)
+            doc_routes, credentials = [], []
+            unready = unready or f"the app scan could not be prepared: {_masked(thread_id, str(exc))}"
+        got.update(await _prod_scan_results(
+            provider, thread_id, state, e2e, groups=groups, anonymous=anonymous, idp_overrides=idp_overrides,
+            app_env=app_env, sess_row=sess_row, credentials=credentials, routes=doc_routes, unready=unready,
+        ))
+        if ui_app:
+            record = got.get("lighthouse", ("failed", None))[1]
+            e2e["lighthouse"] = {**record, "boot": primary["boot"]} if record else None
+            # appscan names each scored page by its concrete path (/notes/1 for /notes/{id}, no query), and marks
+            # touched the concrete paths of the routes marked touched: compare on that same form, and find each
+            # page's session the way appscan does (the first route that names the page).
+            page_states: dict[str, tuple[str | None, dict[str, Any] | None]] = {}
+            for path, seat in route_states.items():
+                for page in appscan_routes.concrete_paths(path):
+                    page_states.setdefault(page, seat)
+            _record_lighthouse_failures(e2e, page_states, {p for r in touched for p in appscan_routes.concrete_paths(r)})
+            over_cap = max(0, len(appscan_lighthouse.lighthouse_routes(
+                routes, anonymous, "saved" if states else None, e2e.get("idp_url") or "")) - workflow_config.E2E_ROUTES_MAX)
+            ui_status, ui_record = got.get("ui") or ("local", local_ui)
+            await _store_ui_probe(
+                provider, thread_id, state, e2e, status=ui_status, record=ui_record, scope=scope,
+                port=primary["port"], runner=runner, over_cap=over_cap, stamp=(run_id, lap),
+                sessions=lambda found: _route_storage_states(found, rules, personas, config_dir, readable),
+            )
+    await _store_prod_routes(provider, thread_id, e2e, got["routes"], rows=rows, unchecked=unchecked, stamp=(run_id, lap))
+    zap = app_scan.stamped(got["zap"][1], run_id, lap) or {}
+    e2e["zap"] = zap
+    # Every alert the fixer is sent (Medium, High, Low; any status) enters the run's found-but-fixed ledger
+    # (survives the next lap's reset of e2e["zap"]); the report diffs it against the final scan's.
+    e2e["dast_ever_blocking"] = {**(e2e.get("dast_ever_blocking") or {}), **zap_report.fixable_fingerprints(zap)}
+
+
+# The checks that read the document's identity.ca_pem: appscan hands it only to curl (--cacert), in the signed-out
+# probe and the route check. Its browsers trust a loopback app and IdP on their own (ignore_tls_errors) and ZAP
+# never reads it, so a CA bundle that cannot be read leaves only these not measured.
+_CA_CHECKS = frozenset({"routes_signed_out", "routes"})
+
+
+async def _prod_scan_results(
+    provider: Any, thread_id: str, state: dict[str, Any], e2e: dict[str, Any], *,
+    groups: list[tuple[list[dict[str, Any]], tuple[str, ...]]], routes: list[dict[str, Any]], anonymous: list[str],
+    credentials: list[dict[str, Any]], idp_overrides: dict[str, str], app_env: Any, sess_row: dict[str, Any] | None,
+    unready: str = "",
+) -> dict[str, tuple[str, dict[str, Any] | None]]:
+    """{check: (status, record)} (_check_record) from one app_scan.run per group (_prod_scan_groups). What the
+    documents share is read once first, and only for the checks that read it: the run's CA bundle
+    (_CA_CHECKS), the probe's design input (ui), the repo's ZAP filters (zap). One that cannot be read leaves
+    just its own checks not measured, with the reason they always recorded; the others are still scanned, and
+    a run left with no check is never started. The api credential goes only to a run with an api target.
+    `unready` (the sessions or the routes could not be prepared) leaves every check not measured; so does a
+    document that cannot be built, for its own run's checks."""
+    checks = [c for _targets, group in groups for c in group]
+    if unready:
+        return {c: ("failed", app_scan.not_measured(c, unready)) for c in checks}
+    got: dict[str, tuple[str, dict[str, Any] | None]] = {}
+
+    async def shared(wanted: list[str], read: Any, why: str, empty: Any) -> Any:
+        """`read()`'s value for `wanted`; `empty`, with each of `wanted` not measured (`why`, then the error),
+        when it raises. Nothing is read when no check wants it."""
+        if not wanted:
+            return empty
+        try:
+            return await read()
+        except run_activity.SandboxInUseElsewhere:
+            raise  # another process owns this sandbox: not this scan's failure
+        except Exception as exc:  # noqa: BLE001 -- a read that fails is a measurement gap of its own checks only
+            logger.warning("production-boot checks: %s for thread_id=%s", why, thread_id, exc_info=True)
+            got.update({c: ("failed", app_scan.not_measured(c, f"{why}: {_masked(thread_id, str(exc))}")) for c in wanted})
+            return empty
+
+    ca_pem = await shared([c for c in checks if c in _CA_CHECKS], lambda: app_scan.read_ca(
+        provider, thread_id, idp_overrides.get("SSL_CERT_FILE")), "the route check could not run", "")
+    design = await shared([c for c in checks if c == "ui"], lambda: _ui_probe_design(
+        provider, thread_id, state.get("design")), "the UI probe could not run", None)
+    filters = await shared([c for c in checks if c == "zap"], lambda: repo_auth_settings.get_zap_filters(
+        (sess_row or {}).get("owner", ""), (sess_row or {}).get("repo", "")), "the ZAP scan errored", [])
+    for targets, group in groups:
+        asked = tuple(c for c in group if c not in got)
+        if not asked:
+            continue  # every check of this run could not be prepared: no scan
+        api = any(t["tier"] == "api" for t in targets)
+        try:
+            doc = app_scan.build_input(
+                targets=targets, routes=routes, anonymous=anonymous, idp_origin=e2e.get("idp_url"), ca_pem=ca_pem,
+                credentials=[c for c in credentials if c["tier"] == "ui" or api], design=design, checks=asked,
+                # A set config secret may key a real external service: ZAP then sends only safe methods.
+                settings=app_scan.input_settings(filters=filters, safe_methods_only=bool(getattr(app_env, "secrets", None))),
+            )
+        except Exception as exc:  # noqa: BLE001 -- a document that cannot be built is a measurement gap, never a crash
+            logger.warning("production-boot checks: the app scan could not be prepared for thread_id=%s", thread_id, exc_info=True)
+            why = f"the app scan could not be prepared: {_masked(thread_id, str(exc))}"
+            got.update({check: ("failed", app_scan.not_measured(check, why)) for check in asked})
+            continue
+        _log_scan_sessions(thread_id, doc)
+        result, why = await app_scan.run(provider, thread_id, doc)
+        got.update({check: _check_record(check, result, why) for check in asked})
+    return got
+
+
+async def _store_prod_routes(
+    provider: Any, thread_id: str, e2e: dict[str, Any], got: tuple[str, dict[str, Any] | None], *,
+    rows: list[dict[str, Any]], unchecked: list[str], stamp: tuple[Any, Any],
+) -> None:
+    """e2e["prod_routes"] from appscan's routes check, stamped with this run+lap like auth_check. appscan
+    checks only production-booted tiers and judges as if every tier were (no unchecked one): with a tier
+    that booted for development (_unchecked_tiers), a route may live there, so the rows are judged again
+    (appscan.probe.verdicts) and no route reads `missing`. Blocking rows become ONE failed_tests entry
+    carrying each failing tier's log tail (_record_prod_route_failures). A check that could not run adds
+    nothing to failed_tests -- the boot's own failure, or none, is what the fixer sees."""
+    record = {**(got[1] or {}), "unchecked_tiers": unchecked}
+    if record.get("status") == "complete":
+        judged = appscan_probe.verdicts(list(record.get("rows") or []), judge_missing=not unchecked)
+        record.update(rows=judged, passed=not any(r["verdict"] in appscan_probe.BLOCKING for r in judged))
+    e2e["prod_routes"] = app_scan.stamped(record, *stamp)
+    blocking = [r for r in record.get("rows") or [] if r.get("verdict") in appscan_probe.BLOCKING]
+    if blocking:
+        await _record_prod_route_failures(provider, thread_id, e2e, rows, blocking)
 
 
 async def _boot_env_and_hold(
@@ -3082,87 +3327,22 @@ async def _e2e_run_attempt(
 
     # Every development-boot check is done (screenshots, preflight, wireframe/testid/nav, the
     # signed-out probe, the page-state probe). The production boot (P2, P3, P9) replaces the dev app
-    # on the same ports; Lighthouse scores it.
-    hold = await _production_boot_checks(
+    # on the same ports; the appscan checks measure it.
+    hold, saved = await _production_boot_checks(
         provider, thread_id, state, e2e, app_slot, tiers=tiers, idp_overrides=idp_overrides,
         api_env_names=api_env_names, sess_row=sess_row, personas=personas, config_dir=config_dir,
-        runner=runner, routes=routes, anonymous=anonymous, rules=rules,
+        runner=runner, routes=routes, anonymous=anonymous,
     )
     if hold:
         return await _hold_for_config(provider, thread_id, state, e2e, app_slot, hold)
 
     await _production_scans(
-        provider, thread_id, state, e2e, launch=launch, routes=routes, rules=rules, idp_overrides=idp_overrides,
-        personas=personas, app_env=app_env, sess_row=sess_row,
+        provider, thread_id, state, e2e, launch=launch, routes=routes, rules=rules, anonymous=anonymous,
+        idp_overrides=idp_overrides, personas=personas, config_dir=config_dir, runner=runner, saved=saved,
+        app_env=app_env, sess_row=sess_row,
     )
 
     return await _finalize_run(provider, thread_id, e2e, app_slot)
-
-
-# In-container extractor for one lighthouse JSON report -- runs on the image's python3 so the
-# multi-hundred-KB report never crosses the exec boundary; only this one summary line does.
-# Failing audits are any scored audit below 0.9 (lighthouse's own "needs work" line), sorted
-# worst-first, each with its first failing node's selector when the report carries one. All of them:
-# _capped_audits cuts the list, once the blocking audits are safe. Built per call, never at import:
-# its cap is a setting, read live (AGENTS.md).
-def _lh_extract_py() -> str:
-    """The Python one-liner run in the sandbox that reduces a Lighthouse JSON report to performance and
-    accessibility scores plus the failing audits (title capped by the setting), worst first."""
-    text_chars = workflow_config.E2E_LIGHTHOUSE_AUDIT_TEXT_CHARS
-    return (
-        "import json,sys\n"
-        "d=json.load(open(sys.argv[1]))\n"
-        "c=d.get('categories') or {}\n"
-        "def s(k):\n"
-        "    v=(c.get(k) or {}).get('score')\n"
-        "    return round(v*100) if isinstance(v,(int,float)) else None\n"
-        "def sel(v):\n"
-        "    for item in ((v.get('details') or {}).get('items') or [])[:1]:\n"
-        "        node=item.get('node') if isinstance(item,dict) else None\n"
-        "        if isinstance(node,dict) and node.get('selector'):\n"
-        f"            return str(node['selector'])[:{text_chars}]\n"
-        "    return None\n"
-        f"f=[{{'id':k,'title':(v.get('title') or '')[:{text_chars}],"
-        "'score':v.get('score'),'selector':sel(v)}\n"
-        "   for k,v in (d.get('audits') or {}).items()\n"
-        "   if isinstance(v.get('score'),(int,float)) and v['score']<0.9]\n"
-        "f.sort(key=lambda a:a['score'])\n"
-        "print(json.dumps({'performance':s('performance'),'accessibility':s('accessibility'),"
-        "'failing':f}))\n"
-    )
-
-
-LIGHTHOUSE_SIGNED_IN_SCRIPT = "/opt/aidw/playwright/aidw.lighthouse.mjs"
-# Where a route's lighthouse report lands between its run and its read: the agent's own home (0700,
-# agent-owned -- an image fact), since lighthouse runs as the agent; outside the tree, so nothing
-# commits it.
-LIGHTHOUSE_REPORT_DIR = "/home/agent"
-# Printed by that script when the saved session did not open the page signed in (its exit 3).
-_LIGHTHOUSE_SIGNED_OUT_MARKER = "signed-out:"
-# D3: these block only on a route this run touched (_blocking_audits), like the UI probe's findings. A
-# screen the run never changed is reported on criterion 8, and holds nothing up.
-LIGHTHOUSE_TOUCHED_ONLY_AUDITS = frozenset({"target-size", "meta-viewport"})
-
-
-def _lighthouse_routes(
-    routes: list[str], anonymous: list[str], storage_state: str | None, idp_url: str,
-) -> list[str]:
-    """Which routes Lighthouse scores this lap. Pure, self-checked in `_demo`.
-
-    A saved persona session (global setup signed the widest-access persona in): every screen
-    except the platform's own auth plumbing -- /signin (and now /logout and friends) always bounce
-    straight to the IdP and would only ever fail the signed-out check in _run_lighthouse. An IdP up
-    but no saved session (values mode, or global setup itself failed -- already reported as its own
-    failure): only the routes the user declared anonymous, so a route that requires sign-in isn't
-    scored as a null "not measured" every lap. Neither: every route, as before auth existed at all.
-    """
-    from . import route_model
-
-    if storage_state:
-        return [r for r in routes if not route_model.is_plumbing(r)]
-    if idp_url:
-        return [r for r in routes if route_model.matches_patterns(r, anonymous)]
-    return list(routes)
 
 
 async def _screenshot_route(
@@ -3224,179 +3404,6 @@ async def _screenshot_route(
     return False
 
 
-def _lighthouse_command(url: str, report_file: str, storage_state: str | None, idp_origin: str) -> str:
-    """One route's lighthouse exec string. Pure, self-checked. With a saved persona session, through
-    the platform script (signed in); without one, the plain CLI exactly as before. Same categories
-    and output either way, so both feed the same extractor."""
-    flags = "--output=json --only-categories=performance,accessibility --quiet"
-    timeout = f"timeout {workflow_config.E2E_LIGHTHOUSE_TIMEOUT_SECONDS}"
-    if storage_state:
-        return (
-            f"NODE_PATH={shlex.quote(GLOBAL_NODE_MODULES)} {timeout} node {LIGHTHOUSE_SIGNED_IN_SCRIPT} "
-            f"{shlex.quote(storage_state)} {shlex.quote(idp_origin)} {shlex.quote(url)} {shlex.quote(report_file)} "
-            f"{flags} 2>&1"
-        )
-    return (
-        f"{timeout} lighthouse {shlex.quote(url)} --output-path={shlex.quote(report_file)} {flags} "
-        "--chrome-flags='--headless --no-sandbox --disable-gpu' 2>&1"
-    )
-
-
-async def _run_lighthouse(
-    provider: Any, thread_id: str, port: int, routes: list[str],
-    route_states: dict[str, tuple[str | None, dict[str, Any] | None]] | None = None, idp_origin: str = "",
-) -> dict[str, Any] | None:
-    """Worst-of-routes lighthouse performance/accessibility scores for the LIVE app, or None when
-    no route produced a score AND none was refused as signed-out (tool missing, browser
-    incompatibility, non-HTML responses) -- the same fail-open contract as the skill gate: an infra
-    gap must never read as a score of 0.
-
-    With a route's saved session (`route_states`, via _audit_session), that route runs through the
-    platform's aidw.lighthouse.mjs, which proves the page actually opened signed in before scoring
-    it; a route it could only open signed OUT is recorded in `not_measured`, never silently scored.
-
-    Runs here, inside e2e's live-app window, and deliberately NOT in repo_scan: repo_scan's
-    contract is offline/no-running-app determinism, and lighthouse needs the served app. Drives
-    the image's one baked browser via the image-wide CHROME_PATH env (Dockerfile), pinned
-    lighthouse via the same npm-global block as playwright.
-    """
-    per_route: dict[str, dict[str, Any]] = {}
-    failing: list[dict[str, Any]] = []
-    seen_audits: set[Any] = set()
-    not_measured: list[dict[str, str]] = []
-    # base64-piped rather than shlex-quoted inline: the script is full of single quotes, and
-    # shlex.quote would embed '"'"' sequences that survive LocalDocker's argv-passed sh -c but break
-    # inside azure_aci's own `/bin/sh -c "..."` wrapper -- the same reason cli_agent_exec base64-chunks
-    # prompts (see sandbox/provider.py's write_scratch_file convention). 2026-08-24 audit finding.
-    extract_b64 = base64.b64encode(_lh_extract_py().encode("utf-8")).decode("ascii")
-    for index, route in enumerate(routes[:workflow_config.E2E_ROUTES_MAX], start=1):
-        outcome, summary = await _lighthouse_route(
-            provider, thread_id, index=index, route=route, port=port, route_states=route_states,
-            idp_origin=idp_origin, extract_b64=extract_b64,
-        )
-        if outcome == "signed_out":
-            not_measured.append({
-                "route": route,
-                "reason": "the signed-in session did not open this page -- it was sent to the sign-in page",
-            })
-            continue
-        if outcome == "unreadable" or (summary.get("performance") is None and summary.get("accessibility") is None):
-            continue
-        per_route[route] = {"performance": summary.get("performance"), "accessibility": summary.get("accessibility")}
-        for audit in summary.get("failing") or []:
-            # A blocking audit once per route, so one lap shows the fixer every page it fails on.
-            key = (audit.get("id"), route) if audit.get("id") in workflow_config.LIGHTHOUSE_BLOCKING_AUDITS else audit.get("id")
-            if key not in seen_audits:
-                seen_audits.add(key)
-                failing.append({**audit, "route": route})
-    return _lighthouse_result(per_route, failing, not_measured)
-
-
-async def _lighthouse_route(
-    provider: Any, thread_id: str, *, index: int, route: str, port: int,
-    route_states: dict[str, tuple[str | None, dict[str, Any] | None]] | None, idp_origin: str, extract_b64: str,
-) -> tuple[str, Any]:
-    """Runs Lighthouse on one route (with its saved session, if any) and reads the report back. Returns
-    ("ok", the summary), ("signed_out", None) when the session could only open the page signed out, or
-    ("unreadable", None) when no readable report came back."""
-    report_file = f"{LIGHTHOUSE_REPORT_DIR}/aidw-lighthouse-{index}.json"
-    url = f"http://localhost:{port}{route}"
-    # Same class of gap as the suite exec above: without timeout_seconds this call inherits
-    # the 30s fast-admin default (SANDBOX_DOCKER_TIMEOUT_SECONDS), shorter than the
-    # in-container `timeout` wrapper's own 150s (E2E_LIGHTHOUSE_TIMEOUT_SECONDS) -- any run
-    # over 30s got client-killed while lighthouse kept running orphaned, and the extract/rm-f
-    # calls below then raced a report that wasn't written yet, silently failing open.
-    # Directly observed this session: "no readable report" for every route, every attempt.
-    session = _audit_session(thread_id, "lighthouse", route, route_states)
-    run = await provider.exec_in_sandbox(
-        thread_id,
-        _lighthouse_command(url, report_file, session[0], idp_origin),
-        timeout_seconds=workflow_config.E2E_LIGHTHOUSE_TIMEOUT_SECONDS + workflow_config.SANDBOX_DOCKER_TIMEOUT_SECONDS,
-        runs_as="agent",  # a browser over the agent's app, with the agent's saved session
-    )
-    if session[0] and _LIGHTHOUSE_SIGNED_OUT_MARKER in (run.stdout or ""):
-        return "signed_out", None
-    extract = await provider.exec_in_sandbox(
-        thread_id,
-        f"echo {extract_b64} | base64 -d | python3 -I - {shlex.quote(report_file)} 2>/dev/null",
-        runs_as="agent:verify",  # a platform read of an agent-produced report (R5)
-    )
-    await provider.exec_in_sandbox(thread_id, f"rm -f {shlex.quote(report_file)}", runs_as="agent")
-    try:
-        summary = json.loads((extract.stdout or "").strip())
-    except json.JSONDecodeError:
-        logger.warning(
-            "lighthouse produced no readable report for %s: %s",
-            url, run.stdout or "",
-        )
-        return "unreadable", None
-    return "ok", summary
-
-
-def _lighthouse_result(
-    per_route: dict[str, dict[str, Any]], failing: list[dict[str, Any]], not_measured: list[dict[str, str]],
-) -> dict[str, Any] | None:
-    """The worst-of-routes scores with the per-route scores, the capped failing audits and the routes not
-    measured; None when no route produced a score and none was refused as signed out (fail-open). Pure."""
-    if not per_route and not not_measured:
-        return None
-    perf_scores = [r["performance"] for r in per_route.values() if r["performance"] is not None]
-    a11y_scores = [r["accessibility"] for r in per_route.values() if r["accessibility"] is not None]
-    return {
-        # Worst route is the score: one inaccessible screen is an inaccessible app.
-        "performance": min(perf_scores) if perf_scores else None,
-        "accessibility": min(a11y_scores) if a11y_scores else None,
-        "per_route": per_route,
-        "failing_audits": _capped_audits(failing),
-        "not_measured": not_measured,
-    }
-
-
-def _capped_audits(failing: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Worst first, cut to E2E_LIGHTHOUSE_FAILING_AUDITS_MAX, with every blocking audit
-    (config.LIGHTHOUSE_BLOCKING_AUDITS) ahead of the cut: _record_lighthouse_failures finds them in
-    this list, and one cut off here would never block. Pure."""
-    blocking = workflow_config.LIGHTHOUSE_BLOCKING_AUDITS
-    audits = sorted(failing, key=lambda a: (a.get("id") not in blocking, a.get("score") or 0))
-    return audits[:max(workflow_config.E2E_LIGHTHOUSE_FAILING_AUDITS_MAX, sum(a.get("id") in blocking for a in audits))]
-
-
-def _blocking_audits(audits: list[dict[str, Any]], touched: set[str]) -> list[dict[str, Any]]:
-    """The failing audits that block on their own (config.LIGHTHOUSE_BLOCKING_AUDITS), whatever the
-    aggregate. A LIGHTHOUSE_TOUCHED_ONLY_AUDITS one only on a route this run touched (D3). Pure."""
-    return [
-        a for a in audits
-        if a.get("id") in workflow_config.LIGHTHOUSE_BLOCKING_AUDITS and (a.get("score") or 0) < 1
-        and (a.get("id") not in LIGHTHOUSE_TOUCHED_ONLY_AUDITS or a.get("route") in touched)
-    ]
-
-
-def _lighthouse_below(lighthouse: dict[str, Any], touched: set[str]) -> list[str]:
-    """What puts this lap's Lighthouse result below the floor: a score under its minimum (a floor of 0
-    disables it) or a failing blocking audit on a touched route; the blocking audits that only advise land on
-    `lighthouse["advisory_audits"]`."""
-    below: list[str] = []
-    perf, a11y = lighthouse.get("performance"), lighthouse.get("accessibility")
-    if perf is not None and workflow_config.LIGHTHOUSE_PERF_MIN and perf < workflow_config.LIGHTHOUSE_PERF_MIN:
-        below.append(f"performance {perf} < {workflow_config.LIGHTHOUSE_PERF_MIN}")
-    if a11y is not None and workflow_config.LIGHTHOUSE_A11Y_MIN and a11y < workflow_config.LIGHTHOUSE_A11Y_MIN:
-        below.append(f"accessibility {a11y} < {workflow_config.LIGHTHOUSE_A11Y_MIN}")
-    # Individually blocking audits (config.LIGHTHOUSE_BLOCKING_AUDITS): a failing score on one
-    # of these is a defect regardless of the aggregate -- see the config comment.
-    audits = lighthouse.get("failing_audits") or []
-    blocking_hits = _blocking_audits(audits, touched)
-    lighthouse["advisory_audits"] = [
-        f"{a.get('id')} on {a.get('route', '/')}" for a in audits
-        if a.get("id") in workflow_config.LIGHTHOUSE_BLOCKING_AUDITS and a not in blocking_hits
-    ]
-    if blocking_hits:
-        below.append(
-            "blocking audit(s) failed: "
-            + ", ".join(f"{a.get('id')} on {a.get('route', '/')}" for a in blocking_hits)
-        )
-    return below
-
-
 def _record_lighthouse_failures(
     e2e: E2EState, route_states: dict[str, tuple[str | None, dict[str, Any] | None]], touched: set[str],
 ) -> None:
@@ -3407,7 +3414,7 @@ def _record_lighthouse_failures(
     # failing app. A floor of 0 disables that metric's gate; scores are still reported.
     lighthouse = e2e.get("lighthouse")
     if lighthouse:
-        below = _lighthouse_below(lighthouse, touched)
+        below = appscan_lighthouse.lighthouse_below(lighthouse, touched)
         if below:
             audit_lines = "; ".join(
                 f"[{a.get('route', '/')}] {a.get('id')}: {a.get('title')}"
@@ -3438,17 +3445,12 @@ def _record_lighthouse_failures(
 
 
 # --- Runtime UI probe: the responsive and brand gate, in a real browser ---------------------------
-# aidw.ui-probe.mjs opens every route at every design_static_checks.RESPONSIVE_VIEWPORTS size on the
-# production boot. A finding on a route this run touched blocks; anywhere else it is advisory (D3), so
-# a run is never held for a screen it did not change. Beside it, the code gate's static checks over the
-# lines this run changed (_add_static_findings): the one place they run in every mode, and after
-# remediation.
-UI_PROBE_SCRIPT = "/opt/aidw/playwright/aidw.ui-probe.mjs"
-UI_PROBE_INPUT_PATH = f"{AGENT_SCRATCH_DIR}/aidw-ui-probe.json"  # the agent's own scratch: outside the tree
+# appscan's ui check opens every page at every appscan.ui_probe.VIEWPORTS size on the production boot
+# (_production_scans). A finding on a route this run touched blocks; anywhere else it is advisory (D3),
+# so a run is never held for a screen it did not change -- and an advisory one in a file this run changed
+# is reclassified blocking here (_reclassified). Beside it, the code gate's static checks over the lines
+# this run changed (_add_static_findings): the one place they run in every mode, and after remediation.
 UI_PROBE_FAILED = "UI probe: responsive/brand"
-UI_PROBE_FINDINGS_MAX = 12  # the findings the probe returns, blocking first: bounds the one entry and its screenshots
-UI_PROBE_CLOSE_SECONDS = 5  # the probe's own CLOSE_TIMEOUT_MS, paid on top of the budget at each route and viewport
-UI_PROBE_EXEC_MARGIN_SECONDS = 60  # node and the browser starting and stopping around the scan
 UI_PROBE_ADVISORY_CHECKS = frozenset({"color"})  # check 10: a note on any route, never a reason to block
 _E2E_SPEC_SUFFIXES = (".spec.ts", ".spec.js", ".e2e.ts")  # the files _discover_routes_from_specs reads
 
@@ -3516,12 +3518,6 @@ def _touched_routes(routes: list[str], scope: _RunScope) -> set[str]:
     return {route for route in routes if any(access_rules.route_matches(k, route) for k in scope.known)}
 
 
-def _touched_first(routes: list[str], touched: set[str]) -> list[str]:
-    """Touched routes ahead of the rest, order otherwise kept: E2E_ROUTES_MAX cuts from the end, and
-    the run's own routes are the last ones the route list gains (the specs'). Pure."""
-    return sorted(routes, key=lambda route: route not in touched)
-
-
 def _source_file(source_url: str | None, tracked: Iterable[str]) -> str | None:
     """The one tracked file a stylesheet URL's path names, by whole path segments; None unless
     exactly one does. Pure."""
@@ -3543,50 +3539,6 @@ def _reclassified(findings: list[dict[str, Any]], changed: Iterable[str], tracke
     ]
 
 
-def _landed_route(route: str, page_url: str | None, port: int, public: list[str]) -> str:
-    """The path a signed-in `route` should be scanned as. The probe refuses a signed-in route that
-    redirects, since a dead session redirects too, so `/` landing on `/dashboard` goes in as
-    `/dashboard`. Stays `route` when the page left this app (the IdP) or landed on sign-in plumbing or
-    a public page (`public`: a dead session's sign-in page), which the probe then reports. Pure."""
-    url = urllib.parse.urlsplit(page_url or "")
-    path = url.path.rstrip("/") or "/"
-    if url.port != port or route_model.is_plumbing(path) or route_model.matches_patterns(path, public):
-        return route
-    return route if path == (route.split("?")[0].rstrip("/") or "/") else path
-
-
-def _ui_probe_routes(
-    routes: list[str], sessions: dict[str, str | None], landed: dict[str, str], touched: set[str],
-) -> list[dict[str, Any]]:
-    """The probe's `routes`: each path once, under the path it opens on, touched when any route that
-    lands there is. Pure."""
-    out: dict[str, dict[str, Any]] = {}
-    for route in routes:
-        path = landed.get(route, route)
-        entry = out.setdefault(path, {"path": path, "storageState": sessions.get(route), "touched": False})
-        entry["touched"] = entry["touched"] or route in touched or path in touched
-    return list(out.values())
-
-
-def _ui_probe_input(port: int, routes: list[dict[str, Any]], design: dict[str, Any] | None) -> dict[str, Any]:
-    """aidw.ui-probe.mjs' input. Pure, but for its live setting."""
-    return {
-        "baseUrl": f"http://localhost:{port}",
-        "routes": routes,
-        "viewports": [{"width": w, "height": h, "mobile": m} for w, h, m in design_static_checks.RESPONSIVE_VIEWPORTS],
-        "perRouteTimeoutMs": workflow_config.E2E_LIGHTHOUSE_TIMEOUT_SECONDS * 1000,
-        "findingsMax": UI_PROBE_FINDINGS_MAX,
-        "design": design,
-    }
-
-
-def _ui_probe_exec_timeout(payload: dict[str, Any]) -> float:
-    """The exec's bound, past the probe's own worst case: it prints only at the end, so a kill here
-    loses every finding. Pure."""
-    scans = len(payload["routes"]) * len(payload["viewports"])
-    return scans * (payload["perRouteTimeoutMs"] / 1000 + UI_PROBE_CLOSE_SECONDS) + UI_PROBE_EXEC_MARGIN_SECONDS
-
-
 async def _ui_probe_design(provider: Any, thread_id: str, design: dict[str, Any] | None) -> dict[str, Any] | None:
     """The probe's `design`, or None, which turns its brand checks off: no DESIGN.md, one with lint
     errors, or a run that never reached the code-draft hook (no `materialized`)."""
@@ -3599,38 +3551,6 @@ async def _ui_probe_design(provider: Any, thread_id: str, design: dict[str, Any]
         svg = await repo_files.read_repo_file(provider, thread_id, f"{repo_design_settings.ASSETS_DIR}/{logo_file}")
         brand["logo"]["svgPathData"] = repo_design_settings.svg_path_data(svg) if svg else None
     return brand
-
-
-def _ui_probe_output(stdout: str) -> dict[str, Any] | None:
-    """The probe's one line of JSON, or None when it printed none. Pure."""
-    try:
-        output = json.loads(stdout.strip().rsplit("\n", 1)[-1])
-    except json.JSONDecodeError:
-        return None
-    return output if isinstance(output, dict) else None
-
-
-def _ui_probe_status(output: dict[str, Any], blocking: list[dict[str, Any]]) -> tuple[str, str]:
-    """(status, reason). Never a pass on nothing: a probe that scanned no route measured nothing,
-    which no fix lap can repair, so it is not_measured, not passed. Pure."""
-    if not int(output.get("routesChecked") or 0):
-        errors = [str(e) for e in output.get("errors") or []]
-        return "not_measured", "no route could be scanned" + (f": {errors[0]}" if errors else "")
-    return ("failed" if blocking else "passed"), ""
-
-
-def _ui_probe_viewports(
-    viewports: list[dict[str, Any]], measured: dict[str, int], blocking: list[dict[str, Any]], advisory: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Each viewport's verdict, for the report, from the routes the probe really scanned there
-    (`measured`, its viewportsChecked). None scanned is never a pass. Pure."""
-    rows = []
-    for v in viewports:
-        name = f"{v['width']}x{v['height']}"
-        blocked, scanned = sum(f.get("viewport") == name for f in blocking), int(measured.get(name) or 0)
-        rows.append({"viewport": name, "status": "failed" if blocked else "passed" if scanned else "not_measured",
-                     "measured": scanned, "blocking": blocked, "advisory": sum(f.get("viewport") == name for f in advisory)})
-    return rows
 
 
 def _ui_probe_error(blocking: list[dict[str, Any]], screenshots: list[dict[str, str]], errors: list[str]) -> str:
@@ -3649,23 +3569,11 @@ def _ui_probe_error(blocking: list[dict[str, Any]], screenshots: list[dict[str, 
     return truncate_middle("\n".join(lines), workflow_config.E2E_BOOT_FAILURE_LOG_HEAD_CHARS, workflow_config.E2E_BOOT_FAILURE_LOG_TAIL_CHARS)
 
 
-async def _ui_probe_landed(
-    provider: Any, thread_id: str, port: int, sessions: dict[str, Any], public: list[str],
-) -> dict[str, str]:
-    """Where each route with a session actually lands (a redirect to sign-in lands elsewhere)."""
-    landed: dict[str, str] = {}
-    for route, session in sessions.items():
-        if session:
-            page = await _capture_page_state(provider, thread_id, port, route, session)
-            landed[route] = _landed_route(route, page.get("url"), port, public)
-    return landed
-
-
 async def _ui_probe_findings(
-    provider: Any, thread_id: str, output: dict[str, Any], scope: _RunScope,
+    provider: Any, thread_id: str, findings: list[dict[str, Any]], scope: _RunScope,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """(blocking, advisory): the probe's findings, an advisory on this run's own files reclassified."""
-    findings = [f for f in output.get("findings") or [] if isinstance(f, dict)]
+    findings = [f for f in findings if isinstance(f, dict)]
     if scope.changed and any(f.get("severity") == "advisory" for f in findings):
         listed = await provider.exec_in_sandbox(thread_id, "git ls-files", runs_as="agent:verify")
         findings = _reclassified(findings, scope.changed, (listed.stdout or "").splitlines())
@@ -3676,88 +3584,18 @@ async def _ui_probe_findings(
 
 async def _ui_probe_screenshots(
     provider: Any, thread_id: str, state: dict[str, Any], *,
-    payload: dict[str, Any], blocking: list[dict[str, Any]], port: int, runner: str,
+    blocking: list[dict[str, Any]], sessions: dict[str, tuple[str | None, dict[str, Any] | None]], port: int, runner: str,
 ) -> list[dict[str, str]]:
-    """One screenshot per failing route and viewport, in that route's own session."""
-    storage = {r["path"]: r["storageState"] for r in payload["routes"]}
+    """One screenshot per failing route and viewport, in that route's own session (_route_storage_states:
+    the route a finding names is the path the probe opened, its landing for a signed-in route)."""
     shot_cmd = "npx playwright screenshot" if runner == "local" else "playwright screenshot"
     screenshots: list[dict[str, str]] = []
     for route, viewport in dict.fromkeys((str(f.get("route")), str(f.get("viewport"))) for f in blocking):
         dest = f"{HISTORY_DIR}/{state.get('run_id', 'unknown')}-screens/ui-probe-{_route_slug(route)}-{viewport}.png"
         if await _screenshot_route(provider, thread_id, shot_cmd=shot_cmd, port=port, route=route, dest=dest,
-                                   session=(storage.get(route), None), viewport=viewport):
+                                   session=sessions.get(route, (None, None)), viewport=viewport):
             screenshots.append({"route": route, "viewport": viewport, "path": dest})
     return screenshots
-
-
-async def _measure_ui_probe(
-    provider: Any, thread_id: str, state: dict[str, Any], e2e: E2EState, *, port: int, routes: list[str],
-    route_states: dict[str, tuple[str | None, dict[str, Any] | None]], public: list[str], runner: str, scope: _RunScope,
-) -> None:
-    """Probe this boot and record e2e["ui_probe"], stamped with this run+lap like prod_routes, with a
-    screenshot per failing route and viewport. `routes` come touched first (_touched_first): the cap
-    cuts the rest, counted in `over_cap`. A probe that measured nothing records why."""
-    from .report_gate_nodes import report_lap
-
-    scanned = routes[:workflow_config.E2E_ROUTES_MAX]
-
-    def record(status: str, reason: str = "", **measured: Any) -> None:
-        """Records the UI probe's result for this lap: status, reason, any measured fields, and the masked
-        design notices."""
-        e2e["ui_probe"] = {"status": status, "reason": reason, "blocking": [], "advisory": [], "viewports": [],
-                           "screenshots": [], "errors": [], "routes_checked": 0, "over_cap": len(routes) - len(scanned),
-                           "notices": [masked(n) for n in repo_design_settings.design_notices(state.get("design"))],
-                           **measured, "run_id": state.get("run_id"), "lap": report_lap(state)}
-
-    def masked(text: str) -> str:
-        """`text` with this thread's known secrets masked."""
-        return redaction.mask_known(text, redaction.secrets_for(thread_id))
-
-    if "design" not in state:
-        record("skipped", "this run started before the runtime UI probe existed")
-        return
-    if scope.error:
-        record("not_measured", f"the UI probe could not run: {masked(scope.error)}")
-        return
-    if not scanned:
-        record("not_measured", "no route could be opened: none is public, and no test persona signed in")
-        return
-    try:
-        sessions = {route: _audit_session(thread_id, "ui-probe", route, route_states)[0] for route in scanned}
-        landed = await _ui_probe_landed(provider, thread_id, port, sessions, public)
-        touched = _touched_routes([*scanned, *landed.values()], scope)
-        payload = _ui_probe_input(port, _ui_probe_routes(scanned, sessions, landed, touched),
-                                  await _ui_probe_design(provider, thread_id, state["design"]))
-        await write_scratch_file(provider, thread_id, UI_PROBE_INPUT_PATH, json.dumps(payload), runs_as="agent")
-        run = await provider.exec_in_sandbox(
-            thread_id,
-            f"NODE_PATH={shlex.quote(GLOBAL_NODE_MODULES)} PLAYWRIGHT_BROWSERS_PATH={shlex.quote(BROWSER_ALIAS_DIR)} "
-            f"node {UI_PROBE_SCRIPT} {shlex.quote(UI_PROBE_INPUT_PATH)}",
-            timeout_seconds=_ui_probe_exec_timeout(payload),
-            runs_as="agent",  # a browser over the agent's app, with the agent's saved sessions
-        )
-        output = _ui_probe_output(masked(run.stdout or ""))
-        if output is None:
-            detail = truncate_middle(masked(f"{run.stdout or ''}{run.stderr or ''}"), workflow_config.E2E_BOOT_FAILURE_LOG_HEAD_CHARS,
-                                     workflow_config.E2E_BOOT_FAILURE_LOG_TAIL_CHARS)
-            record("not_measured", f"the UI probe printed no report (exit {run.returncode}): {detail}")
-            return
-        blocking, advisory = await _ui_probe_findings(provider, thread_id, output, scope)
-        errors = [str(e) for e in output.get("errors") or []]
-        screenshots = await _ui_probe_screenshots(
-            provider, thread_id, state, payload=payload, blocking=blocking, port=port, runner=runner,
-        )
-    except run_activity.SandboxInUseElsewhere:
-        raise  # another process owns this sandbox: not this probe's failure, as at the boot's own sweep
-    except Exception as exc:  # noqa: BLE001 -- a probe fault is a measurement gap, never a crash or a fix item
-        logger.warning("ui probe could not run for thread_id=%s", thread_id, exc_info=True)
-        record("not_measured", f"the UI probe could not run: {masked(str(exc))}")
-        return
-
-    status, reason = _ui_probe_status(output, blocking)
-    record(status, reason, blocking=blocking, advisory=advisory, screenshots=screenshots, errors=errors,
-           viewports=_ui_probe_viewports(payload["viewports"], output.get("viewportsChecked") or {}, blocking, advisory),
-           routes_checked=int(output.get("routesChecked") or 0))
 
 
 def _static_probe_findings(found: Iterable[tuple[str, list[dict[str, Any]]]], masked: Any) -> list[dict[str, Any]]:
@@ -3799,17 +3637,44 @@ async def _add_static_findings(provider: Any, thread_id: str, state: dict[str, A
         probe["blocking"], probe["status"] = [*probe["blocking"], *found], "failed"
 
 
-async def _run_ui_probe(
-    provider: Any, thread_id: str, state: dict[str, Any], e2e: E2EState, *, port: int, routes: list[str],
-    route_states: dict[str, tuple[str | None, dict[str, Any] | None]], public: list[str], runner: str, scope: _RunScope,
+async def _store_ui_probe(
+    provider: Any, thread_id: str, state: dict[str, Any], e2e: E2EState, *, status: str, record: dict[str, Any] | None,
+    scope: _RunScope, port: int, runner: str, sessions: Any, over_cap: int, stamp: tuple[Any, Any],
 ) -> None:
-    """The UI gate on this boot: the browser probe (_measure_ui_probe), then the static checks on this
-    run's changed lines (_add_static_findings). Blocking findings of both become ONE failed_tests entry
-    (UI_PROBE_FAILED), and the stage fails into the fix loop. A probe that measured nothing records why
-    and adds nothing to failed_tests: the fixer cannot repair it, and criterion 14 fails on it instead."""
-    await _measure_ui_probe(provider, thread_id, state, e2e, port=port, routes=routes, route_states=route_states,
-                            public=public, runner=runner, scope=scope)
-    probe = e2e["ui_probe"]
+    """The UI gate on the production boot from appscan's ui check (`status`, `record`: _check_record; "local"
+    for a record written here, the check never asked for), recorded as e2e["ui_probe"], stamped with this
+    run+lap like prod_routes. A measured probe's advisory finding in a file this run changed is reclassified
+    blocking (_ui_probe_findings) and its status and viewports recomputed (appscan.ui_probe's own rules); each
+    blocking route and viewport gets a screenshot in its route's own session (`sessions`: routes -> their
+    audit sessions). Then the design notices, then the static checks on this run's changed lines
+    (_add_static_findings). Blocking findings of both become ONE failed_tests entry (UI_PROBE_FAILED), and the
+    stage fails into the fix loop. A probe that measured nothing records why and adds nothing to failed_tests:
+    the fixer cannot repair it, and criterion 14 fails on it instead."""
+    if status == "not_applicable" or record is None:
+        record = app_scan.not_measured("ui", "no route could be opened: none is public, and no test persona signed in")
+    probe: dict[str, Any] = dict(record or {})
+    if status == "ok":  # appscan measured it: passed or failed
+        try:
+            blocking, advisory = await _ui_probe_findings(provider, thread_id, [*probe["blocking"], *probe["advisory"]], scope)
+            verdict, reason = appscan_ui.probe_status({"routesChecked": probe["routes_checked"], "errors": probe["errors"]}, blocking)
+            measured = {str(v.get("viewport")): int(v.get("measured") or 0) for v in probe["viewports"]}
+            viewports = [{"width": w, "height": h, "mobile": m} for w, h, m in appscan_ui.VIEWPORTS]
+            probe.update(status=verdict, reason=reason, blocking=blocking, advisory=advisory,
+                         viewports=appscan_ui.probe_viewports(viewports, measured, blocking, advisory))
+            probe["screenshots"] = await _ui_probe_screenshots(
+                provider, thread_id, state, blocking=blocking, port=port, runner=runner,
+                sessions=sessions(list(dict.fromkeys(str(f.get("route")) for f in blocking))),
+            )
+        except run_activity.SandboxInUseElsewhere:
+            raise  # another process owns this sandbox: not this probe's failure, as at the boot's own sweep
+        except Exception as exc:  # noqa: BLE001 -- a probe fault is a measurement gap, never a crash or a fix item
+            logger.warning("ui probe could not be recorded for thread_id=%s", thread_id, exc_info=True)
+            probe = dict(app_scan.not_measured("ui", f"the UI probe could not run: {_masked(thread_id, str(exc))}") or {})
+    if probe["status"] in ("not_measured", "skipped") and not probe["routes_checked"]:
+        probe["over_cap"] = probe["over_cap"] or over_cap
+    probe["notices"] = [_masked(thread_id, n) for n in repo_design_settings.design_notices(state.get("design"))]
+    probe = app_scan.stamped(probe, *stamp) or {}
+    e2e["ui_probe"] = probe
     await _add_static_findings(provider, thread_id, state, probe)
     if probe["blocking"]:
         entry = {"title": UI_PROBE_FAILED, "error": _ui_probe_error(probe["blocking"], probe["screenshots"], probe["errors"])}
@@ -4020,14 +3885,15 @@ async def _production_boot_checks(
     provider: Any, thread_id: str, state: dict[str, Any], e2e: E2EState, app_slot: contextlib.AsyncExitStack, *,
     tiers: list[tuple[dict[str, Any], int, str, str]], idp_overrides: dict[str, str], api_env_names: list[str],
     sess_row: dict[str, Any] | None, personas: list[dict[str, Any]], config_dir: str, runner: str,
-    routes: list[str], anonymous: list[str], rules: list[dict[str, Any]],
-) -> str | None:
+    routes: list[str], anonymous: list[str],
+) -> tuple[str | None, set[str]]:
     """The production boot (design 2026-10-24), after every development-boot check: stop the dev app,
     write the app env again and hold on a blank required value (P22: before the build, which reads it),
     build each tier (_production_plan), boot each on its development port (P2: AUTH_URL and the IdP's
-    redirect URIs stay valid), sign the personas in afresh (P3), then Lighthouse on this boot,
-    unchanged in its rules, and the runtime UI probe. Returns the config hold's reason (the caller
-    holds), else None; everything else lands on `e2e`.
+    redirect URIs stay valid), and sign the personas in afresh (P3). Returns (the config hold's reason,
+    else None -- the caller holds; the persona sessions saved on this boot, which _production_scans loads);
+    everything else lands on `e2e`. The appscan checks of this boot (Lighthouse, the UI probe, the route
+    check, ZAP) are _production_scans'.
 
     A step that fails is one failed_tests entry, PROD_BOOT_FAILED, carrying its masked log: this lap
     then measures no Lighthouse (None, never the development boot's score) and no UI probe, and
@@ -4038,7 +3904,7 @@ async def _production_boot_checks(
     e2e["prod_boot"] = record
 
     if not await _stop_development_boot(provider, thread_id, e2e, record, app_slot, plan):
-        return None
+        return None, set()
 
     # 2. The env every build and boot below gets (app.env, which the app mode loads), written again
     # (same platform values: the ports, so AUTH_URL, are unchanged), and the same hold as the
@@ -4048,14 +3914,14 @@ async def _production_boot_checks(
     )
     if hold:
         record["status"] = "held"
-        return hold
+        return hold, set()
 
     if not await _build_production_tiers(provider, thread_id, e2e, record, plan):
-        return None
+        return None, set()
 
     await app_slot.enter_async_context(agent_sweep.agent_slot(thread_id, "agent:app"))
     if not await _boot_production_tiers(provider, thread_id, e2e, record, plan):
-        return None
+        return None, set()
     record["status"] = "booted"
     primary = plan[-1]  # the app the suite drives: booted last
     record["log"] = primary["log"]  # what a sign-in or Lighthouse failure points the fixer at
@@ -4066,30 +3932,7 @@ async def _production_boot_checks(
     )
     widest = _widest_persona(personas)
     e2e["storage_state"] = _auth_file(config_dir, widest) if widest is not None and _auth_file(config_dir, widest) in saved else None
-    route_states = _route_storage_states(routes, rules, personas, config_dir, saved)
-
-    # 6. Lighthouse performance + accessibility, then the runtime UI probe, on this boot while it is up.
-    # UI repos only: scoring an API's JSON root against a browser-rendering rubric is noise, not signal.
-    # Route selection itself is _lighthouse_routes (pure, pinned in _demo) -- None keeps lighthouse's
-    # "not measured" fail-open. The probe opens the same routes: any other needs a session nobody holds.
-    # This run's scope comes first: Lighthouse's touched-only audits read it, and both caps keep its routes.
-    if tech_stack_has_ui_framework(state):
-        lh_routes = _lighthouse_routes(routes, anonymous, e2e.get("storage_state"), e2e.get("idp_url") or "")
-        scope = await _run_scope(provider, thread_id, state)
-        touched = _touched_routes(lh_routes, scope)
-        lh_routes = _touched_first(lh_routes, touched)
-        idp_origin = (
-            urllib.parse.urlsplit(e2e["idp_url"])._replace(path="", query="", fragment="").geturl()
-            if e2e.get("idp_url") else ""
-        )
-        scored = await _run_lighthouse(
-            provider, thread_id, primary["port"], lh_routes, route_states=route_states, idp_origin=idp_origin,
-        ) if lh_routes else None
-        e2e["lighthouse"] = {**scored, "boot": primary["boot"]} if scored else None
-        _record_lighthouse_failures(e2e, route_states, touched)
-        await _run_ui_probe(provider, thread_id, state, e2e, port=primary["port"], routes=lh_routes,
-                            route_states=route_states, public=anonymous, runner=runner, scope=scope)
-    return None
+    return None, saved
 
 
 async def _hold_for_config(
@@ -4184,32 +4027,6 @@ def _e2e_fix_prompt(e2e: dict[str, Any], log_tail: str, *, lows_allowed: bool = 
     )
 
 
-# --- Dynamic security scan (ZAP) of the platform's own production boot --------------------------
-# Defensive DAST (design 2026-10-24): OWASP ZAP scans the app THIS platform just generated, on its
-# production boot, inside this sandbox, to find web vulnerabilities (missing security headers,
-# injection, XSS, cookie flags, ...) and feed them to the fixer before merge. To reach pages behind
-# sign-in it signs in only as the platform's OWN test personas, minted by the platform's OWN fake
-# IdP for its own app. Medium/High findings from a production boot block merge-ready (criterion 13)
-# and, outside YOLO, become an e2e fix lap. The plan builder, report parser, masking and admin
-# filters are the reviewed pure helpers in zap_plan.py / zap_report.py / repo_auth_settings.py.
-_ZAP_HOME_ROOT = "/home/vscode/aidw/zap"  # vscode-only (0700): the plan file carries the scan credential (P12)
-
-
-def _cookie_header_for_app(storage_state_json: str) -> str:
-    """The local app-origin cookies from a Playwright storageState file as one `Cookie:` header
-    value (`name=value; ...`). Pure; "" when the file names none for the loopback origin."""
-    try:
-        data = json.loads(storage_state_json)
-    except (ValueError, TypeError):
-        return ""
-    pairs = [
-        f"{c['name']}={c.get('value', '')}"
-        for c in (data.get("cookies") or [])
-        if c.get("name") and str(c.get("domain") or "").lstrip(".") in ("localhost", "127.0.0.1")
-    ]
-    return "; ".join(pairs)
-
-
 async def _mint_persona_bearer(
     provider: Any, thread_id: str, e2e: dict[str, Any], idp_overrides: dict[str, str], persona: dict[str, Any],
 ) -> str | None:
@@ -4247,62 +4064,13 @@ async def _mint_persona_bearer(
 
 
 # --- Production route check (plan 2026-11-02 rev 4, A) ------------------------------------------
-# Every route the run knows, requested on every booted tier of the production boot, signed in as the
-# widest test persona (the scan's own targets): a 5xx, a hang, a redirect loop, or a declared route
+# appscan's routes check requests every route the run knows on every production-booted tier, signed in
+# as the widest test persona (the targets below): a 5xx, a hang, a redirect loop, or a declared route
 # that 404s on every tier blocks -- ONE failed_tests entry, so the e2e fixer repairs the production
-# build, in every mode (production-boot health is never advisory). The verdict rules are the pure
-# gates/prod_routes.verdicts; this section only gathers and records.
+# build, in every mode (production-boot health is never advisory). The verdict rules are
+# appscan.probe.verdicts; this section gathers the targets and records the result.
 PROD_ROUTES_FAILED = "production boot routes"
-_ROUTES_HOME_ROOT = "/home/vscode/aidw/routes"  # vscode-only (0700): its header files carry the persona's credential (P12)
-_SEED_SOURCES = ("launch", "api", "rule", "rule_write", "param", "spec")  # strongest first: a route keeps its first
 _PROD_ROUTES_FEEDBACK_MAX = 12  # blocking routes named in the one failed_tests entry; the rest are counted
-
-
-def _seed_rows(
-    *, launch_routes: list[str], api_routes: list[str], spec_routes: list[str], rules: list[dict[str, Any]],
-) -> list[dict[str, str]]:
-    """The production boot's known routes as [{path, source}], each concrete path once with its
-    strongest source (_SEED_SOURCES order), the auth plumbing never. `source` is what the route check
-    may assume: launch (the launch report's routes), api (its API routes, method dropped -- a GET on a
-    POST-only route answers 405, which proves it exists), rule (a literal GET-able plan access rule),
-    rule_write (a plan rule for a non-GET method: a GET on it may 404 by design), param (a
-    sample id filled into any parameterized route -- `/notes/{id}` -> `/notes/1`, which may not
-    exist), spec (a route mined from the suite, whose data the tests created). Pure."""
-    from .access_rules import canonical_route
-    from .gates.auth_gate import split_method
-
-    found: dict[str, str] = {}
-
-    def add(route: Any, source: str) -> None:
-        """Adds a route's concrete paths as seed rows (skipping plumbing), keeping the strongest source per
-        path; a parameterised route counts as a sample."""
-        # A parameter, or a concrete id the route was written with (final review C2: the launch prompt
-        # asks for `/api/orders/1`), makes every concrete path a sample that may not exist.
-        sample = "{" in canonical_route(route) or any(s.isdigit() for s in str(route).split("?")[0].split("/"))
-        for path in route_model.concrete_paths(route):
-            if route_model.is_plumbing(path):
-                continue
-            mine = "param" if sample else source
-            held = found.get(path)
-            if held is None or _SEED_SOURCES.index(mine) < _SEED_SOURCES.index(held):
-                found[path] = mine
-
-    for route in launch_routes:
-        add(route, "launch")
-    for raw in api_routes:
-        add(split_method(str(raw))[1], "api")
-    for rule in rules:
-        # The rule's route TEXT: concrete_paths of the rule dict itself is [] (the ZAP seeding this
-        # replaced passed the dict, so no access-rule path was ever seeded).
-        if isinstance(rule, dict) and not route_model.unprobeable(rule):
-            # Only a GET-able rule (no method, '*' or GET) must answer a GET; a write-only rule is
-            # probed like a launch API route (final review M3: a GET on it may 404 by design).
-            method = str(rule.get("method") or "*").upper()
-            add(rule.get("route_as_written") or rule.get("route"), "rule" if method in ("*", "GET") else "rule_write")
-    for route in spec_routes:
-        add(route, "spec")
-    order = {path: i for i, path in enumerate(found)}
-    return [{"path": p, "source": s} for p, s in sorted(found.items(), key=lambda kv: (_SEED_SOURCES.index(kv[1]), order[kv[0]]))]
 
 
 def _candidate_maps(e2e: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
@@ -4316,7 +4084,7 @@ async def _prod_scan_credentials(
     provider: Any, thread_id: str, e2e: dict[str, Any], *, idp_overrides: dict[str, str], widest: dict[str, Any] | None,
 ) -> tuple[str, str | None]:
     """(cookie header, bearer) for the widest persona, every credential value registered for masking."""
-    cookie_header = _cookie_header_for_app(await repo_files.read_repo_file(provider, thread_id, e2e["storage_state"]) or "") \
+    cookie_header = appscan_probe.cookie_header_for_app(await repo_files.read_repo_file(provider, thread_id, e2e["storage_state"]) or "") \
         if widest and e2e.get("storage_state") else ""
     if cookie_header:  # register the whole header AND each bare cookie value: ZAP evidence may show either
         redaction.register_secrets(thread_id, cookie_header)
@@ -4342,8 +4110,8 @@ def _prod_scan_target_rows(
             credential = {"kind": "bearer", "header_value": bearer}
         elif not is_api and cookie_header:
             credential = {"kind": "cookie", "header_value": cookie_header}
-        # framework per booted tier (not all candidates): zap_plan.default_filters scopes its
-        # per-framework default filters to THIS tier's origin only.
+        # framework per booted tier (not all candidates): appscan's ZAP scopes its per-framework
+        # default filters to THIS tier's origin only.
         targets.append({"base_url": f"http://127.0.0.1:{tier['port']}", "tier": "api" if is_api else "ui",
                         "credential": credential, "framework": fw_by_path.get(tier_path, ""), "log": tier.get("log")})
     return targets
@@ -4353,10 +4121,10 @@ async def _prod_scan_targets(
     provider: Any, thread_id: str, e2e: dict[str, Any], *, idp_overrides: dict[str, str], personas: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], str]:
     """(targets, why there are none) for the production-boot checks -- the route check and ZAP share
-    them. One target per production-booted tier: {base_url, tier: ui|api, credential, framework, log}.
-    The credential is the widest persona's (exactly as signed-in Lighthouse chooses): its session
-    cookie for a UI tier, a bearer the fake IdP mints for an API tier; none when there is no persona
-    (sign-in preserved/off, or no suite). Every credential value is registered for masking. Never
+    them (app_scan.prod_targets). One target per production-booted tier: {base_url, tier: ui|api,
+    credential, framework, log}. The credential is the widest persona's: its session cookie for a UI
+    tier, a bearer the fake IdP mints for an API tier (the scan's api credential); none when there is no
+    persona (sign-in preserved/off, or no suite). Every credential value is registered for masking. Never
     raises: a mint or read error is the reason, and both checks record it as a check that could not run."""
     prod = e2e.get("prod_boot") or {}
     booted = [t for t in (prod.get("tiers") or []) if t.get("boot") == "production"]
@@ -4376,74 +4144,20 @@ async def _prod_scan_targets(
     return _prod_scan_target_rows(booted, class_by_path, fw_by_path, cookie_header, bearer), ""
 
 
-async def _write_credential_header(
-    provider: Any, thread_id: str, home: str, index: int, credential: dict[str, Any] | None,
-) -> str | None:
-    """The target's credential as a curl header file (vscode-only), or None when it has none."""
-    if not credential:
-        return None
-    header_file = f"{home}/h{index}"
-    written = await provider.exec_in_sandbox(
-        thread_id, f"umask 077; mkdir -p {shlex.quote(home)} && cat > {shlex.quote(header_file)}",
-        runs_as="platform",
-        stdin=f"{zap_plan.CREDENTIAL_HEADERS[credential['kind']]}: {credential['header_value']}\n".encode(),
-    )
-    if not written.ok:  # final review M1: else curl fails before printing, and every route reads 000
-        raise RuntimeError(f"the credential header file could not be written (exit {written.returncode})")
-    return header_file
-
-
-async def _probe_prod_routes(
-    provider: Any, thread_id: str, targets: list[dict[str, Any]], pairs: list[tuple[int, dict[str, str]]], *,
-    home: str, timeout: Any, ca_bundle: str | None,
-) -> dict[tuple[int, str], tuple[int, str]]:
-    """{(target index, path): (status, final url)} for every (target, seed) pair."""
-    from .gates import prod_routes
-
-    answers: dict[tuple[int, str], tuple[int, str]] = {}
-    for index, target in enumerate(targets):
-        mine = [seed for i, seed in pairs if i == index]
-        if not mine:
-            continue
-        header_file = await _write_credential_header(provider, thread_id, home, index, target.get("credential"))
-        got = await prod_routes.probe_batch(
-            provider, thread_id, [("GET", route_model.probe_url(target["base_url"], s["path"])) for s in mine],
-            timeout=timeout, header_file=header_file, ca_bundle=ca_bundle,
-        )
-        answers.update({(index, s["path"]): answer for s, answer in zip(mine, got)})
-    return answers
-
-
-def _prod_route_rows(
-    thread_id: str, targets: list[dict[str, Any]], pairs: list[tuple[int, dict[str, str]]],
-    answers: dict[tuple[int, str], tuple[int, str]],
-) -> list[dict[str, Any]]:
-    """One row per probed pair, the final URL masked and stripped of its query and fragment."""
-    rows = []
-    for index, seed in pairs:
-        status, final = answers[(index, seed["path"])]
-        parts = urllib.parse.urlsplit(final)
-        rows.append({
-            "origin": targets[index]["base_url"], "tier": targets[index]["tier"], "path": seed["path"],
-            "source": seed["source"], "status": status,
-            "final": _masked(thread_id, urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))),
-        })
-    return rows
-
-
 async def _record_prod_route_failures(
     provider: Any, thread_id: str, e2e: dict[str, Any], targets: list[dict[str, Any]], blocking: list[dict[str, Any]],
 ) -> None:
-    """Blocking rows become ONE failed_tests entry carrying each failing tier's log tail."""
-    from .gates import prod_routes
-
+    """Blocking rows become ONE failed_tests entry carrying each failing tier's log tail. A row's origin
+    is the scanned target's -- a ui tier on localhost (app_scan.prod_targets), its _prod_scan_targets row
+    on 127.0.0.1 -- so the tier is found by port."""
     head, tail = workflow_config.E2E_BOOT_FAILURE_LOG_HEAD_CHARS, workflow_config.E2E_BOOT_FAILURE_LOG_TAIL_CHARS
     logs: list[str] = []
     for origin in dict.fromkeys(r["origin"] for r in blocking if r["verdict"] == "error"):
-        log_path = next((t.get("log") for t in targets if t["base_url"] == origin), None)
+        port = urllib.parse.urlsplit(str(origin)).port
+        log_path = next((t.get("log") for t in targets if urllib.parse.urlsplit(t["base_url"]).port == port), None)
         if log_path:
             logs.append(f"log of {origin}:\n{await _boot_log_tail(provider, thread_id, log_path, head, tail)}")
-    _append_failures(e2e, [{"title": PROD_ROUTES_FAILED, "error": prod_routes.feedback(blocking, _PROD_ROUTES_FEEDBACK_MAX, logs)}])
+    _append_failures(e2e, [{"title": PROD_ROUTES_FAILED, "error": appscan_probe.feedback(blocking, _PROD_ROUTES_FEEDBACK_MAX, logs)}])
 
 
 def _unchecked_tiers(e2e: dict[str, Any]) -> list[str]:
@@ -4451,238 +4165,6 @@ def _unchecked_tiers(e2e: dict[str, Any]) -> list[str]:
     not check them. Pure."""
     return [str(t.get("path") or ".") for t in ((e2e.get("prod_boot") or {}).get("tiers") or [])
             if t.get("boot") != "production"]
-
-
-async def _check_prod_routes(
-    provider: Any, thread_id: str, state: dict[str, Any], e2e: dict[str, Any], *,
-    targets: list[dict[str, Any]], target_error: str, seeds: list[dict[str, str]], ca_bundle: str | None,
-) -> None:
-    """Request every seed on every target of the production boot and record e2e["prod_routes"]
-    (stamped with this run+lap like auth_check): {status: complete|failed, boot, rows: [{origin,
-    tier, path, source, status, final, verdict}], probed, over_cap, passed, reason, run_id, lap}.
-    Blocking rows (prod_routes.BLOCKING) become ONE failed_tests entry carrying each failing tier's
-    log tail. A check that cannot run (no production boot, a platform fault) records why and adds
-    nothing to failed_tests -- the boot's own failure, or none, is what the fixer sees."""
-    from .gates import auth_gate, prod_routes
-    from .report_gate_nodes import report_lap
-
-    lap, run_id = report_lap(state), state.get("run_id")
-
-    # Final review C1: a tier with no production recipe booted for development and is not checked; a
-    # route may live there, so no route reads "missing" while one exists (the record names them).
-    unchecked = _unchecked_tiers(e2e)
-
-    def record(status: str, rows: list[dict[str, Any]] | None = None, *, probed: int = 0, over_cap: int = 0,
-               reason: str = "") -> None:
-        """Records the production-route check's result for this lap: status, rows, counts, whether it passed,
-        and the tiers it could not check."""
-        rows = rows or []
-        e2e["prod_routes"] = {
-            "status": status, "boot": "production", "rows": rows, "probed": probed, "over_cap": over_cap,
-            "passed": status == "complete" and not any(r["verdict"] in prod_routes.BLOCKING for r in rows),
-            "unchecked_tiers": unchecked, "reason": reason, "run_id": run_id, "lap": lap,
-        }
-
-    if not targets:
-        record("failed", reason=target_error or "no production boot to scan")
-        return
-
-    # Route-major: each route on every tier before the next, so a cap never checks one tier only.
-    pairs = [(index, seed) for seed in seeds for index in range(len(targets))]
-    cap = workflow_config.AIDW_PROD_ROUTE_CHECK_MAX_PROBES
-    over_cap, pairs = max(0, len(pairs) - cap), pairs[:cap]
-    timeout = max(workflow_config.AUTH_GATE_CURL_TIMEOUT_SECONDS, auth_gate.AUTH_GATE_MIN_CURL_TIMEOUT_SECONDS)
-    home = f"{_ROUTES_HOME_ROOT}/{run_id}-{lap}"
-    try:
-        answers = await _probe_prod_routes(provider, thread_id, targets, pairs, home=home, timeout=timeout, ca_bundle=ca_bundle)
-    except Exception as exc:  # noqa: BLE001 -- a probe fault is a measurement gap, never a crash or a fix item
-        logger.warning("production route check could not run for thread_id=%s", thread_id, exc_info=True)
-        record("failed", reason=f"the production route check could not run: {_masked(thread_id, str(exc))}")
-        return
-    finally:
-        try:
-            await provider.exec_in_sandbox(thread_id, f"rm -rf {shlex.quote(home)}", runs_as="platform")
-        except Exception:  # noqa: BLE001 -- cleanup is best-effort, as for the ZAP home
-            logger.warning("route check header cleanup failed for thread_id=%s -- leaving it for the reaper", thread_id,
-                           exc_info=True)
-
-    rows = prod_routes.verdicts(_prod_route_rows(thread_id, targets, pairs, answers), judge_missing=not unchecked)
-    record("complete", rows, probed=len(pairs), over_cap=over_cap)
-    blocking = [r for r in rows if r["verdict"] in prod_routes.BLOCKING]
-    if blocking:
-        await _record_prod_route_failures(provider, thread_id, e2e, targets, blocking)
-
-
-async def _zap_outputs(
-    provider: Any, thread_id: str, home: str, report_name: str,
-) -> tuple[str | None, str | None, str | None]:
-    """(final report, anonymous-pass report, site-tree export) as ZAP wrote them, None for a file it
-    did not write. The anonymous report is read only when there is no final one."""
-    async def written(name: str) -> str | None:
-        """A ZAP output file's text from its home directory, or None when ZAP did not write it."""
-        out = await provider.exec_in_sandbox(
-            thread_id, f"cat {shlex.quote(home)}/{name} 2>/dev/null || true", runs_as="platform",
-        )
-        return out.stdout if out.ok and (out.stdout or "").strip() else None
-
-    final_raw = await written(f"{report_name}.json")
-    anon_raw = None if final_raw else await written(f"{report_name}{zap_plan.ANONYMOUS_REPORT_SUFFIX}.json")
-    sites_raw = await written(f"{report_name}{zap_plan.SITES_SUFFIX}")
-    return final_raw, anon_raw, sites_raw
-
-
-def _zap_incomplete_reason(status: str, result: dict[str, Any], which: str, returncode: int, budget: int) -> str:
-    """Why a parsed scan is incomplete, or "" when both the run and its report are complete."""
-    if status == "complete" and result["status"] == "complete":
-        return ""
-    if which == "anonymous":
-        why = f"its {budget}s budget ran out" if returncode == 124 else f"ZAP exited {returncode}"
-        return f"the signed-in pass did not finish ({why}); the anonymous pass's alerts are kept"
-    if status != "complete":
-        return f"ZAP exited {returncode} after writing its report"
-    return "the report was empty or cut off"
-
-
-def _zap_passes_and_seeds(targets: list[dict[str, Any]], seeds: list[dict[str, str]]) -> tuple[list[str], list[str]]:
-    """The scan's passes (anonymous, then signed in when any target carries a credential) and its seed URLs:
-    every seed on every target. Pure."""
-    passes = ["anonymous"] + (["signed-in"] if any(t["credential"] for t in targets) else [])
-    # Seeds on every target; the signed-in context excludes the plumbing so the spider never signs out.
-    seed_urls = [route_model.probe_url(t["base_url"], s["path"]) for t in targets for s in seeds]
-    return passes, seed_urls
-
-
-async def _run_zap(
-    provider: Any, thread_id: str, *, home: str, plan: Any, plan_path: str, budget: int, heap: int,
-) -> Any:
-    """Writes the plan (it holds the credential) into the per-run home and runs ZAP on it within the time
-    budget, logging its output masked (P12); returns the exec result."""
-    await provider.exec_in_sandbox(
-        thread_id, f"umask 077; mkdir -p {shlex.quote(home)} && cat > {shlex.quote(plan_path)}",
-        runs_as="platform", stdin=json.dumps(plan).encode(),  # YAML is a JSON superset; the plan file holds the credential
-    )
-    run = await provider.exec_in_sandbox(
-        thread_id,
-        f"JAVA_HOME=/opt/aidw/zap/jre JAVA_TOOL_OPTIONS='-XX:-UsePerfData -Djava.io.tmpdir=/home/vscode/tmp' "
-        f"timeout {budget} /opt/aidw/zap/zap.sh -cmd -dir {shlex.quote(home)} "
-        f"-autorun {shlex.quote(plan_path)} -silent -Xmx{heap}m",
-        runs_as="platform", timeout_seconds=budget + workflow_config.SANDBOX_DOCKER_TIMEOUT_SECONDS,
-    )
-    if run.stdout or run.stderr:  # P12: ZAP's own output is masked before it reaches a log
-        logger.info("zap scan exit %s: %s", run.returncode, truncate_middle(
-            _masked(thread_id, f"{run.stdout or ''}{run.stderr or ''}"),
-            workflow_config.AIDW_ZAP_LOG_HEAD_CHARS, workflow_config.AIDW_ZAP_LOG_TAIL_CHARS))
-    return run
-
-
-def _record_zap_result(
-    e2e: dict[str, Any], record: Any, thread_id: str, *, run: Any, final_raw: str | None, anon_raw: str | None,
-    passes: list[str], budget: int, filters: Any, targets: list[dict[str, Any]],
-) -> None:
-    """Records the scan through `record`: no report is a failed or unfinished scan; otherwise the final (or,
-    when only the anonymous pass finished, its) report is parsed and recorded, and every alert sent to the
-    fixer joins the run's found-but-fixed ledger."""
-    # P15/P20 + plan rev 4 B: the status comes from the exit code and the files present BEFORE
-    # parsing; a partial scan's report is still parsed (its alerts go to the fixer).
-    status, which = zap_report.scan_status(run.returncode, final=final_raw is not None,
-                                           anonymous=anon_raw is not None)
-    if which is None:
-        record(status, passes=passes, reason=(f"the scan did not finish within {budget}s" if status == "incomplete"
-                                              else f"ZAP wrote no report (exit {run.returncode})"))
-    else:
-        result = zap_report.parse_report(final_raw if which == "final" else anon_raw,
-                                         secrets=redaction.secrets_for(thread_id), boot="production",
-                                         filters=filters, default_filters=zap_plan.default_filters(targets))
-        done = passes if which == "final" else ["anonymous"]
-        reason = _zap_incomplete_reason(status, result, which, run.returncode, budget)
-        record("complete" if not reason else "incomplete", alerts=result["alerts"], filtered=result["filtered"],
-               passes=done, reason=reason)
-        # Every alert the fixer is sent (Medium, High, Low; any status) enters the run's
-        # found-but-fixed ledger (survives the next lap's reset of e2e["zap"]); the report diffs
-        # it against the final scan's.
-        ever = dict(e2e.get("dast_ever_blocking") or {})
-        ever.update(zap_report.fixable_fingerprints(result))
-        e2e["dast_ever_blocking"] = ever
-
-
-async def _run_zap_scan(
-    provider: Any, thread_id: str, state: dict[str, Any], e2e: dict[str, Any], *,
-    app_env: Any, sess_row: dict[str, Any] | None, targets: list[dict[str, Any]], target_error: str,
-    seeds: list[dict[str, str]],
-) -> None:
-    """Scan the production boot with ZAP and record the result on e2e["zap"] (criterion 13 reads it,
-    stamped with this run+lap like auth_check). Blocking alerts route to the fixer in
-    make_e2e_route_after_run (P1: never in failed_tests, so criterion 6b is untouched). The per-run
-    ZAP home (plan + session + report) is vscode-only and deleted in a finally (P12). `targets` and
-    `seeds` are the ones the production route check used (_prod_scan_targets, _seed_rows): every
-    production-booted tier with its credential, and every route the run knows -- API routes included."""
-    from .report_gate_nodes import report_lap
-
-    lap, run_id = report_lap(state), state.get("run_id")
-    covered: dict[str, Any] = {"targets": [], "seed_count": 0, "mapped": None, "unseen": None}
-
-    def record(status: str, *, alerts: list | None = None, filtered: list | None = None,
-               passes: list | None = None, reason: str = "") -> None:
-        """Records the ZAP scan's result for this lap: status, passes, alerts kept and filtered, coverage, and
-        the reason."""
-        # `covered` (plan rev 4 B): the targets, how many seed URLs, and from the site-tree export the
-        # URLs ZAP mapped per origin and the seeds it never reached (None: export not recorded).
-        e2e["zap"] = {"status": status, "boot": "production", "passes": passes or [], "alerts": alerts or [],
-                      "filtered": filtered or [], "elapsed": None, "lap": lap, "run_id": run_id, "reason": reason,
-                      **covered}
-
-    if not targets:
-        # No production boot (or its sign-in could not be prepared): nothing to scan here. Criterion
-        # 13 reads NOT_MEASURED; a boot failure is already its own failed_tests entry.
-        record("failed", reason=target_error or "no production boot to scan")
-        return
-
-    # The whole scan is wrapped: a ZAP or exec error degrades to a recorded "failed" scan
-    # (criterion 13 NOT_MEASURED), never a crash of the e2e node or the run.
-    home: str | None = None
-    try:
-        passes, seed_urls = _zap_passes_and_seeds(targets, seeds)
-        exclude_paths = list(route_model.AUTH_PLUMBING_ROUTES)
-        covered.update(targets=[{"origin": t["base_url"], "tier": t["tier"]} for t in targets], seed_count=len(seed_urls))
-
-        owner, repo = (sess_row or {}).get("owner", ""), (sess_row or {}).get("repo", "")
-        filters = await repo_auth_settings.get_zap_filters(owner, repo)
-        safe_methods_only = bool(getattr(app_env, "secrets", None))  # a set config secret may key a real external service
-
-        home = f"{_ZAP_HOME_ROOT}/{run_id}-{lap}"
-        plan_path, report_name = f"{home}/plan.yaml", "zap"
-        # Each target carries its booted tier's framework; zap_plan.default_filters turns that into
-        # origin-scoped default alert filters (e.g. a Next tier gets 10038 filtered on its own
-        # /_next/** -- Next cannot set a CSP there -- and 10202 on its origin only, Server Actions
-        # being origin-protected; other tiers, like the .NET API, are untouched and still checked).
-        plan = zap_plan.build_plan(targets, seed_urls, filters, safe_methods_only, home, report_name, exclude_paths)
-        budget, heap = workflow_config.AIDW_ZAP_TIME_BUDGET_SECONDS, workflow_config.AIDW_ZAP_JVM_HEAP_MB
-
-        run = await _run_zap(provider, thread_id, home=home, plan=plan, plan_path=plan_path, budget=budget, heap=heap)
-        final_raw, anon_raw, sites_raw = await _zap_outputs(provider, thread_id, home, report_name)
-        # Parsed off the event loop (final review M8): a big site tree must not stall other sessions.
-        coverage = await asyncio.to_thread(zap_report.seed_coverage, sites_raw, seed_urls,
-                                           secrets=redaction.secrets_for(thread_id))
-        if coverage is None:  # never silent: a later ZAP/exim change must not quietly turn this off
-            logger.warning("zap: the site-tree export is missing or unreadable for thread_id=%s -- coverage not recorded",
-                           thread_id)
-        else:
-            covered.update(coverage)
-        _record_zap_result(
-            e2e, record, thread_id, run=run, final_raw=final_raw, anon_raw=anon_raw,
-            passes=passes, budget=budget, filters=filters, targets=targets,
-        )
-    except Exception as exc:  # noqa: BLE001 -- a scan error is a measurement gap, never a crash of the run
-        logger.warning("zap scan errored for thread_id=%s -- recorded as a failed scan", thread_id, exc_info=True)
-        record("failed", reason=f"the ZAP scan errored: {_masked(thread_id, str(exc))}")
-    finally:
-        if home:
-            try:
-                await provider.exec_in_sandbox(thread_id, f"rm -rf {shlex.quote(home)}", runs_as="platform")
-            except Exception:  # noqa: BLE001 -- cleanup is best-effort; a provider fault at this seam (idle-reap,
-                logger.warning(  # disk-full, SandboxInUseElsewhere) must never crash the run the body just guarded
-                    "zap scan workspace cleanup failed for thread_id=%s -- leaving it for the reaper", thread_id,
-                    exc_info=True)
 
 
 def make_e2e_route_after_run():
@@ -5194,27 +4676,26 @@ def _demo_per_persona_audits() -> None:
     assert cm.output[0].endswith(f"e2e probe audit for t: /admin as Administrator (auto), session {admin_f}"), cm.output
     assert cm.output[1].endswith("e2e probe audit for t: /admin as signed out, session none"), cm.output
 
-    _demo_per_persona_shots_and_lighthouse(states, admin_f, all_f)
+    _demo_per_persona_shots(states, admin_f, all_f)
 
 
-def _demo_per_persona_shots_and_lighthouse(
+def _demo_per_persona_shots(
     states: dict[str, tuple[str | None, dict[str, Any] | None]], admin_f: str, all_f: str,
 ) -> None:
-    """Each signed-in route screenshot and Lighthouse run loads its own route's session (or none), and logs
-    who audited it."""
+    """Each signed-in route screenshot loads its own route's session (or none), and logs who audited it.
+    Lighthouse's sessions are appscan's (_demo_app_scan_production)."""
     import asyncio as _aio
     from unittest import TestCase
 
     class Fake:
-        """Stand-in provider recording each command and who ran it, for the per-persona screenshot and
-        Lighthouse cases."""
+        """Stand-in provider recording each command and who ran it, for the per-persona screenshot cases."""
         def __init__(self):
             """Starts with no commands recorded."""
             self.cmds: list[str] = []
             self.who: dict[str, set[str | None]] = {}
 
         async def exec_in_sandbox(self, _tid, command, **_kw):
-            """Records the command and its runs_as and answers it as the screenshot or Lighthouse step expects."""
+            """Records the command and its runs_as and answers it as the screenshot step expects."""
             from .sandbox.provider import sandbox_command
 
             sandbox_command(command, runs_as=_kw.get("runs_as"))  # classified, and past R2's refusals
@@ -5248,26 +4729,6 @@ def _demo_per_persona_shots_and_lighthouse(
     assert all(f"--load-storage {all_f} " in c for c in cmds) and "as All roles (auto)" in logs[0], (cmds, logs)
     cmds, logs = _aio.run(shot("/", "s/001-root.png"))
     assert cmds and all("--load-storage" not in c for c in cmds) and logs[0].endswith("/ as signed out, session none"), (cmds, logs)
-
-    async def lh(rts, **kw):
-        """Runs Lighthouse over the routes through Fake with logs captured; returns the result, the commands and
-        the log lines."""
-        fake = Fake()
-        with TestCase().assertLogs(logger, "INFO") as lg:
-            await _run_lighthouse(fake, "t", 3000, rts, **kw)
-        assert fake.who == {"browser": {"agent"}, "echo": {"agent:verify"}, "rm": {"agent"}}, fake.who
-        assert all(f"{LIGHTHOUSE_REPORT_DIR}/aidw-lighthouse-" in c for c in fake.cmds), fake.cmds
-        assert all("python3 -I - " in c for c in fake.cmds if c.startswith("echo ")), fake.cmds
-        return[c for c in fake.cmds if "lighthouse" in c and "base64" not in c and "rm -f" not in c],             [m.split("INFO:", 1)[-1].split(":", 1)[-1].strip() for m in lg.output if "lighthouse audit for" in m]
-
-    cmds, logs = _aio.run(lh(["/admin", "/help", "/"], route_states=states))
-    assert len(cmds) == 3 and admin_f in cmds[0] and all_f in cmds[1], cmds
-    assert " lighthouse http://localhost:3000/ " in cmds[2] and ".auth" not in cmds[2], cmds[2]
-    assert [l.split("audit for t: ", 1)[-1] for l in logs] == [
-        f"/admin as Administrator (auto), session {admin_f}", f"/help as All roles (auto), session {all_f}",
-        "/ as signed out, session none"], logs
-    cmds, logs = _aio.run(lh(["/admin"]))
-    assert " lighthouse http://localhost:3000/admin " in cmds[0] and logs[0].endswith("/admin as signed out, session none"), (cmds, logs)
 
 
 def _demo_idp_stop() -> None:
@@ -5581,7 +5042,7 @@ class _ProdBootFixture:
 
     def __init__(self) -> None:
         """Builds the production-boot scenario: two apps (API and web) with their ports, prefixes and dev
-        commands, a planted secret, and empty event and Lighthouse logs."""
+        commands, a planted secret, and an empty event log."""
         self.secret = "s3cr3t-prod-boot-value"
         self.tid = "t-prod"
         self.api = {"path": "apps/api", "likely_class": "api", "runtime": "dotnet", "framework": "aspnet",
@@ -5597,7 +5058,7 @@ class _ProdBootFixture:
         self.files = [_auth_file("apps/web", p) for p in self.personas]
         self.log_re = re.compile(r"agent-work/e2e-prod-\d+\.log")
         self.events: list[str] = []
-        self.lh_calls: list[tuple[int, dict[str, Any]]] = []
+        self.saved: set[str] = set()  # the sessions the last run's production boot returned
         self.dev_entry = {"title": "dev check", "error": "kept"}
 
     def tiers(self, primary: dict[str, Any] | None = None) -> list[tuple[dict[str, Any], int, str, str]]:
@@ -5623,21 +5084,14 @@ class _ProdBootFixture:
             return app_config.AppEnv({}, {}, {"MAIL_FROM", *required_blank}, set(required_blank), {"PAGE_SIZE"})
         return _prepare
 
-    async def lighthouse(self, _p: Any, _t: str, port: int, routes: list[str], *, route_states: Any, idp_origin: str) -> dict[str, Any]:
-        """Stub for the production Lighthouse run: records the port and route states."""
-        self.events.append("lighthouse")
-        self.lh_calls.append((port, route_states))
-        return {"performance": 61, "accessibility": 100, "per_route": {}, "failing_audits": [], "not_measured": []}
-
     def run(self, sbx: _ProdBootSbx, primary: dict[str, Any] | None = None, required_blank: set[str] = frozenset(),
             dev_failed: bool = True, sweep: Any = None) -> tuple[str | None, dict[str, Any], int]:
         """Runs the production boot step on `sbx` from a failed dev lap (unless told otherwise); returns the
         skip reason, the e2e state and the sandbox's call count."""
         import asyncio as _aio
-        import sys
 
         self.events.clear()
-        self.lh_calls.clear()
+        self.saved = set()
         e2e: dict[str, Any] = {**default_e2e_state(), "status": "failed", "suite": True, "idp_url": "https://localhost:3120/t/v2.0",
                                "failed_tests": [self.dev_entry] if dev_failed else [], "lighthouse": {"performance": 1}}
 
@@ -5645,17 +5099,16 @@ class _ProdBootFixture:
             """Holds the dev boot's app slot and runs the production boot inside it."""
             async with contextlib.AsyncExitStack() as slot:
                 await slot.enter_async_context(agent_sweep.agent_slot(self.tid, "agent:app"))  # the dev boot's apps
-                hold = await _production_boot_checks(
+                hold, self.saved = await _production_boot_checks(
                     sbx, self.tid, {"run_id": "r1"}, e2e, slot, tiers=self.tiers(primary), idp_overrides={"AUTH_URL": "http://localhost:3100"},
                     api_env_names=["API_BASE_URL"], sess_row={"owner": "o", "repo": "r"}, personas=self.personas,
-                    config_dir="apps/web", runner="global", routes=["/", "/admin"], anonymous=["/"], rules=[],
+                    config_dir="apps/web", runner="global", routes=["/", "/admin"], anonymous=["/"],
                 )
                 return hold, agent_sweep._gate(self.tid).inflight  # noqa: SLF001
-        this = sys.modules[__name__]
+
         redaction.register_secrets(self.tid, self.secret)
         try:
             with patch.object(agent_sweep, "sweep", sweep or self.sweep), patch.object(app_config, "prepare_app_env", self.env(set(required_blank))), \
-                    patch.object(this, "_run_lighthouse", self.lighthouse), patch.object(this, "tech_stack_has_ui_framework", lambda _s: True), \
                     patch.object(workflow_config, "AIDW_PROD_BUILD_TIMEOUT_SECONDS", 321):
                 hold, inflight = _aio.run(_go())
         finally:
@@ -5762,7 +5215,8 @@ def _demo_production_boot_plan(fx: _ProdBootFixture) -> None:
 
 
 def _demo_production_boot_happy(fx: _ProdBootFixture) -> None:
-    """The happy path, in order: stop -> env (+ hold) -> build -> boot (dev ports reused) -> sign-in -> Lighthouse."""
+    """The happy path, in order: stop -> env (+ hold) -> build -> boot (dev ports reused) -> sign-in; the
+    appscan checks are _production_scans', after it."""
     from .tree_build_lock import TIMEOUT_KILL_GRACE_SECONDS
 
     _Sbx, run, events = fx.sbx, fx.run, fx.events
@@ -5770,9 +5224,9 @@ def _demo_production_boot_happy(fx: _ProdBootFixture) -> None:
     sbx = _Sbx()
     hold, e2e, inflight = run(sbx)
     assert hold is None and inflight == 1, (hold, inflight)  # the production apps hold the slot until _finalize_run
-    assert e2e["ui_probe"]["status"] == "skipped", "this state has no design key: a run from before the probe"
+    assert e2e["ui_probe"] is None and e2e["lighthouse"] == {"performance": 1}, "no appscan check runs in the boot itself"
     assert events == ["sweep", "ports", "env", "build", "build", "boot", "ready:3101", "boot", "ready:3100",
-                      "signin", "lighthouse"], events
+                      "signin"], events
     builds = [c for c in sbx.calls if c[0].startswith(f"{FLOCK} ")]
     # P21: the build runs with the boot's env (agent:app reads app.env), its switches set last.
     assert all(f" sh -c {shlex.quote(t['build'])} " in cmd for t, (cmd, *_r) in zip(plan, builds)), builds
@@ -5785,7 +5239,7 @@ def _demo_production_boot_happy(fx: _ProdBootFixture) -> None:
 
 
 def _demo_production_boot_happy_sign_in(fx: _ProdBootFixture, sbx: _ProdBootSbx, e2e: dict[str, Any]) -> None:
-    """The happy path's sign-in, record and Lighthouse: fresh sessions, its own output dir, the dev log kept."""
+    """The happy path's sign-in and record: fresh sessions, its own output dir, the dev log kept."""
     signin = next(c for c, *_r in sbx.calls if "--pass-with-no-tests" in c)
     assert signin.startswith("cd apps/web && ") and "BASE_URL=http://localhost:3100 " in signin and f"--config {PLAYWRIGHT_WRAPPER_CONFIG}" in signin, signin
     assert " E2E_CONFIG_SET=PAGE_SIZE " in signin and e2e["config_blank"] == ["MAIL_FROM"], "from the production boot's own env"
@@ -5794,7 +5248,7 @@ def _demo_production_boot_happy_sign_in(fx: _ProdBootFixture, sbx: _ProdBootSbx,
 
 def _demo_production_boot_happy_record(fx: _ProdBootFixture, sbx: _ProdBootSbx, e2e: dict[str, Any], signin: str) -> None:
     """The happy path's sign-in output dir (its own, managed-ignored), the sessions cleared before it, the
-    production boot record, Lighthouse on the fresh session, and the dev log kept."""
+    production boot record, the fresh sessions returned for the scans, and the dev log kept."""
     import fnmatch
 
     new_entries, files, personas = fx.new_entries, fx.files, fx.personas
@@ -5809,9 +5263,7 @@ def _demo_production_boot_happy_record(fx: _ProdBootFixture, sbx: _ProdBootSbx, 
     assert e2e["prod_boot"] == {"status": "booted", "error": None, "log": "agent-work/e2e-prod-2.log", "failures_before": 1, "tiers": [
         {"path": "apps/api", "port": 3101, "boot": "production", "log": "agent-work/e2e-prod-1.log"},
         {"path": "apps/web", "port": 3100, "boot": "production", "log": "agent-work/e2e-prod-2.log"}]}, e2e["prod_boot"]
-    assert e2e["lighthouse"]["boot"] == "production" and e2e["lighthouse"]["performance"] == 61, e2e["lighthouse"]
-    ((lh_port, lh_states),) = fx.lh_calls
-    assert lh_port == 3100 and lh_states["/admin"] == (files[0], personas[0]), fx.lh_calls  # the fresh session
+    assert fx.saved == set(files) and files[0] == _auth_file("apps/web", personas[0]), fx.saved  # the fresh sessions
     assert e2e["storage_state"] == files[0] and new_entries(e2e) == [], e2e
     # A dev failure this lap: the fix prompt keeps the development app's log.
     assert _fix_log_path(e2e) == workflow_config.E2E_APP_LOG_PATH
@@ -5824,13 +5276,13 @@ def _demo_production_boot_sign_in(fx: _ProdBootFixture) -> None:
     _, e2e, _ = run(_Sbx(saved=files[:1]), dev_failed=False)
     (entry,) = e2e["failed_tests"]
     assert entry["title"] == PROD_SIGN_IN_FAILED and "Nora" in entry["error"] and secret not in entry["error"], entry
-    assert "<redacted>" in entry["error"] and events[-1] == "lighthouse", (entry, events)
+    assert "<redacted>" in entry["error"] and events[-1] == "signin" and fx.saved == set(files[:1]), (entry, events)
     assert _fix_log_path(e2e) == "agent-work/e2e-prod-2.log", e2e["prod_boot"]
     # The dev sessions could not be removed: a sign-in failure, and no session passes for a fresh one.
     _, e2e, _ = run(_Sbx(rm_rc=1))
     (entry,) = new_entries(e2e)
     assert entry["title"] == PROD_SIGN_IN_FAILED and "could not be removed" in entry["error"] and secret not in entry["error"], entry
-    assert "signin" not in events and events[-1] == "lighthouse" and e2e["storage_state"] is None, (events, e2e["storage_state"])
+    assert "signin" not in events and fx.saved == set() and e2e["storage_state"] is None, (events, e2e["storage_state"])
 
 
 def _demo_production_boot_build_failures(fx: _ProdBootFixture) -> None:
@@ -5885,7 +5337,8 @@ def _demo_production_boot_stops(fx: _ProdBootFixture) -> None:
 
 def _demo_production_boot_unready(fx: _ProdBootFixture) -> None:
     """A tier that never answers: the same entry, with its masked log, and that log in the fix prompt.
-    P9: no recipe -> its development command again, labelled development, and Lighthouse says so."""
+    P9: no recipe -> its development command again, labelled development (Lighthouse's boot then says so:
+    _demo_app_scan_development_primary)."""
     import inspect
     import sys
     from unittest.mock import AsyncMock
@@ -5901,88 +5354,39 @@ def _demo_production_boot_unready(fx: _ProdBootFixture) -> None:
     assert "_fix_log_path(e2e)" in inspect.getsource(e2e_fix_node), "the fix prompt's log comes from _fix_log_path"
     assert _fix_log_path({"prod_boot": e2e["prod_boot"], "failed_tests": []}) == workflow_config.E2E_APP_LOG_PATH
 
-    # P9: no recipe -> its development command again, labelled development, and Lighthouse says so.
+    # P9: no recipe -> its development command again, labelled development.
     sbx = _Sbx()
     _, e2e, _ = run(sbx, primary=express)
     web_boot = [c for c, _r, d, _t in sbx.calls if d][1]
     assert web_boot == _boot_command(web_dev, "agent-work/e2e-prod-2.log", _DEBUG_BOOT_ENV), web_boot
-    assert e2e["prod_boot"]["tiers"][1]["boot"] == "development" and e2e["lighthouse"]["boot"] == "development", e2e
+    assert e2e["prod_boot"]["tiers"][1]["boot"] == "development" and e2e["prod_boot"]["status"] == "booted", e2e
     assert events.count("build") == 1, "the API alone has a build"
 
 
 def _demo_production_boot_wiring() -> None:
-    """Wiring: the production boot follows every development-boot check, Lighthouse runs only there,
-    its hold is the config hold, and the scan seam sits after it, before teardown."""
+    """Wiring: the production boot follows every development-boot check, its hold is the config hold, and
+    the appscan checks of that boot (_production_scans) sit after it, before teardown: Lighthouse and the UI
+    probe on UI stacks only, then the route check; nothing after them rewrites failed_tests or the status."""
     import inspect
 
     run_src = _run_attempt_source()
-    at = run_src.index("hold = await _production_boot_checks(")
+    at = run_src.index("hold, saved = await _production_boot_checks(")
     for dev_check in ("_screenshot_route(", "connectivity_preflight_error(", "check_wireframe_coverage(",
                       "non_testid_locators(spec_files)", "flaky_navigation_waits(spec_files)", "_signed_out_probe(",
                       "summarise_page_state("):
         assert run_src.index(dev_check) < at, dev_check
-    assert "_run_lighthouse(" not in run_src and "_record_lighthouse_failures(" not in run_src, "Lighthouse moved"
-    # The UI probe runs on the production boot, right after Lighthouse: what it records there reaches
-    # the fix loop, because nothing after this point rewrites failed_tests or the status.
     boot_src = inspect.getsource(_production_boot_checks)
-    assert "_run_ui_probe(" not in run_src and 'e2e["ui_probe"] = None' in run_src, "this lap's probe or none"
-    assert boot_src.index("await _run_scope(") < boot_src.index("_touched_first(") < boot_src.index("_run_lighthouse(") \
-        < boot_src.index("_record_lighthouse_failures(") < boot_src.index("await _run_ui_probe("), boot_src
-    assert boot_src.index("await _run_ui_probe(") > boot_src.index("if tech_stack_has_ui_framework(state):"), "UI stacks only"
+    assert "app_scan." not in boot_src and "_record_lighthouse_failures(" not in boot_src, "the boot itself scans nothing"
+    assert 'e2e["ui_probe"] = None' in run_src and 'e2e["prod_routes"] = None' in run_src, "this lap's records or none"
+    scans_src = inspect.getsource(_production_scans)
+    assert scans_src.index("ui_app = tech_stack_has_ui_framework(state)") < scans_src.index("if ui_app:") \
+        < scans_src.index("_record_lighthouse_failures(") < scans_src.index("await _store_ui_probe(") \
+        < scans_src.index("await _store_prod_routes("), scans_src
     assert 'e2e["failed_tests"] =' not in run_src[at:] and "e2e.update(" not in run_src[at:], "no later step of this attempt resets it"
     assert at < run_src.rindex("return await _hold_for_config(provider, thread_id, state, e2e, app_slot, hold)") \
-        < run_src.index("PRODUCTION-BOOT CHECKS") < run_src.index("await _check_prod_routes(") < run_src.index("await _run_zap_scan(") \
-        < run_src.rindex("return await _finalize_run(provider, thread_id, e2e, app_slot)"), "route check, then ZAP, before teardown"
+        < run_src.index("PRODUCTION-BOOT CHECKS") < run_src.index("await _prod_scan_results(") \
+        < run_src.rindex("return await _finalize_run(provider, thread_id, e2e, app_slot)"), "the scans, before teardown"
     assert run_src.count("tiers.append(") == 3, "every booted tier is recorded: services (both passes) and the app"
-
-
-def _demo_production_boot_lighthouse() -> None:
-    """Lighthouse's extractor reads its settings at the point of use, and _run_lighthouse ships that text.
-    The cap never cuts a blocking audit."""
-    import asyncio as _aio
-    import subprocess
-    import sys
-    import tempfile
-
-    from .sandbox.provider import ExecResult
-
-    with patch.object(workflow_config, "E2E_LIGHTHOUSE_AUDIT_TEXT_CHARS", 7):
-        script = _lh_extract_py()
-        shipped: list[str] = []
-
-        class _Lh:
-            """Stand-in provider that captures the Lighthouse script shipped through echo."""
-            async def exec_in_sandbox(self, _t: str, command: str, **_kw: Any) -> ExecResult:
-                """Decodes and keeps the base64 script an echo ships; answers everything else empty."""
-                if command.startswith("echo "):
-                    shipped.append(base64.b64decode(command.split()[1]).decode("utf-8"))
-                return ExecResult(0, "", "")
-
-        _aio.run(_run_lighthouse(_Lh(), "t", 3000, ["/"]))
-    assert "[:7]" in script and "f[:" not in script and shipped == [script], "the extractor cuts no audit: _capped_audits does"
-    assert "[:7]" not in _lh_extract_py(), "an override never outlives itself"
-    report = {"categories": {"performance": {"score": 0.5}, "accessibility": {"score": 0.97}},
-              "audits": {f"a{i}": {"title": "x" * 50, "score": i / 10} for i in range(6)}}
-    with tempfile.TemporaryDirectory() as tmp:
-        path = f"{tmp}/lh.json"
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(report, handle)
-        out = subprocess.run([sys.executable, "-I", "-", path], input=script, capture_output=True, text=True, check=True)
-    summary = json.loads(out.stdout)
-    assert (summary["performance"], summary["accessibility"]) == (50, 97), summary
-    assert [a["id"] for a in summary["failing"]] == [f"a{i}" for i in range(6)] and summary["failing"][0]["title"] == "x" * 7, summary
-    # The cap never cuts a blocking audit: the worst-scoring others go first, and it still blocks.
-    worse = [{"id": f"a{i}", "score": 0, "title": "t", "route": "/"} for i in range(5)]
-    with patch.object(workflow_config, "E2E_LIGHTHOUSE_FAILING_AUDITS_MAX", 2), \
-            patch.object(workflow_config, "LIGHTHOUSE_BLOCKING_AUDITS", frozenset({"target-size", "meta-viewport", "color-contrast"})):
-        late = [*worse, {"id": "target-size", "score": 0.5, "title": "t", "route": "/"}]
-        assert [a["id"] for a in _capped_audits(late)] == ["target-size", "a0"], _capped_audits(late)
-        three = [*late, {"id": "meta-viewport", "score": 0.5, "route": "/"}, {"id": "color-contrast", "score": 0.5, "route": "/"}]
-        assert {a["id"] for a in _capped_audits(three)} == {"target-size", "meta-viewport", "color-contrast"}, "more blocking than the cap: all kept"
-        scored: dict[str, Any] = {"failed_tests": [], "lighthouse": {"performance": 100, "accessibility": 100, "failing_audits": _capped_audits(late)}}
-        _record_lighthouse_failures(scored, {}, {"/"})  # type: ignore[arg-type]
-        assert "blocking audit(s) failed: target-size on /" in scored["failed_tests"][0]["error"], scored
-    assert _capped_audits(worse) == worse and len(_capped_audits(worse * 4)) == workflow_config.E2E_LIGHTHOUSE_FAILING_AUDITS_MAX
 
 
 def _demo_production_boot_crash(fx: _ProdBootFixture) -> None:
@@ -6002,7 +5406,7 @@ def _demo_production_boot_crash(fx: _ProdBootFixture) -> None:
         await _production_boot_checks(
             crashing, tid, {}, e2e, slot, tiers=tiers(), idp_overrides={"AUTH_URL": "http://localhost:3100"},
             api_env_names=["API_BASE_URL"], sess_row=None, personas=[], config_dir="", runner="global",
-            routes=["/"], anonymous=[], rules=[],
+            routes=["/"], anonymous=[],
         )
         return {"e2e": e2e}
 
@@ -6032,12 +5436,11 @@ def _demo_production_boot_crash(fx: _ProdBootFixture) -> None:
 def _demo_production_boot() -> None:
     """Design 2026-10-24 (task 6): after every development-boot check the attempt stops the dev app,
     writes the env (holding on a blank required value), builds with the boot's env (P21/P22), boots
-    each tier on its dev port, signs the personas in again and runs Lighthouse on that boot, then
-    finalizes. A failed step is one PROD_BOOT_FAILED entry carrying its masked log, and Lighthouse is
-    not measured; a lock wait that ran out is cannot_verify; a tier with no recipe boots its dev
-    command again, labelled development; Lighthouse's extractor reads its settings live; the fix
-    prompt carries the production log when only this phase failed; and a crash mid-boot still sweeps
-    and masks."""
+    each tier on its dev port and signs the personas in again, handing the saved sessions to the scans of
+    that boot (_production_scans), then finalizes. A failed step is one PROD_BOOT_FAILED entry carrying its
+    masked log, and Lighthouse is not measured; a lock wait that ran out is cannot_verify; a tier with no
+    recipe boots its dev command again, labelled development; the fix prompt carries the production log
+    when only this phase failed; and a crash mid-boot still sweeps and masks."""
     fx = _ProdBootFixture()
     _demo_production_boot_plan(fx)
     _demo_production_boot_happy(fx)
@@ -6046,207 +5449,8 @@ def _demo_production_boot() -> None:
     _demo_production_boot_stops(fx)
     _demo_production_boot_unready(fx)
     _demo_production_boot_wiring()
-    _demo_production_boot_lighthouse()
     _demo_production_boot_crash(fx)
     print("e2e_nodes production-boot self-check: ok")
-
-
-def _demo_zap_scan() -> None:
-    """_run_zap_scan: a Medium production-boot alert blocks and routes to the fixer (never in YOLO),
-    the scan credential is registered for masking and never reaches the stored result, and the
-    per-run ZAP home (which does hold the credential, P12) is deleted."""
-    import asyncio as _aio
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from .sandbox.provider import ExecResult
-
-    tid, token, cookie_val = "t-zap", "ZAP-TOKEN-xyz", "sess-COOKIE-abc"
-    report = json.dumps({"site": [{"@name": "http://127.0.0.1:3100", "alerts": [{
-        "pluginid": "10038", "alertRef": "10038", "alert": "CSP header not set", "riskcode": "2",
-        "confidence": "2", "riskdesc": "Medium (Medium)", "cweid": "693", "solution": "Set a CSP header.",
-        "instances": [{"uri": "http://127.0.0.1:3100/", "method": "GET", "param": "", "attack": "", "evidence": token}],
-    }]}]})
-    storage = json.dumps({"cookies": [{"name": "session", "value": cookie_val, "domain": "localhost", "path": "/"}]})
-    sites = "- node: Sites\n  children:\n" + "".join(
-        f"  - node: {o}\n    url: {o}{p}\n    method: GET\n    statusCode: 200\n"
-        for o, p in (("http://127.0.0.1:3100", "/"), ("http://127.0.0.1:3100", "/notes"), ("http://127.0.0.1:3100", "/api/notes"),
-                     ("http://127.0.0.1:3101", "/"), ("http://127.0.0.1:3101", "/api/notes"), ("http://127.0.0.1:3101", "/deep")))
-
-    class _Rec:
-        """Stand-in provider for the ZAP scan: records each command and who ran it, answers the plan, report and
-        cleanup steps."""
-        def __init__(self, rc: int = 0, files: dict[str, str] | None = None) -> None:
-            """Sets the ZAP exit code and the files it writes."""
-            self.calls: list[tuple[str, str | None]] = []
-            self.plan, self.removed = "", False
-            self.rc = rc  # zap.sh's exit code
-            self.files = {"zap.json": report, "zap-sites.yaml": sites} if files is None else files
-
-        async def exec_in_sandbox(self, _tid: str, command: str, *, runs_as: str | None = None,
-                                  stdin: Any = None, **_kw: Any) -> Any:
-            """Records the command and answers the ZAP plan write, run, report reads and cleanup from the
-            configured files."""
-            # The real provider feeds stdin to a subprocess as bytes (str raises TypeError on Windows'
-            # proactor loop -- the live bug this guards against). Every caller must encode.
-            assert stdin is None or isinstance(stdin, (bytes, bytearray)), f"stdin must be bytes, got {type(stdin).__name__}"
-            self.calls.append((command, runs_as))
-            if "python3 -I -c" in command:  # fake_idp.mint_secret reads the IdP config
-                return ExecResult(0, "MINT-SECRET", "")
-            if "aidw/mint" in command:
-                return ExecResult(0, json.dumps({"token": token}), "")
-            if "cat > " in command:
-                self.plan = (stdin or b"").decode()  # the plan file (bytes on the wire; decoded for the string checks)
-                return ExecResult(0, "", "")
-            if "zap.sh" in command:
-                return ExecResult(self.rc, f"scan done, bearer {token}", "")  # the token in stdout is masked in the log
-            if command.startswith("cat "):
-                name = shlex.split(command)[1].rsplit("/", 1)[-1]
-                return ExecResult(0, self.files.get(name, ""), "")
-            if command.startswith("rm -rf "):
-                self.removed = True
-            return ExecResult(0, "", "")
-
-    e2e = default_e2e_state()
-    e2e["prod_boot"] = {"status": "booted", "error": None, "log": "agent-work/e2e-prod-2.log", "failures_before": 0,
-                        "tiers": [{"path": "apps/api", "port": 3101, "boot": "production"},
-                                  {"path": "apps/web", "port": 3100, "boot": "production"}]}
-    e2e["app_candidates"] = [{"path": "apps/api", "likely_class": "api"}, {"path": "apps/web", "likely_class": "web"}]
-    e2e["storage_state"], e2e["idp_port"] = "apps/web/test-results/.auth/wide.json", 4000
-    personas = [{"name": "Wide", "roles": ["Admin", "Member"]}, {"name": "Nar", "roles": ["Member"]}]
-    app_env = SimpleNamespace(secrets=set(), configured=set())
-    rec = _Rec()
-
-    async def scan(rec: Any, e2e: dict[str, Any], personas: list[dict[str, Any]], *, launch_routes: tuple = (),
-                   api_routes: tuple = ()) -> None:
-        """Builds the production scan targets for the personas and routes; returns them with the reason."""
-        targets, why = await _prod_scan_targets(rec, tid, e2e, idp_overrides={"AzureAd__TenantId": "tid-1"}, personas=personas)
-        seeds = _seed_rows(launch_routes=list(launch_routes), api_routes=list(api_routes), spec_routes=[], rules=[])
-        await _run_zap_scan(rec, tid, {"run_id": "r1", "code_gen_mode": "mission-critical"}, e2e, app_env=app_env,
-                            sess_row={"owner": "o", "repo": "r"}, targets=targets, target_error=why, seeds=seeds)
-    with patch.object(repo_files, "read_repo_file", AsyncMock(return_value=storage)), \
-         patch.object(repo_auth_settings, "get_zap_filters", AsyncMock(return_value=[])):
-        try:
-            _aio.run(scan(rec, e2e, personas, launch_routes=("/", "/notes"), api_routes=("POST /api/notes",)))
-            z = e2e["zap"]
-            # Plan rev 4 B: the launch report's API routes are seeded too (method dropped), on every tier.
-            assert "http://127.0.0.1:3101/api/notes" in rec.plan and "http://127.0.0.1:3100/notes" in rec.plan, rec.plan
-            assert z["status"] == "complete" and z["boot"] == "production", z
-            assert z["alerts"] and z["alerts"][0]["risk"] == "Medium", z
-            assert "signed-in" in z["passes"] and "anonymous" in z["passes"], z["passes"]
-            # Plan rev 4 B: what the scan covered -- its targets, how many seeds, the URLs ZAP mapped per
-            # origin and the seeds it never reached (here the API tier's /notes).
-            assert z["targets"] == [{"origin": "http://127.0.0.1:3101", "tier": "api"},
-                                    {"origin": "http://127.0.0.1:3100", "tier": "ui"}], z["targets"]
-            assert z["seed_count"] == 6 and z["mapped"] == {"http://127.0.0.1:3101": 3, "http://127.0.0.1:3100": 3}, z
-            assert z["unseen"] == ["http://127.0.0.1:3101/notes"], z["unseen"]
-            assert zap_report.blocking(z), "a Medium production-boot alert blocks and routes to the fixer"
-            assert e2e["dast_ever_blocking"] == zap_report.blocking_fingerprints(z), \
-                "this scan's blocking alerts are recorded in the found-but-fixed ledger"
-            blob = json.dumps(z)
-            assert token not in blob and cookie_val not in blob, "the credential never appears in the stored result"
-            assert token in redaction.secrets_for(tid) and cookie_val in redaction.secrets_for(tid), "both registered"
-            assert rec.removed, "the per-run ZAP home is deleted"
-            assert "Bearer " in rec.plan and cookie_val in rec.plan, "the plan carries the credential (private dir, then deleted)"
-        finally:
-            redaction.forget_secrets(tid)
-    # A blocking alert routes to a fix lap outside YOLO, and is only recorded in YOLO (P1).
-    assert make_e2e_route_after_run()({"e2e": e2e, "code_gen_mode": "mission-critical"}) == "fix", "non-YOLO fixes"
-    assert make_e2e_route_after_run()({"e2e": e2e, "code_gen_mode": "yolo"}) == "pass", "YOLO records, never fixes"
-    route = make_e2e_route_after_run()
-    def _s_salvage() -> None:
-        """Self-check: a scan the budget cut short after the anonymous pass is incomplete yet still sends
-        its Medium to the fixer, and a failed site-tree export leaves a complete scan with no coverage."""
-        # Salvage (spike 2026-11-02): the budget killed ZAP in the signed-in pass, so only the anonymous
-        # pass's report exists. The scan is incomplete (criterion 13 not measured: blocking() needs a
-        # complete scan) but its Medium alert still goes to the fixer.
-        e2e4 = {**default_e2e_state(), "prod_boot": e2e["prod_boot"], "app_candidates": e2e["app_candidates"],
-                "storage_state": e2e["storage_state"], "idp_port": e2e["idp_port"]}
-        with patch.object(repo_files, "read_repo_file", AsyncMock(return_value=storage)), \
-             patch.object(repo_auth_settings, "get_zap_filters", AsyncMock(return_value=[])):
-            try:
-                _aio.run(scan(_Rec(rc=124, files={"zap-anonymous.json": report}), e2e4, personas, launch_routes=("/",)))
-                # An export that failed (exit 1, both reports written): a complete scan, coverage not recorded.
-                e2e5 = {**e2e4, "zap": None}
-                _aio.run(scan(_Rec(rc=1, files={"zap.json": report}), e2e5, personas, launch_routes=("/",)))
-            finally:
-                redaction.forget_secrets(tid)
-        z4 = e2e4["zap"]
-        assert (z4["status"], z4["passes"]) == ("incomplete", ["anonymous"]) and z4["alerts"], z4
-        assert "signed-in pass did not finish" in z4["reason"] and zap_report.blocking(z4) == [], z4["reason"]
-        assert route({"e2e": e2e4, "code_gen_mode": "mission-critical"}) == "fix", "a partial scan's Medium is fixed"
-        assert e2e4["dast_ever_blocking"], "salvaged findings enter the found-but-fixed ledger"
-        z5 = e2e5["zap"]
-        assert z5["status"] == "complete" and z5["mapped"] is None and z5["unseen"] is None, z5
-    _s_salvage()
-
-    def _s_lows_wiring_and_cleanup() -> None:
-        """Self-check: Low alerts drive a fix lap only while the run's Low laps last (never in YOLO), the
-        fix lap counts them, the site tree is parsed off the event loop, no production boot is never
-        scanned, and a faulting cleanup never crashes the run."""
-        # Plan rev 4 D3: Low alerts drive a fix lap while the run's Low laps last, never block, and never
-        # run in YOLO. Out of attempts with only Lows left, the run moves on instead of escalating.
-        low = {**z, "alerts": [{**z["alerts"][0], "risk": "Low"}]}
-        lows = {**e2e, "zap": low, "failed_tests": [], "attempt": 0, "zap_low_fix_laps": 0}
-        with patch.object(workflow_config, "AIDW_ZAP_LOW_FIX_LAPS", 1):
-            assert route({"e2e": lows, "code_gen_mode": "mission-critical"}) == "fix", "a Low gets its fix lap"
-            assert _zap_fix_alerts(lows, lows_allowed=True) == (low["alerts"], True), "the fixer is sent the Low"
-            assert _zap_fix_alerts(lows, lows_allowed=False) == ([], False), "never in YOLO, even on a failing-test lap"
-            assert route({"e2e": {**lows, "zap_low_fix_laps": 1}, "code_gen_mode": "mission-critical"}) == "pass", "laps used"
-            assert _zap_fix_alerts({**lows, "zap_low_fix_laps": 1}, lows_allowed=True) == ([], False)
-            # Final review M9: a Low-only lap needs headroom -- never the last attempt, which a Low fix
-            # that regressed something would leave no lap to repair.
-            last = {**lows, "attempt": workflow_config.E2E_MAX_FIX_CYCLES - 1}
-            assert route({"e2e": last, "code_gen_mode": "mission-critical"}) == "pass", "no Low lap on the last attempt"
-            assert route({"e2e": lows, "code_gen_mode": "yolo"}) == "pass", "YOLO never fixes Lows"
-            spent = {**lows, "attempt": workflow_config.E2E_MAX_FIX_CYCLES}
-            assert route({"e2e": spent, "code_gen_mode": "mission-critical"}) == "pass", "only Lows left: never escalate"
-            failing = {**spent, "failed_tests": [{"title": "t", "error": "e"}]}
-            assert route({"e2e": failing, "code_gen_mode": "mission-critical"}) == "escalate", "a real failure still escalates"
-        with patch.object(workflow_config, "AIDW_ZAP_LOW_FIX_LAPS", 0):
-            assert route({"e2e": lows, "code_gen_mode": "mission-critical"}) == "pass", "0 turns Low fixing off"
-        # The fix lap counts the laps it sent Lows (checkpointed with e2e, never reset per attempt).
-        import inspect
-
-        fix_src = inspect.getsource(e2e_fix_node)
-        assert "_zap_fix_alerts(e2e, lows_allowed=lows_allowed)" in fix_src and 'e2e["zap_low_fix_laps"]' in fix_src, \
-            "the Low lap is counted"
-        assert "lows_allowed = _auth_violation_blocks(state)" in fix_src, "YOLO fix laps never send Lows"
-        # Final review M8: the site-tree YAML is parsed off the event loop.
-        assert "asyncio.to_thread(zap_report.seed_coverage" in inspect.getsource(_run_zap_scan)
-        assert default_e2e_state()["zap_low_fix_laps"] == 0
-        # No production boot -> not scanned (criterion 13 reads not-measured); ZAP never runs.
-        e2e2 = default_e2e_state()
-        e2e2["prod_boot"] = {"status": "failed", "tiers": []}
-        rec2 = _Rec()
-        _aio.run(scan(rec2, e2e2, []))
-        assert e2e2["zap"]["status"] == "failed" and not any("zap.sh" in c[0] for c in rec2.calls), e2e2["zap"]
-
-        # A provider fault during the finally cleanup must never crash the run -- the body already
-        # recorded its result; a raising `rm -rf` at the cleanup seam would otherwise re-open the crash
-        # commit 1ebeb37 fixed (the body's except never sees a finally's own exception).
-        class _RecRaisingCleanup(_Rec):
-            """ZAP recorder whose cleanup fails."""
-            async def exec_in_sandbox(self, _tid: str, command: str, *, runs_as: str | None = None,
-                                      stdin: Any = None, **_kw: Any) -> Any:
-                """Fails rm -rf; answers everything else as the base recorder."""
-                if command.startswith("rm -rf "):
-                    raise RuntimeError("sandbox reaped mid-cleanup")
-                return await super().exec_in_sandbox(_tid, command, runs_as=runs_as, stdin=stdin, **_kw)
-
-        e2e3 = default_e2e_state()
-        e2e3["prod_boot"], e2e3["app_candidates"] = e2e["prod_boot"], e2e["app_candidates"]
-        e2e3["storage_state"], e2e3["idp_port"] = e2e["storage_state"], e2e["idp_port"]
-        rec3 = _RecRaisingCleanup()
-        with patch.object(repo_files, "read_repo_file", AsyncMock(return_value=storage)), \
-             patch.object(repo_auth_settings, "get_zap_filters", AsyncMock(return_value=[])):
-            try:
-                _aio.run(scan(rec3, e2e3, personas, launch_routes=("/", "/notes")))  # must not raise, even though the cleanup rm -rf faults
-                assert e2e3["zap"]["status"] == "complete", e2e3["zap"]  # body's result survives the cleanup fault
-            finally:
-                redaction.forget_secrets(tid)
-    _s_lows_wiring_and_cleanup()
-    print("e2e_nodes zap-scan self-check: ok")
 
 
 def _demo_ui_probe_tracked() -> list[str]:
@@ -6287,44 +5491,109 @@ typography: {body: {fontFamily: "'Inter', Arial, sans-serif"}}
     return logo, snapshot, tokens_css
 
 
-class _DemoUiProbeBox:
-    """A sandbox that answers the UI probe's own commands (self-check fake)."""
+_DEMO_TID = "t"
+_DEMO_CA = "/ca/bundle.pem"
+_DEMO_COOKIE = "planted-session-aaaa"
+_DEMO_TOKEN = "planted-scan-token-aaaa"
+_DEMO_PERSONA = {"name": "a", "slug": "a", "roles": ["member"]}
 
-    def __init__(self, stdout: str = "", probe_raises: Exception | None = None, shots: bool = True,
+
+def _demo_image(stdout: str | None = None, probe_raises: Exception | None = None, lands: dict[str, str] | None = None) -> Any:
+    """appscan's own stand-in for its image (scan._App: curl, zap.sh, Lighthouse and the UI probe answer
+    clean; its land mode lands each page in `lands`), the UI probe's scan printing `stdout` (or raising
+    `probe_raises`) instead when given."""
+    from appscan import scan as appscan_scan
+    from appscan.probe import Ran
+
+    class _Image(appscan_scan._App):  # noqa: SLF001 -- appscan's own self-check fixture
+        """scan._App with this check's UI probe report."""
+
+        def __call__(self, argv: Any, *, stdin: bytes | None = None, timeout: float | None = None, env: Any = None) -> Any:
+            """Answers as scan._App does, but the UI probe's scan with `stdout` or `probe_raises`."""
+            answer = super().__call__(argv, stdin=stdin, timeout=timeout, env=env)
+            probe_scan = argv[0] == "node" and str(argv[1]).endswith("ui-probe.mjs") \
+                and json.loads(stdin or b"{}").get("mode") != "land"
+            if probe_scan and probe_raises is not None:
+                raise probe_raises
+            return Ran(0, stdout, "") if probe_scan and stdout is not None else answer
+
+    return _Image(lands)
+
+
+class _DemoUiProbeBox:
+    """A sandbox for the appscan wiring self-checks. run_app_scan runs appscan's own scan.run over the document
+    it is given (the real envelope and not-applicable rules) through `image` (_demo_image), each check in
+    `records` ({check: Scan -> (status, record, reason)}) answered by that stand-in executor instead, unless
+    `outcome` (an AppScanRun, or an exception to raise) replaces the whole scan; with `hang`, it waits to be
+    cancelled once `entered` is set. Every exec the e2e side makes is answered: the diff, the listings, the
+    static scan's reads, the logo, screenshots, `cat` of `reads` (the CA bundle, saved sessions, boot logs)
+    and the fake IdP's mint."""
+
+    def __init__(self, stdout: str | None = None, probe_raises: Exception | None = None, shots: bool = True,
                  diff: str = "apps/web/public/css/site.css\ne2e/polls.spec.ts\nREADME.md\n", diff_rc: int = 0,
-                 files: dict[str, str] | None = None, listing: Any = None) -> None:
-        """Sets the probe's output, failure, screenshots, git diff, files and listing, with the brand tokens and
-        logo in place."""
+                 files: dict[str, str] | None = None, listing: Any = None, *, records: dict[str, Any] | None = None,
+                 outcome: Any = None, reads: dict[str, str] | None = None, lands: dict[str, str] | None = None,
+                 hang: bool = False) -> None:
+        """Sets the probe's output, failure, screenshots, git diff, files and listing (the brand tokens and logo
+        in place), the scan's stand-in executors or outcome, and the files `cat` reads."""
         self.logo, _snapshot, tokens_css = _demo_ui_probe_brand()
-        self.stdout, self.probe_raises, self.shots, self.diff, self.diff_rc = stdout, probe_raises, shots, diff, diff_rc
+        self.shots, self.diff, self.diff_rc = shots, diff, diff_rc
         self.files, self.listing = {"design/tokens.css": tokens_css, **(files or {})}, listing
+        self.image = _demo_image(stdout, probe_raises, {"/": "/dashboard"} if lands is None else lands)
+        self.records, self.outcome, self.hang = dict(records or {}), outcome, hang
+        self.reads = {_DEMO_CA: "demo CA bundle", **(reads or {})}
         self.calls: list[tuple[str, str, float | None]] = []
-        self.payload: dict[str, Any] = {}
+        self.docs: list[dict[str, Any]] = []
+        self.results: list[dict[str, Any]] = []
+        self.known: list[frozenset[str]] = []  # the thread's registered secrets as each scan started
+        self.entered: Any = None  # an asyncio.Event a hanging scan sets
+
+    @property
+    def payload(self) -> dict[str, Any]:
+        """What the UI probe was last given on stdin -- its scan's input ({} when it never ran)."""
+        return json.loads(self.image.stdin.get("ui-probe.mjs") or b"{}")
+
+    async def run_app_scan(self, session_id: str, doc: dict[str, Any], *, deadline_seconds: int) -> Any:
+        """Records the document, then scans it as the class says."""
+        import asyncio as _aio
+
+        from appscan import scan as appscan_scan
+        from appscan import settings as appscan_settings
+
+        from .sandbox.provider import AppScanRun
+
+        self.docs.append(doc)
+        self.known.append(frozenset(redaction.secrets_for(session_id)))
+        if self.hang:
+            self.entered.set()
+            await _aio.Event().wait()
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        if self.outcome is not None:
+            return self.outcome
+        bound = appscan_settings._TABLE._bound  # noqa: SLF001 -- scan.run unbinds config's binding when it ends
+        try:
+            result = appscan_scan.run(doc, runner=self.image, executors={**appscan_scan.EXECUTORS, **self.records})
+        finally:
+            appscan_settings.bind(bound)
+        self.results.append(result)
+        return AppScanRun(result, (), "")
 
     async def exec_in_sandbox(self, _t: str, command: str, *, runs_as: str, timeout_seconds: float | None = None,
                               stdin: bytes | None = None, **_kw: Any) -> Any:
-        """Records each exec and answers the UI probe's run, screenshot, diff, file and listing commands from
-        the configured values."""
+        """Records each exec and answers the diff, file, listing, screenshot, read and mint commands from the
+        configured values."""
         from .sandbox.provider import ExecResult
 
         self.calls.append((command, runs_as, timeout_seconds))
-        if UI_PROBE_INPUT_PATH in command and "cat >" in command:
-            self.payload = json.loads(stdin or b"{}")
-        elif UI_PROBE_SCRIPT in command:
-            if self.probe_raises:
-                raise self.probe_raises
-            return ExecResult(0, self.stdout, "")
-        elif "git diff --name-only" in command:
+        if "git diff --name-only" in command:
             return ExecResult(self.diff_rc, self.diff, "fatal: bad object base")
-        else:
-            answer = self._answer_read(command)
-            if answer is not None:
-                return answer
-        return ExecResult(0, "", "")
+        answer = self._answer_read(command)
+        return answer if answer is not None else ExecResult(0, "", "")
 
     def _answer_read(self, command: str) -> Any:
-        """The answer to a listing, file read, grep, logo read, size or screenshot-dir command the probe makes,
-        or None for any other."""
+        """The answer to a listing, file read, grep, logo read, size, screenshot-dir, `cat` or mint command, or
+        None for any other."""
         from .sandbox.provider import ExecResult
 
         if command == "git ls-files":
@@ -6338,11 +5607,58 @@ class _DemoUiProbeBox:
             return ExecResult(0, "page.goto('/polls/1')\n", "")
         if command.startswith("cat design/assets/logo.svg"):
             return ExecResult(0, self.logo, "")
+        if command.startswith("cat "):
+            path = shlex.split(command)[1]
+            return ExecResult(0, self.reads[path], "") if path in self.reads else ExecResult(1, "", f"cat: {path}: No such file or directory")
+        if "python3 -I -c" in command:  # fake_idp.mint_secret reads the IdP config
+            return ExecResult(0, "MINT-SECRET", "")
+        if "aidw/mint" in command:
+            return ExecResult(0, json.dumps({"token": _DEMO_TOKEN}), "")
         if command.startswith("stat -c%s"):
             return ExecResult(0, "90000\n", "")
         if command.startswith("ls "):
             return ExecResult(0, command.split()[1] if self.shots else "", "")
         return None
+
+
+def _demo_session(cookie: str = _DEMO_COOKIE) -> str:
+    """A saved Playwright session for the app on localhost, as the suite's global setup writes it."""
+    return json.dumps({"cookies": [{"name": "session", "value": cookie, "domain": "localhost", "path": "/"}], "origins": []})
+
+
+def _demo_prod_scan(
+    sbx: _DemoUiProbeBox, state: dict[str, Any], e2e: dict[str, Any], *, routes: Any = ("/", "/about", "/polls/1"),
+    rules: list[dict[str, Any]] | None = None, personas: list[dict[str, Any]] | None = None, api_routes: Any = (),
+    ui_app: bool = True, zap_filters: Any = None,
+) -> None:
+    """_production_scans on `sbx` after a production boot that came up (e2e["prod_boot"]; default the app alone,
+    on port 3000, booted for development: its browser checks only), with `personas` (default one) signed in
+    afresh, the run's access rules (default: /about is public) and the repo's ZAP filters read by `zap_filters`
+    (default: none)."""
+    import asyncio as _aio
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    personas = [_DEMO_PERSONA] if personas is None else personas
+    if not e2e.get("prod_boot"):
+        e2e["prod_boot"] = {"status": "booted", "error": None, "log": "agent-work/e2e-prod-1.log", "failures_before": 0,
+                            "tiers": [{"path": ".", "port": 3000, "boot": "development", "log": "agent-work/e2e-prod-1.log"}]}
+    saved = {_auth_file("", p) for p in personas}
+    sbx.reads.update({f: _demo_session() for f in saved if f not in sbx.reads})
+    rules = [{"id": "R1", "origin": "ui", "method": "GET", "route": "/about", "access": "anonymous", "roles": []}] \
+        if rules is None else rules
+    with patch.object(sys.modules[__name__], "tech_stack_has_ui_framework", lambda _s: ui_app), \
+            patch.object(repo_auth_settings, "get_zap_filters", zap_filters or AsyncMock(return_value=[])):
+        try:
+            _aio.run(_production_scans(
+                sbx, _DEMO_TID, state, e2e, launch=SimpleNamespace(routes=["/"], api_routes=list(api_routes)),
+                routes=list(routes), rules=rules, anonymous=[], personas=personas, config_dir="", runner="global",
+                idp_overrides={"SSL_CERT_FILE": _DEMO_CA, "AzureAd__TenantId": "tid-1"}, saved=saved,
+                app_env=SimpleNamespace(secrets=set(), configured=set()), sess_row={"owner": "o", "repo": "r"},
+            ))
+        finally:
+            redaction.forget_secrets(_DEMO_TID)
 
 
 def _demo_ui_probe_full() -> dict[str, Any]:
@@ -6360,26 +5676,11 @@ def _demo_ui_probe_report() -> dict[str, Any]:
 
 
 def _demo_ui_probe_step(sbx: _DemoUiProbeBox, state: dict[str, Any] | None = None, routes: Any = ("/", "/about", "/polls/1"), **e2e_extra: Any) -> dict[str, Any]:
-    """The whole step on a fake sandbox: this run's scope, then _run_ui_probe."""
-    import asyncio as _aio
-    import sys
-
+    """The UI gate on a fake sandbox: _production_scans over a development-booted app (appscan's browser checks
+    only), `/` landing on /dashboard, /about public."""
     state = _demo_ui_probe_full() if state is None else state
-    states: dict[str, tuple[str | None, dict[str, Any] | None]] = {"/": ("auth/a.json", {"name": "a"}), "/about": (None, None), "/polls/1": ("auth/a.json", {"name": "a"})}
     e2e: dict[str, Any] = {**default_e2e_state(), "status": "passed", "failed_tests": [], **e2e_extra}
-
-    async def _page(_p: Any, _t: str, _port: int, route: str, _s: Any) -> dict[str, Any]:
-        """Stub for the page probe: the URL the route landed on ('/' lands on the dashboard)."""
-        return {"url": "http://localhost:3000/dashboard" if route == "/" else f"http://localhost:3000{route}"}
-
-    async def _go() -> None:
-        """Runs the run scope and the UI probe over the touched routes first."""
-        scope = await _run_scope(sbx, "t", state)
-        await _run_ui_probe(sbx, "t", state, e2e, port=3000, routes=_touched_first(list(routes), _touched_routes(list(routes), scope)),
-                            route_states=states, public=[], runner="global", scope=scope)
-
-    with patch.object(sys.modules[__name__], "_capture_page_state", _page):
-        _aio.run(_go())
+    _demo_prod_scan(sbx, state, e2e, routes=routes)
     return e2e
 
 
@@ -6391,7 +5692,6 @@ def _demo_ui_probe_scope() -> None:
     assert _touched_routes(routes, _RunScope(known=("/polls/1",))) == {"/polls/1"}
     assert _touched_routes(routes, _RunScope(known=("/orders/{id}",))) == {"/orders/5"}
     assert _touched_routes(routes, _RunScope(known=("/orders/[id]", "/"))) == {"/", "/orders/5"}
-    assert _touched_first(routes, {"/about", "/orders/5"}) == ["/orders/5", "/about", "/", "/polls/1"], "order otherwise kept"
     goto = "page.goto('/polls/1')\npage.goto(`${baseUrl}/about`)\npage.goto('/polls/1')\npage.goto(baseUrl)\n"
     assert _routes_from_goto_lines(goto) == ["/polls/1", "/about"]
 
@@ -6413,43 +5713,9 @@ def _demo_ui_probe_scope() -> None:
     assert [f["severity"] for f in moved] == ["blocking", "advisory", "advisory", "advisory"], moved
 
 
-def _demo_ui_probe_input() -> dict[str, Any]:
-    """A signed-in route that redirects goes in as the page it lands on; the probe's input. Returns the payload."""
-    assert _landed_route("/", "http://localhost:3000/dashboard?tab=1", 3000, []) == "/dashboard"
-    assert _landed_route("/", "http://localhost:3000/", 3000, []) == "/"
-    assert _landed_route("/notes/", "http://localhost:3000/notes", 3000, []) == "/notes/", "the same page keeps its own spelling"
-    assert _landed_route("/", "https://localhost:9400/t/authorize", 3000, []) == "/", "the IdP: the probe reports it"
-    assert _landed_route("/", "http://localhost:3000/signin", 3000, []) == "/", "plumbing"
-    assert _landed_route("/admin", "http://localhost:3000/login", 3000, ["/login"]) == "/admin", "a public page says nothing about the route"
-    assert _landed_route("/", None, 3000, []) == "/" and _landed_route("/", "", 3000, []) == "/"
-    merged = _ui_probe_routes(["/", "/dashboard", "/about"], {"/": "a.json", "/dashboard": "a.json", "/about": None}, {"/": "/dashboard", "/dashboard": "/dashboard"}, {"/"})
-    assert merged == [{"path": "/dashboard", "storageState": "a.json", "touched": True}, {"path": "/about", "storageState": None, "touched": False}], merged
-
-    # The input: the live budget, the design's three viewports, the named cap; the exec outlasts the probe.
-    with patch.object(workflow_config, "E2E_LIGHTHOUSE_TIMEOUT_SECONDS", 20):
-        payload = _ui_probe_input(3100, merged, None)
-    assert payload["baseUrl"] == "http://localhost:3100" and payload["perRouteTimeoutMs"] == 20_000 and payload["findingsMax"] == UI_PROBE_FINDINGS_MAX == 12
-    assert [(v["width"], v["height"], v["mobile"]) for v in payload["viewports"]] == list(design_static_checks.RESPONSIVE_VIEWPORTS)
-    assert _ui_probe_exec_timeout(payload) == 2 * 3 * (20 + UI_PROBE_CLOSE_SECONDS) + UI_PROBE_EXEC_MARGIN_SECONDS
-    return payload
-
-
-def _demo_ui_probe_status(payload: dict[str, Any]) -> None:
-    """Status: never a pass on nothing. The one entry's text: finding, cause, fix, screenshot, unscanned."""
+def _demo_ui_probe_error_text() -> None:
+    """The one entry's text: finding, cause, fix, screenshot and what went unscanned; capped, both ends kept."""
     finding = _demo_ui_probe_finding
-    assert _ui_probe_status({"routesChecked": 0, "errors": ["/ at 320x640: HTTP 500"]}, [])[0] == "not_measured"
-    assert "HTTP 500" in _ui_probe_status({"routesChecked": 0, "errors": ["/ at 320x640: HTTP 500"]}, [])[1]
-    assert _ui_probe_status({}, [])[0] == "not_measured"
-    assert _ui_probe_status({"routesChecked": 2}, [])[0] == "passed"
-    assert _ui_probe_status({"routesChecked": 2}, [finding("overflow")])[0] == "failed"
-    assert _ui_probe_output('warning: x\n{"findings": [], "routesChecked": 1}\n') == {"findings": [], "routesChecked": 1}
-    assert _ui_probe_output("") is None and _ui_probe_output("not json") is None and _ui_probe_output("[1]") is None
-    rows = _ui_probe_viewports(payload["viewports"], {"320x640": 2, "768x1024": 1}, [finding("overflow")], [{**finding("color"), "viewport": "768x1024"}])
-    assert [(r["viewport"], r["status"], r["measured"], r["blocking"], r["advisory"]) for r in rows] == [
-        ("320x640", "failed", 2, 1, 0), ("768x1024", "passed", 1, 0, 1), ("1280x800", "not_measured", 0, 0, 0)], rows
-    assert {r["status"] for r in _ui_probe_viewports(payload["viewports"], {}, [], [])} == {"not_measured"}, "nothing scanned is never a pass"
-
-    # The one entry's text: finding, cause, fix, screenshot and what went unscanned; capped, both ends kept.
     text = _ui_probe_error([finding("overflow", severity="blocking")], [{"route": "/about", "viewport": "320x640", "path": "s.png"}], ["/x at 320x640: HTTP 500"])
     assert "- /about at 320x640 [overflow]: overflow here. Set by width: 900px in http://localhost:3000/css/site.css:4. Fix: Fix it." in text, text
     assert "Screenshot of /about at 320x640: s.png" in text and "Not scanned: /x at 320x640: HTTP 500" in text, text
@@ -6490,7 +5756,9 @@ def _demo_ui_probe_design() -> None:
 
 
 def _demo_ui_probe_whole_step() -> None:
-    """The whole step: blocking findings reach the fix loop, with their screenshots and the input sent."""
+    """Case 7, the whole step: an advisory finding in a file this run changed (site.css) becomes blocking; the
+    blocking findings reach the fix loop as ONE entry with their screenshots -- one per blocking route and
+    viewport, none for an advisory one -- and the input appscan's probe got."""
     _Box, step = _DemoUiProbeBox, _demo_ui_probe_step
     dev_entry = {"title": "dev check", "error": "kept"}
     report = _demo_ui_probe_report()
@@ -6505,21 +5773,23 @@ def _demo_ui_probe_whole_step() -> None:
     probe = e2e["ui_probe"]
     assert (probe["status"], probe["run_id"], probe["lap"], probe["routes_checked"]) == ("failed", "r1", 0, 3), probe
     assert [f["route"] for f in probe["blocking"]] == ["/polls/1", "/about"], "site.css changed this run, so /about's overflow is this run's too"
+    assert sbx.results[0]["ui_probe"]["advisory"][0]["route"] == "/about", "appscan itself reported it advisory"
     assert [f["check"] for f in probe["advisory"]] == ["color"] and probe["errors"] == report["errors"], probe
     assert probe["screenshots"] == [{"route": "/polls/1", "viewport": "320x640", "path": shot},
                                     {"route": "/about", "viewport": "320x640", "path": f"{HISTORY_DIR}/r1-screens/ui-probe-about-320x640.png"}], probe
+    shots = [c[0] for c in sbx.calls if "playwright screenshot" in c[0]]
+    assert len(shots) == 2 and all("--viewport-size=320,640 " in c for c in shots), "one screenshot per blocking route and viewport, none for the advisory"
+    assert "--load-storage test-results/.auth/a.json " in shots[0] and "--load-storage" not in shots[1], "each in its route's own session"
     assert [(r["viewport"], r["status"], r["measured"]) for r in probe["viewports"]] == [
         ("320x640", "failed", 3), ("768x1024", "passed", 2), ("1280x800", "passed", 3)], probe
-    # What it sent: the changed spec's route first and touched, `/` under its landing, an untouched one not.
-    assert sbx.payload["routes"] == [
-        {"path": "/polls/1", "storageState": "auth/a.json", "touched": True},
-        {"path": "/dashboard", "storageState": "auth/a.json", "touched": False},
-        {"path": "/about", "storageState": None, "touched": False}], sbx.payload["routes"]
+    assert probe["notices"] and probe["notices"][0].startswith("Brand asset 'favicon'"), probe["notices"]
+    # What appscan's probe got: the changed spec's route first and touched, `/` under its landing, the public one signed out.
+    assert [(r["path"], bool(r["storageState"]), r["touched"]) for r in sbx.payload["routes"]] == [
+        ("/polls/1", True, True), ("/dashboard", True, False), ("/about", False, False)], sbx.payload["routes"]
     assert sbx.payload["design"]["leadFamilies"] == ["Inter"], sbx.payload
-    (ran,) = [c for c in sbx.calls if UI_PROBE_SCRIPT in c[0] and "cat >" not in c[0]]
-    assert ran[0] == (f"NODE_PATH={GLOBAL_NODE_MODULES} PLAYWRIGHT_BROWSERS_PATH={BROWSER_ALIAS_DIR} node {UI_PROBE_SCRIPT} {UI_PROBE_INPUT_PATH}"), ran
-    assert ran[1] == "agent" and ran[2] == _ui_probe_exec_timeout(sbx.payload), ran
-    assert sum("--viewport-size=320,640 " in c[0] for c in sbx.calls) == 2, "one screenshot per failing route and viewport"
+    (doc,) = sbx.docs
+    assert doc["checks"] == ["lighthouse", "ui"] and doc["targets"] == [{"url": "http://localhost:3000", "tier": "ui"}], doc
+    assert e2e["lighthouse"]["boot"] == "development", "a development-booted primary is scored, and says so"
 
 
 def _demo_ui_probe_run_scopes() -> None:
@@ -6545,7 +5815,7 @@ def _demo_ui_probe_run_scopes() -> None:
     step(brown, {**full, "app_scan": {"candidates": []}, "baseline_snapshot": {"greenfield": False}})
     assert not any(r["touched"] for r in brown.payload["routes"]), "a brownfield run stays one, whatever the scan says now"
 
-    # D2: this is production-boot health, never advisory: YOLO fixes it too, as _check_prod_routes pins.
+    # D2: this is production-boot health, never advisory: YOLO fixes it too, as the route check's entry does.
     yolo = step(_Box(json.dumps(_demo_ui_probe_report())), {**full, "code_gen_mode": "yolo"})
     assert [t["title"] for t in yolo["failed_tests"]] == [UI_PROBE_FAILED] and yolo["status"] == "failed", yolo
     assert route_after_run({"e2e": {**yolo, "attempt": 0}, "code_gen_mode": "yolo"}) == "fix", "blocks in YOLO"
@@ -6582,7 +5852,7 @@ def _demo_ui_probe_static() -> None:
         hidden = step(_Box(clean, files={"apps/web/src/late.css": ".a { color: red; --x: s3cret-long-enough-to-mask; }\n"}))
     assert hidden["ui_probe"]["blocking"] and "s3cret" not in json.dumps(hidden["ui_probe"]["blocking"]), hidden["ui_probe"]
     assert "s3cret" not in hidden["failed_tests"][0]["error"], hidden["failed_tests"]
-    # A DESIGN.md with lint errors, or none: colors are off, widths still bite. No `design` key: nothing runs.
+    # A DESIGN.md with lint errors, or none: colors are off, widths still bite.
     plain_late = step(_Box(clean, files=late), {**full, "design": None})
     assert [f["check"] for f in plain_late["ui_probe"]["blocking"]] == ["code.responsive_widths"], plain_late["ui_probe"]
 
@@ -6629,8 +5899,8 @@ def _demo_ui_probe_static_gaps() -> None:
 
 
 def _demo_ui_probe_limits() -> None:
-    """An empty diff touches nothing; a failed diff measures nothing; the cap keeps touched routes first
-    and counts what it cut; `design: None` runs the responsive checks only."""
+    """An empty diff touches nothing; a failed diff measures nothing (appscan is never asked for the probe);
+    `design: None` runs the responsive checks only."""
     _Box, step, full = _DemoUiProbeBox, _demo_ui_probe_step, _demo_ui_probe_full()
     finding = _demo_ui_probe_finding
     plan = _demo_ui_probe_plan()
@@ -6645,16 +5915,7 @@ def _demo_ui_probe_limits() -> None:
     broken = _Box(json.dumps({"findings": [], "routesChecked": 3, "errors": []}), diff_rc=128)
     gone = step(broken)
     assert gone["ui_probe"]["status"] == "not_measured" and "fatal: bad object base" in gone["ui_probe"]["reason"], gone["ui_probe"]
-    assert not gone["failed_tests"] and not any(UI_PROBE_SCRIPT in c[0] for c in broken.calls), broken.calls
-
-    # The cap: touched routes go first, so a spec-mined route at the end of the list survives it, and
-    # what it cut is counted. Over the cap, nothing is dropped silently.
-    with patch.object(workflow_config, "E2E_ROUTES_MAX", 2):
-        capped = _Box(json.dumps({"findings": [], "routesChecked": 2, "errors": [], "viewportsChecked": {"320x640": 2}}))
-        kept = step(capped, routes=("/about", "/a", "/b", "/polls/1"))
-    assert [r["path"] for r in capped.payload["routes"]] == ["/polls/1", "/about"], capped.payload["routes"]
-    assert kept["ui_probe"]["over_cap"] == 2 and capped.payload["routes"][0]["touched"], kept["ui_probe"]
-    assert step(_Box(json.dumps({"routesChecked": 1})))["ui_probe"]["over_cap"] == 0
+    assert not gone["failed_tests"] and [d["checks"] for d in broken.docs] == [["lighthouse"]], broken.docs
 
     # `design: None` on a UI stack: the responsive checks run, the brand ones don't.
     plain = _Box(json.dumps({"findings": [], "routesChecked": 3, "errors": []}))
@@ -6662,7 +5923,8 @@ def _demo_ui_probe_limits() -> None:
 
 
 def _demo_ui_probe_not_measured() -> None:
-    """Measured nothing: not_measured with a reason, no failed_tests entry, no fix lap."""
+    """Measured nothing: not_measured with a reason, no failed_tests entry, no fix lap -- appscan's reasons kept;
+    no page to open (no saved session, an IdP, no public page) is appscan's not_applicable, recorded so."""
     _Box, step = _DemoUiProbeBox, _demo_ui_probe_step
     route_after_run = make_e2e_route_after_run()
     for sbx, why in ((_Box(json.dumps({"findings": [], "routesChecked": 0, "errors": ["/ at 320x640: HTTP 500"]})), "HTTP 500"),
@@ -6674,58 +5936,25 @@ def _demo_ui_probe_not_measured() -> None:
         assert e2e["status"] == "passed" and not e2e["failed_tests"], e2e
         assert route_after_run({"e2e": {**e2e, "attempt": 0}}) == "pass", "the fixer cannot repair it"
         assert all(r["status"] == "not_measured" for r in e2e["ui_probe"]["viewports"]), "no row claims a pass on a run that measured nothing"
-    none_open = step(_Box(), routes=())
+    none_open: dict[str, Any] = {**default_e2e_state(), "status": "passed", "failed_tests": [], "idp_url": "https://localhost:3120/t/v2.0"}
+    _demo_prod_scan(_Box(), _demo_ui_probe_full(), none_open, routes=("/orders",), rules=[], personas=[])
     assert none_open["ui_probe"]["status"] == "not_measured" and "no route" in none_open["ui_probe"]["reason"], none_open["ui_probe"]
-
-
-def _demo_ui_probe_lighthouse() -> None:
-    """D3 for Lighthouse: the two touched-only audits block on a touched route and are reported on any
-    other; color-contrast keeps blocking everywhere. One lap shows every failing route of a blocking audit."""
-    import asyncio as _aio
-
-    from .sandbox.provider import ExecResult
-
-    audits = [{"id": "target-size", "score": 0, "route": "/polls/1", "title": "t"}, {"id": "target-size", "score": 0, "route": "/about", "title": "t"},
-              {"id": "meta-viewport", "score": 0, "route": "/about", "title": "t"}, {"id": "color-contrast", "score": 0, "route": "/about", "title": "t"},
-              {"id": "image-alt", "score": 0, "route": "/about", "title": "t"}]
-    assert LIGHTHOUSE_TOUCHED_ONLY_AUDITS == {"target-size", "meta-viewport"}
-    assert LIGHTHOUSE_TOUCHED_ONLY_AUDITS <= workflow_config.LIGHTHOUSE_BLOCKING_AUDITS, "scoped, never turned off"
-    assert [(a["id"], a["route"]) for a in _blocking_audits(audits, {"/polls/1"})] == [("target-size", "/polls/1"), ("color-contrast", "/about")]
-    legacy: dict[str, Any] = {"status": "passed", "failed_tests": [], "lighthouse": {"performance": 100, "accessibility": 100, "failing_audits": audits[1:3]}}
-    _record_lighthouse_failures(legacy, {}, {"/polls/1"})  # type: ignore[arg-type]
-    assert not legacy["failed_tests"] and legacy["status"] == "passed", "a legacy route holds nothing up"
-    assert legacy["lighthouse"]["advisory_audits"] == ["target-size on /about", "meta-viewport on /about"], legacy["lighthouse"]
-    mine: dict[str, Any] = {"status": "passed", "failed_tests": [], "lighthouse": {"performance": 100, "accessibility": 100, "failing_audits": audits[:2]}}
-    _record_lighthouse_failures(mine, {}, {"/polls/1"})  # type: ignore[arg-type]
-    assert "blocking audit(s) failed: target-size on /polls/1" in mine["failed_tests"][0]["error"] and mine["status"] == "failed", mine
-    assert mine["lighthouse"]["advisory_audits"] == ["target-size on /about"], mine["lighthouse"]
-
-    class _Audits:
-        """Stand-in provider whose echo carries the Lighthouse audits."""
-        async def exec_in_sandbox(self, _t: str, command: str, **_kw: Any) -> ExecResult:
-            """Answers the shipped script's output from the canned audits; everything else empty."""
-            if not command.startswith("echo "):
-                return ExecResult(0, "", "")
-            return ExecResult(0, json.dumps({"performance": 90, "accessibility": 90, "failing": [
-                {"id": "target-size", "score": 0, "selector": "a"}, {"id": "image-alt", "score": 0, "selector": "img"}]}), "")
-
-    both = _aio.run(_run_lighthouse(_Audits(), "t", 3000, ["/a", "/b"]))
-    assert [(a["id"], a["route"]) for a in both["failing_audits"]] == [("target-size", "/a"), ("target-size", "/b"), ("image-alt", "/a")], both
+    assert none_open["lighthouse"] is None and not none_open["failed_tests"], none_open
 
 
 def _demo_ui_probe_ownership() -> None:
-    """A run from before the probe: skipped, the browser never started. Another process owns the sandbox:
+    """A run from before the probe: skipped, appscan never asked for it. Another process owns the sandbox:
     not this probe's failure, and no failed diff."""
     import asyncio as _aio
 
     _Box, step, full = _DemoUiProbeBox, _demo_ui_probe_step, _demo_ui_probe_full()
     old = _Box()
     assert step(old, {k: v for k, v in full.items() if k != "design"})["ui_probe"]["status"] == "skipped"
-    assert not any(UI_PROBE_SCRIPT in c[0] for c in old.calls), old.calls
+    assert all("ui" not in d["checks"] for d in old.docs), old.docs
 
     # Another process owns the sandbox: not this probe's failure.
     try:
-        step(_Box(probe_raises=run_activity.SandboxInUseElsewhere("t")))
+        step(_Box(outcome=run_activity.SandboxInUseElsewhere("t")))
     except run_activity.SandboxInUseElsewhere:
         pass
     else:
@@ -6744,11 +5973,447 @@ def _demo_ui_probe_ownership() -> None:
             raise AssertionError("ownership loss is no failed diff")
 
 
+def _demo_lighthouse_failures() -> None:
+    """D3 for Lighthouse (appscan.lighthouse's rules, recorded here): the two touched-only audits block on a
+    touched route and are reported on any other; color-contrast keeps blocking everywhere; a page the saved
+    session could not open signed in is its own entry, naming who was signed in."""
+    audits = [{"id": "target-size", "score": 0, "route": "/polls/1", "title": "t"}, {"id": "target-size", "score": 0, "route": "/about", "title": "t"},
+              {"id": "meta-viewport", "score": 0, "route": "/about", "title": "t"}, {"id": "color-contrast", "score": 0, "route": "/about", "title": "t"}]
+    assert appscan_lighthouse.TOUCHED_ONLY_AUDITS <= workflow_config.LIGHTHOUSE_BLOCKING_AUDITS, "scoped, never turned off"
+    legacy: dict[str, Any] = {"status": "passed", "failed_tests": [], "lighthouse": {"performance": 100, "accessibility": 100, "failing_audits": audits[1:3]}}
+    _record_lighthouse_failures(legacy, {}, {"/polls/1"})  # type: ignore[arg-type]
+    assert not legacy["failed_tests"] and legacy["status"] == "passed", "a legacy route holds nothing up"
+    assert legacy["lighthouse"]["advisory_audits"] == ["target-size on /about", "meta-viewport on /about"], legacy["lighthouse"]
+    mine: dict[str, Any] = {"status": "passed", "failed_tests": [], "lighthouse": {"performance": 100, "accessibility": 100, "failing_audits": audits}}
+    _record_lighthouse_failures(mine, {}, {"/polls/1"})  # type: ignore[arg-type]
+    assert "blocking audit(s) failed: target-size on /polls/1, color-contrast on /about" in mine["failed_tests"][0]["error"], mine
+    assert mine["status"] == "failed" and mine["lighthouse"]["advisory_audits"] == ["target-size on /about", "meta-viewport on /about"], mine
+    signed_out: dict[str, Any] = {"status": "passed", "failed_tests": [], "lighthouse": {
+        "performance": 100, "accessibility": 100, "failing_audits": [], "not_measured": [{"route": "/admin", "reason": "sent to sign-in"}]}}
+    _record_lighthouse_failures(signed_out, {"/admin": ("f.json", {"name": "Ada", "roles": ["Admin"]})}, set())  # type: ignore[arg-type]
+    (entry,) = signed_out["failed_tests"]
+    assert entry["title"] == "lighthouse (signed in)" and "/admin as Ada (Admin)" in entry["error"], entry
+
+
+_DEMO_PROD_BOOT = {"status": "booted", "error": None, "log": "agent-work/e2e-prod-2.log", "failures_before": 0, "tiers": [
+    {"path": "apps/api", "port": 3101, "boot": "production", "log": "agent-work/e2e-prod-1.log"},
+    {"path": "apps/web", "port": 3100, "boot": "production", "log": "agent-work/e2e-prod-2.log"}]}
+_DEMO_PERSONAS = [{"name": "Nar", "slug": "nar", "roles": ["Member"]}, {"name": "Wide", "slug": "wide", "roles": ["Admin", "Member"]}]
+_DEMO_RULES = [{"id": "R1", "origin": "ui", "method": "GET", "route": "/about", "access": "anonymous", "roles": []},
+               {"id": "R2", "origin": "ui", "method": "GET", "route": "/admin", "access": "roles", "roles": ["Admin"]},
+               {"id": "R3", "origin": "api", "method": "POST", "route": "/api/orders", "access": "roles", "roles": ["Admin"]}]
+
+
+def _demo_prod_e2e(tiers: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """A lap whose production boot came up: an API (aspnet, 3101) and the web app the suite drives (next, 3100),
+    the widest persona's session saved, the fake IdP up."""
+    import copy
+
+    boot = copy.deepcopy(_DEMO_PROD_BOOT)
+    if tiers is not None:
+        boot["tiers"] = tiers
+    return {**default_e2e_state(), "status": "passed", "failed_tests": [], "prod_boot": boot,
+            "app_candidates": [{"path": "apps/api", "likely_class": "api", "framework": "aspnet"},
+                               {"path": "apps/web", "likely_class": "web", "framework": "next"}],
+            "storage_state": "test-results/.auth/wide.json", "idp_port": 4000, "idp_url": "https://localhost:3120/t/v2.0"}
+
+
+def _demo_prod_run(sbx: _DemoUiProbeBox, e2e: dict[str, Any], **kw: Any) -> None:
+    """_demo_prod_scan with the production personas and rules, a greenfield run with no DESIGN.md, and the
+    static design checks clean."""
+    from .gates import design_tokens_gate as _tokens_gate
+
+    async def _clean(*_a: Any, **_k: Any) -> Any:
+        """Stub for the static design checks: nothing found."""
+        return _tokens_gate.DesignScan()
+
+    state = {"run_id": "r1", "design": None, "app_scan": {"candidates": []}, **kw.pop("state", {})}
+    with patch.object(_tokens_gate, "scan_design_static", _clean):
+        _demo_prod_scan(sbx, state, e2e, routes=kw.pop("routes", ("/", "/notes")), rules=_DEMO_RULES,
+                        personas=_DEMO_PERSONAS, api_routes=("POST /api/notes",), **kw)
+
+
+def _demo_app_scan_development() -> None:
+    """Cases 1, 2, 5 and 6 on the development boot: the document (routes_signed_out only, the app on localhost,
+    each service as api, no credential, the CA bundle and the IdP's origin) and appscan's record stored as it
+    is with run and lap; a route answering signed out fails; a scan that could not run, or a CA bundle that
+    cannot be read, is probe_error and adds nothing; no route that needs sign-in fails authentication
+    enforcement, outside YOLO only."""
+    import asyncio as _aio
+    from types import SimpleNamespace
+
+    from .sandbox.provider import AppScanRun
+
+    def gate(sbx: _DemoUiProbeBox, *, routes: Any = ("/", "/notes"), api_routes: Any = ("POST /api/notes",),
+             mode: str = "mission-critical", ca: str = _DEMO_CA) -> dict[str, Any]:
+        """_run_auth_gate on `sbx` (port 3000, one service, / public); returns the lap's e2e."""
+        e2e: dict[str, Any] = {**default_e2e_state(), "status": "passed", "failed_tests": [],
+                               "service_urls": ["http://127.0.0.1:5000"], "idp_url": "https://localhost:3120/t/v2.0"}
+        try:
+            _aio.run(_run_auth_gate(sbx, _DEMO_TID, {"run_id": "r1", "code_gen_mode": mode}, e2e, port=3000,
+                                    routes=list(routes), launch=SimpleNamespace(routes=["/"], api_routes=list(api_routes)),
+                                    anonymous=["/"], idp_overrides={"SSL_CERT_FILE": ca}))
+        finally:
+            redaction.forget_secrets(_DEMO_TID)
+        return e2e
+
+    box = _DemoUiProbeBox()
+    e2e = gate(box)
+    (doc,) = box.docs
+    assert doc["checks"] == ["routes_signed_out"] and doc["credentials"] == [] and doc["design"] is None, doc
+    assert doc["targets"] == [{"url": "http://localhost:3000", "tier": "ui"}, {"url": "http://127.0.0.1:5000", "tier": "api"}], doc
+    assert doc["identity"] == {"idp_origin": "https://localhost:3120", "ca_pem": "demo CA bundle"} and doc["anonymous"] == ["/"], doc
+    assert [(r["path"], r["tier"], r["method"], r["source"]) for r in doc["routes"]] == [
+        ("/", "ui", "GET", "launch"), ("/notes", "ui", "GET", "spec"), ("/api/notes", "api", "POST", "api")], doc["routes"]
+    assert e2e["auth_check"] == {**box.results[0]["auth_check"], "run_id": "r1", "lap": 0}, "appscan's record, stamped"
+    assert e2e["auth_check"]["passed"] and not e2e["failed_tests"], e2e
+    violated = gate(_DemoUiProbeBox(), routes=("/", "/about"))  # the stand-in app answers /about signed out
+    (entry,) = violated["failed_tests"]
+    assert entry["title"] == "authentication enforcement" and "/about" in entry["error"], entry
+
+    from .sandbox.provider import ExecResult  # noqa: F401 -- the box's own answers
+    for outcome in (AppScanRun(None, (), "app scan: exit 2 and no result: boom"), RuntimeError("docker exec timed out")):
+        dead = gate(_DemoUiProbeBox(outcome=outcome))
+        check = dead["auth_check"]
+        assert check["probe_error"] and not check["passed"] and check["run_id"] == "r1" and check["anonymous_routes"] == ["/"], check
+        assert "could not run" in check["feedback"] and not dead["failed_tests"] and dead["status"] == "passed", dead
+    no_ca = _DemoUiProbeBox()
+    blind = gate(no_ca, ca="/ca/missing.pem")
+    assert blind["auth_check"]["probe_error"] and "could not be read" in blind["auth_check"]["feedback"], blind["auth_check"]
+    assert not no_ca.docs and not blind["failed_tests"], "no scan without the CA bundle"
+    # Any fault preparing the document is a probe that proved nothing, as before appscan -- never a crash.
+    unbuilt_box = _DemoUiProbeBox()
+    with patch.object(app_scan, "build_input", side_effect=KeyError("targets")):
+        unbuilt = gate(unbuilt_box)
+    assert unbuilt["auth_check"]["probe_error"] and "'targets'" in unbuilt["auth_check"]["feedback"], unbuilt["auth_check"]
+    assert not unbuilt_box.docs and not unbuilt["failed_tests"], unbuilt
+
+    # appscan names a probed page by its concrete path: a route written with a parameter or a query is still exempt.
+    written = ["/notes/{id}", "/search?q=x", "/open"]
+    names = [f"s/{i:03d}-{_route_slug(r)}.png" for i, r in enumerate(written, start=1)]
+    captures: dict[str, Any] = {"degenerate_screenshots": list(names)}
+    _exempt_protected_captures(captures, written, {"verdicts": [
+        {"route": "/notes/1", "verdict": "protected"}, {"route": "/search", "verdict": "protected"}, {"route": "/open", "verdict": "violation"}]})
+    assert captures["degenerate_screenshots"] == names[2:], captures
+
+    for mode, entries in (("mission-critical", 1), ("yolo", 0)):
+        unguarded = _DemoUiProbeBox()
+        public = gate(unguarded, routes=("/",), api_routes=(), mode=mode)
+        check = public["auth_check"]
+        assert unguarded.results[0]["checks"]["routes_signed_out"]["status"] == "not_applicable", unguarded.results[0]["checks"]
+        assert not check["passed"] and not check.get("probe_error") and check["verdicts"] == [] and check["run_id"] == "r1", check
+        assert "could not be verified" in check["feedback"] and check["anonymous_routes"] == ["/"], check
+        assert [t["title"] for t in public["failed_tests"]] == ["authentication enforcement"] * entries, (mode, public["failed_tests"])
+
+
+def _demo_app_scan_production() -> None:
+    """Cases 1 and 2 on the production boot: ONE scan with the four checks in order, the app the suite drives on
+    localhost first, the API on 127.0.0.1 with its framework, the widest persona's session first and the API's
+    bearer; each page with its rule's persona (signed out where the rule says anonymous). Every record is
+    appscan's, stored as it is but for run and lap (Lighthouse: its boot), and no credential reaches a record."""
+    from unittest import TestCase
+
+    box = _DemoUiProbeBox(reads={"test-results/.auth/wide.json": _demo_session(), "test-results/.auth/nar.json": _demo_session("planted-session-bbbb")})
+    e2e = _demo_prod_e2e()
+    with TestCase().assertLogs(logger, "INFO") as logged:
+        _demo_prod_run(box, e2e, routes=("/", "/notes"))
+    (doc,) = box.docs
+    (result,) = box.results
+    # Who opened each page, one line per page and audit before the call: the route and the persona slug, no value.
+    lines = [m.split("e2e ", 1)[1] for m in logged.output if f" audit for {_DEMO_TID}: " in m]
+    assert lines == [f"{audit} audit for {_DEMO_TID}: {page} as {who}" for page, who in (
+        ("/", "wide"), ("/notes", "wide"), ("/about", "signed out"), ("/admin", "wide")) for audit in ("lighthouse", "ui-probe")], lines
+    assert not any(_DEMO_COOKIE in m or "planted-session-bbbb" in m for m in logged.output), "no session value logged"
+    assert doc["checks"] == ["routes", "lighthouse", "ui", "zap"], doc["checks"]
+    assert doc["targets"] == [{"url": "http://localhost:3100", "tier": "ui", "framework": "next"},
+                              {"url": "http://127.0.0.1:3101", "tier": "api", "framework": "aspnet"}], doc["targets"]
+    assert [(c.get("name"), c["tier"]) for c in doc["credentials"]] == [("wide", "ui"), ("nar", "ui"), (None, "api")], doc["credentials"]
+    assert doc["credentials"][2]["bearer"] == f"Bearer {_DEMO_TOKEN}" and doc["identity"]["ca_pem"] == "demo CA bundle", doc
+    seats = {(r["path"], r["source"]): r.get("credential", "default") for r in doc["routes"]}
+    assert seats == {("/", "launch"): "wide", ("/notes", "spec"): "wide", ("/api/notes", "api"): "default",
+                     ("/about", "rule"): None, ("/admin", "rule"): "wide", ("/api/orders", "rule_write"): "default"}, seats
+    assert doc["settings"]["zap"] == {"safe_methods_only": False, "filters": []}, doc["settings"]["zap"]
+    stamp = {"run_id": "r1", "lap": 0}
+    assert e2e["prod_routes"] == {**result["prod_routes"], **stamp} and e2e["prod_routes"]["passed"], e2e["prod_routes"]
+    assert e2e["zap"] == {**result["zap"], **stamp} and e2e["zap"]["status"] == "complete", e2e["zap"]
+    assert e2e["lighthouse"] == {**result["lighthouse"], "boot": "production"}, e2e["lighthouse"]
+    assert e2e["ui_probe"] == {**result["ui_probe"], **stamp} and e2e["ui_probe"]["status"] == "passed", e2e["ui_probe"]
+    assert not e2e["failed_tests"] and e2e["status"] == "passed" and e2e["dast_ever_blocking"] == {}, e2e
+    assert {_DEMO_COOKIE, _DEMO_TOKEN} <= box.known[0], "every credential registered before the scan started"
+    blob = json.dumps(e2e)
+    assert _DEMO_COOKIE not in blob and _DEMO_TOKEN not in blob and "planted-session-bbbb" not in blob, "no credential in a record"
+    assert make_e2e_route_after_run()({"e2e": e2e}) == "pass"
+    # As before appscan, a widest session that cannot be read sends no ui session at all -- never a narrower one as
+    # the default: the route check and ZAP request the web tier signed out (the API keeps its bearer), where a page
+    # that needs sign-in answering 401 is no failure, and the browser checks open only the public pages.
+    unread = _DemoUiProbeBox(reads={"test-results/.auth/wide.json": "not json",
+                                    "test-results/.auth/nar.json": _demo_session("planted-session-bbbb")})
+    signed_out = _demo_prod_e2e()
+    _demo_prod_run(unread, signed_out, routes=("/", "/notes"))
+    (bare,) = unread.docs
+    assert [(c.get("name"), c["tier"]) for c in bare["credentials"]] == [(None, "api")], bare["credentials"]
+    assert "planted-session-bbbb" not in json.dumps(unread.docs), "the narrower persona never stands in for the widest"
+    notes = {(r["tier"], r["status"], r["verdict"]) for r in signed_out["prod_routes"]["rows"] if r["path"] == "/notes"}
+    assert notes == {("ui", 401, "ok"), ("api", 200, "ok")}, signed_out["prod_routes"]["rows"]
+    assert signed_out["prod_routes"]["passed"] and not signed_out["failed_tests"] and signed_out["status"] == "passed", signed_out
+    assert [(r["path"], bool(r["storageState"])) for r in unread.payload["routes"]] == [("/about", False)], unread.payload["routes"]
+
+
+def _demo_app_scan_pages() -> None:
+    """appscan names each Lighthouse page by its concrete path (/notes/1 for /notes/{id}, the query dropped) and
+    marks touched the concrete paths of the routes marked touched: a touched-only audit failing on a touched route
+    written with a parameter still blocks (one entry, no advisory), and a page the saved session could not open
+    still names who it was opened as."""
+    def scored(_s: Any) -> tuple[str, Any, str]:
+        """appscan's Lighthouse record: target-size fails on /notes/1, which the session could not open either."""
+        return "ok", {"performance": 100, "accessibility": 100, "boot": "production", "advisory_audits": [],
+                      "failing_audits": [{"id": "target-size", "score": 0, "route": "/notes/1", "title": "Tap targets"}],
+                      "not_measured": [{"route": "/notes/1", "reason": "sent to sign-in"}]}, ""
+
+    e2e = _demo_prod_e2e()
+    _demo_prod_run(_DemoUiProbeBox(records={"lighthouse": scored}, reads={"test-results/.auth/wide.json": _demo_session()}),
+                   e2e, routes=("/", "/notes/{id}"))
+    below, signed_in = e2e["failed_tests"]
+    assert below["title"] == "lighthouse thresholds" and "blocking audit(s) failed: target-size on /notes/1" in below["error"], below
+    assert e2e["lighthouse"]["advisory_audits"] == [], "a touched page's touched-only audit is never advisory"
+    assert signed_in["title"] == "lighthouse (signed in)" and "/notes/1 as Wide (Admin, Member)" in signed_in["error"], signed_in
+
+
+def _demo_app_scan_development_primary() -> None:
+    """Case 3, and a primary with no production recipe (P9): the route check and ZAP scan the production-booted
+    API alone (no development boot is ever scanned), and Lighthouse and the UI probe score the primary in a
+    scan of their own, first, without the API's bearer; Lighthouse says which boot it scored. With a tier
+    unchecked, a rule route 404ing on every checked tier is `absent`, never `missing`: it blocks nothing and
+    `passed` is recomputed."""
+    def missing_admin(s: Any) -> tuple[str, Any, str]:
+        """appscan's route check as appscan judges it (every tier counted): /admin 404s, so `missing`."""
+        rows = appscan_probe.verdicts([{"origin": t["base_url"], "tier": t["tier"], "path": "/admin", "source": "rule", "status": 404,
+                                        "final": f"{t['base_url']}/admin"} for t in s.targets])
+        return "ok", {"status": "complete", "boot": "production", "rows": rows, "probed": len(rows), "over_cap": 0,
+                      "passed": False, "unchecked_tiers": [], "reason": ""}, ""
+
+    box = _DemoUiProbeBox(records={"routes": missing_admin}, reads={"test-results/.auth/wide.json": _demo_session()})
+    e2e = _demo_prod_e2e(tiers=[{"path": "apps/api", "port": 3101, "boot": "production", "log": "agent-work/e2e-prod-1.log"},
+                                {"path": "apps/web", "port": 3100, "boot": "development", "log": "agent-work/e2e-prod-2.log"}])
+    _demo_prod_run(box, e2e)
+    browser, scans = box.docs
+    assert (browser["checks"], browser["targets"]) == (["lighthouse", "ui"], [{"url": "http://localhost:3100", "tier": "ui"}]), browser
+    assert [(c["name"], c["tier"]) for c in browser["credentials"]] == [("wide", "ui"), ("nar", "ui")], "the API's bearer goes only where an API is scanned"
+    assert (scans["checks"], [t["url"] for t in scans["targets"]]) == (["routes", "zap"], ["http://127.0.0.1:3101"]), scans
+    assert box.results[1]["prod_routes"]["rows"][0]["verdict"] == "missing", "appscan judged every tier checked"
+    pr = e2e["prod_routes"]
+    assert [r["verdict"] for r in pr["rows"]] == ["absent"] and pr["passed"] and pr["unchecked_tiers"] == ["apps/web"], pr
+    assert not e2e["failed_tests"] and e2e["lighthouse"]["boot"] == "development", e2e
+    assert _prod_scan_groups([], "http://localhost:3000", lighthouse=False, ui=False) == [], "nothing to scan: no call"
+
+
+def _demo_app_scan_blocking() -> None:
+    """Case 4: a blocking production route is ONE failed_tests entry carrying its tier's log tail (the ui row on
+    localhost found by port); a blocking ZAP alert is none, and make_e2e_route_after_run sends it to the fixer
+    outside YOLO (only records it in YOLO) and enters the found-but-fixed ledger."""
+    def broken_route(s: Any) -> tuple[str, Any, str]:
+        """appscan's route check: /notes/abc answers 500 on the web tier."""
+        rows = appscan_probe.verdicts([{"origin": t["base_url"], "tier": t["tier"], "path": "/notes/abc", "source": "spec",
+                                        "status": 500 if t["tier"] == "ui" else 404, "final": f"{t['base_url']}/notes/abc"}
+                                       for t in s.targets])
+        return "ok", {"status": "complete", "boot": "production", "rows": rows, "probed": len(rows), "over_cap": 0,
+                      "passed": False, "unchecked_tiers": [], "reason": ""}, ""
+
+    def medium_alert(s: Any) -> tuple[str, Any, str]:
+        """appscan's ZAP record with one Medium alert on the web tier."""
+        alert = {"rule_id": "10038", "name": "CSP header not set", "risk": "Medium", "confidence": "Medium", "cwe": "CWE-693",
+                 "solution": "Set a CSP header.", "instances": [{"method": "GET", "url": f"{s.base}/", "path": "/", "param": "",
+                                                                 "attack": "", "evidence": ""}]}
+        return "ok", {"status": "complete", "boot": "production", "passes": ["anonymous", "signed-in"], "alerts": [alert],
+                      "filtered": [], "elapsed": 1, "reason": "", "targets": [], "seed_count": 1, "mapped": None, "unseen": None}, ""
+
+    reads = {"test-results/.auth/wide.json": _demo_session(), "agent-work/e2e-prod-2.log": "LOG OF the web tier"}
+    routed = _demo_prod_e2e()
+    _demo_prod_run(_DemoUiProbeBox(records={"routes": broken_route}, reads=reads), routed, state={"code_gen_mode": "yolo"})
+    (entry,) = routed["failed_tests"]
+    assert entry["title"] == PROD_ROUTES_FAILED and routed["status"] == "failed", routed["failed_tests"]
+    assert "/notes/abc on the ui tier (http://localhost:3100) answered 500" in entry["error"], entry["error"]
+    assert "log of http://localhost:3100:\nLOG OF the web tier" in entry["error"], entry["error"]
+    assert make_e2e_route_after_run()({"e2e": {**routed, "attempt": 0}, "code_gen_mode": "yolo"}) == "fix", "production-boot health blocks in YOLO too"
+
+    alerted = _demo_prod_e2e()
+    _demo_prod_run(_DemoUiProbeBox(records={"zap": medium_alert}, reads=reads), alerted)
+    assert not alerted["failed_tests"] and alerted["status"] == "passed", "a ZAP alert never enters failed_tests (P1)"
+    assert zap_report.blocking(alerted["zap"]) and alerted["dast_ever_blocking"] == zap_report.fixable_fingerprints(alerted["zap"]), alerted
+    route = make_e2e_route_after_run()
+    assert route({"e2e": alerted, "code_gen_mode": "mission-critical"}) == "fix" and route({"e2e": alerted, "code_gen_mode": "yolo"}) == "pass"
+
+
+def _demo_app_scan_not_measured() -> None:
+    """Case 5: a scan that could not run (an AppScanRun with no result, a provider error) writes every record as not
+    measured -- the route check and ZAP failed with the reason, no Lighthouse, the UI probe not_measured, and the
+    signed-out probe probe_error (_demo_app_scan_development) -- adds no failed_tests entry, and routes to pass, as
+    a ZAP error always has. A shared input that cannot be read voids only the checks that read it, as before
+    appscan: the CA bundle the route check (_CA_CHECKS), the design input the UI probe, the ZAP filters ZAP; the
+    rest still reach the scan, and a scan left with no check never starts. No production boot: nothing is
+    scanned and only the route check and ZAP say why. SandboxInUseElsewhere propagates."""
+    import sys
+    from unittest.mock import AsyncMock
+
+    from .sandbox.provider import AppScanRun
+
+    reads = {"test-results/.auth/wide.json": _demo_session()}
+    for box, why in ((_DemoUiProbeBox(outcome=AppScanRun(None, (), "app scan: exit 2 and no result: boom"), reads=reads), "exit 2 and no result"),
+                     (_DemoUiProbeBox(outcome=RuntimeError("the container never started"), reads=reads), "could not run: the container never started")):
+        e2e = _demo_prod_e2e()
+        _demo_prod_run(box, e2e)
+        assert e2e["prod_routes"]["status"] == "failed" and why in e2e["prod_routes"]["reason"] and e2e["prod_routes"]["run_id"] == "r1", e2e["prod_routes"]
+        assert e2e["zap"]["status"] == "failed" and why in e2e["zap"]["reason"] and e2e["zap"]["alerts"] == [], e2e["zap"]
+        assert e2e["lighthouse"] is None and e2e["ui_probe"]["status"] == "not_measured" and why in e2e["ui_probe"]["reason"], e2e
+        assert not e2e["failed_tests"] and e2e["status"] == "passed", e2e["failed_tests"]
+        assert make_e2e_route_after_run()({"e2e": e2e}) == "pass", "not measured: no fix lap"
+
+    def prepared(box: _DemoUiProbeBox, **kw: Any) -> dict[str, Any]:
+        """The production scans on `box`; checks that a voided input added no failed_tests entry."""
+        e2e = _demo_prod_e2e()
+        _demo_prod_run(box, e2e, **kw)
+        assert not e2e["failed_tests"] and e2e["status"] == "passed", e2e["failed_tests"]
+        return e2e
+
+    no_ca = _DemoUiProbeBox(reads={**reads, _DEMO_CA: ""})
+    blind = prepared(no_ca)
+    assert [d["checks"] for d in no_ca.docs] == [["lighthouse", "ui", "zap"]] and "ca_pem" not in no_ca.docs[0]["identity"], no_ca.docs
+    assert blind["prod_routes"]["status"] == "failed" and blind["prod_routes"]["reason"].startswith(
+        f"the route check could not run: the CA bundle {_DEMO_CA} could not be read"), blind["prod_routes"]
+    assert blind["zap"]["status"] == "complete" and blind["lighthouse"] and blind["ui_probe"]["status"] == "passed", blind
+
+    async def _no_design(*_a: Any) -> Any:
+        """Stub for the probe's design input: the logo cannot be read."""
+        raise OSError("design/assets/logo.svg unreadable")
+
+    no_design = _DemoUiProbeBox(reads=reads)
+    with patch.object(sys.modules[__name__], "_ui_probe_design", _no_design):
+        undesigned = prepared(no_design)
+    assert [d["checks"] for d in no_design.docs] == [["routes", "lighthouse", "zap"]], no_design.docs
+    assert (undesigned["ui_probe"]["status"], undesigned["ui_probe"]["reason"]) == (
+        "not_measured", "the UI probe could not run: design/assets/logo.svg unreadable"), undesigned["ui_probe"]
+    assert undesigned["prod_routes"]["passed"] and undesigned["zap"]["status"] == "complete" and undesigned["lighthouse"], undesigned
+
+    db_down = AsyncMock(side_effect=RuntimeError("the database is down"))
+    no_filters = _DemoUiProbeBox(reads=reads)
+    unfiltered = prepared(no_filters, zap_filters=db_down)
+    assert [d["checks"] for d in no_filters.docs] == [["routes", "lighthouse", "ui"]], no_filters.docs
+    assert (unfiltered["zap"]["status"], unfiltered["zap"]["reason"]) == ("failed", "the ZAP scan errored: the database is down"), unfiltered["zap"]
+    assert unfiltered["prod_routes"]["passed"] and unfiltered["ui_probe"]["status"] == "passed" and unfiltered["lighthouse"], unfiltered
+    assert make_e2e_route_after_run()({"e2e": unfiltered}) == "pass", "a ZAP scan that could not run is no fix lap"
+
+    async def _reads_fail(*_a: Any) -> Any:
+        """Stub for the saved-session reads: the provider faults."""
+        raise TimeoutError("docker exec timed out")
+
+    unread_box = _DemoUiProbeBox(reads=reads)
+    with patch.object(app_scan, "read_sessions", _reads_fail):
+        unread = prepared(unread_box)
+    assert not unread_box.docs and unread["lighthouse"] is None and unread["ui_probe"]["status"] == "not_measured", unread
+    assert unread["prod_routes"]["reason"] == unread["zap"]["reason"] == "the saved sessions could not be read: docker exec timed out", unread
+    unbuilt_box = _DemoUiProbeBox(reads=reads)
+    with patch.object(app_scan, "build_input", side_effect=ValueError("bad route")):
+        unbuilt = prepared(unbuilt_box)
+    assert not unbuilt_box.docs and unbuilt["ui_probe"]["reason"] == unbuilt["zap"]["reason"] == "the app scan could not be prepared: bad route", unbuilt
+
+    nothing_left = _DemoUiProbeBox(reads={**reads, _DEMO_CA: ""})
+    voided = prepared(nothing_left, zap_filters=db_down, ui_app=False)
+    assert not nothing_left.docs, "every check voided: appscan is never started"
+    assert voided["prod_routes"]["status"] == voided["zap"]["status"] == "failed" and voided["ui_probe"] is None, voided
+    unbooted = _DemoUiProbeBox()
+    down = _demo_prod_e2e()
+    down["prod_boot"] = {"status": "failed", "tiers": down["prod_boot"]["tiers"]}
+    _demo_prod_run(unbooted, down)
+    assert not unbooted.docs and down["lighthouse"] is None and down["ui_probe"] is None, "a failed boot is never scanned"
+    assert down["prod_routes"]["reason"] == down["zap"]["reason"] == "no production boot to scan (failed)", down
+    try:
+        _demo_prod_run(_DemoUiProbeBox(outcome=run_activity.SandboxInUseElsewhere(_DEMO_TID), reads=reads), _demo_prod_e2e())
+        raise AssertionError("SandboxInUseElsewhere must propagate")
+    except run_activity.SandboxInUseElsewhere:
+        pass
+
+
+def _demo_app_scan_cancelled() -> None:
+    """Case 8: cancelling the e2e node mid-scan propagates CancelledError, on either boot (the provider's
+    container cleanup is its own: 4D)."""
+    import asyncio as _aio
+    from types import SimpleNamespace
+
+    async def cancelled(boot: str) -> bool:
+        """Starts a scan that hangs, cancels it once the scan is in flight; whether CancelledError came out."""
+        box = _DemoUiProbeBox(hang=True, reads={"test-results/.auth/a.json": _demo_session()})
+        box.entered = _aio.Event()
+        e2e: dict[str, Any] = {**default_e2e_state(), "status": "passed", "failed_tests": []}
+        if boot == "development":
+            work = _signed_out_probe(box, _DEMO_TID, {"run_id": "r1"}, e2e, port=3000, routes=["/", "/notes"],
+                                     launch=SimpleNamespace(routes=["/"], api_routes=[]), anonymous=["/"], idp_overrides={})
+        else:
+            e2e["prod_boot"] = {"status": "booted", "tiers": [{"path": ".", "port": 3000, "boot": "development", "log": "l"}]}
+            work = _production_scans(
+                box, _DEMO_TID, {"run_id": "r1", "design": None}, e2e, launch=SimpleNamespace(routes=["/"], api_routes=[]),
+                routes=["/"], rules=[], anonymous=[], idp_overrides={}, personas=[_DEMO_PERSONA], config_dir="", runner="global",
+                saved={"test-results/.auth/a.json"}, app_env=SimpleNamespace(secrets=set()), sess_row=None)
+        task = _aio.ensure_future(work)
+        await box.entered.wait()
+        task.cancel()
+        try:
+            await task
+        except _aio.CancelledError:
+            return True
+        return False
+
+    import sys
+
+    with patch.object(sys.modules[__name__], "tech_stack_has_ui_framework", lambda _s: True):
+        try:
+            assert _aio.run(cancelled("development")) and _aio.run(cancelled("production")), "CancelledError must propagate"
+        finally:
+            redaction.forget_secrets(_DEMO_TID)
+
+
+def _demo_zap_routing() -> None:
+    """ZAP's alerts on the route after a lap: a Medium blocks and goes to the fixer (never in YOLO), from a
+    partial scan too; Lows get a fix lap only while the run's Low laps last (never in YOLO, never the last
+    attempt) and never escalate; the fix lap counts them."""
+    import inspect
+
+    alert = {"rule_id": "10038", "name": "CSP header not set", "risk": "Medium", "confidence": "Medium", "cwe": "CWE-693",
+             "solution": "Set a CSP header.", "instances": [{"method": "GET", "url": "http://localhost:3100/", "path": "/",
+                                                             "param": "", "attack": "", "evidence": ""}]}
+    z = {**(app_scan.not_measured("zap", "") or {}), "status": "complete", "passes": ["anonymous", "signed-in"], "alerts": [alert]}
+    e2e = {**default_e2e_state(), "zap": z, "failed_tests": [], "attempt": 0}
+    route = make_e2e_route_after_run()
+    assert route({"e2e": e2e, "code_gen_mode": "mission-critical"}) == "fix" and route({"e2e": e2e, "code_gen_mode": "yolo"}) == "pass"
+    partial = {**e2e, "zap": {**z, "status": "incomplete", "passes": ["anonymous"]}}
+    assert route({"e2e": partial, "code_gen_mode": "mission-critical"}) == "fix" and zap_report.blocking(partial["zap"]) == [], "a partial scan's Medium is fixed"
+    low = {**z, "alerts": [{**alert, "risk": "Low"}]}
+    lows = {**e2e, "zap": low, "zap_low_fix_laps": 0}
+    with patch.object(workflow_config, "AIDW_ZAP_LOW_FIX_LAPS", 1):
+        assert route({"e2e": lows, "code_gen_mode": "mission-critical"}) == "fix", "a Low gets its fix lap"
+        assert _zap_fix_alerts(lows, lows_allowed=True) == (low["alerts"], True), "the fixer is sent the Low"
+        assert _zap_fix_alerts(lows, lows_allowed=False) == ([], False), "never in YOLO, even on a failing-test lap"
+        assert route({"e2e": {**lows, "zap_low_fix_laps": 1}, "code_gen_mode": "mission-critical"}) == "pass", "laps used"
+        last = {**lows, "attempt": workflow_config.E2E_MAX_FIX_CYCLES - 1}
+        assert route({"e2e": last, "code_gen_mode": "mission-critical"}) == "pass", "no Low lap on the last attempt"
+        assert route({"e2e": lows, "code_gen_mode": "yolo"}) == "pass", "YOLO never fixes Lows"
+        spent = {**lows, "attempt": workflow_config.E2E_MAX_FIX_CYCLES}
+        assert route({"e2e": spent, "code_gen_mode": "mission-critical"}) == "pass", "only Lows left: never escalate"
+        failing = {**spent, "failed_tests": [{"title": "t", "error": "e"}]}
+        assert route({"e2e": failing, "code_gen_mode": "mission-critical"}) == "escalate", "a real failure still escalates"
+    with patch.object(workflow_config, "AIDW_ZAP_LOW_FIX_LAPS", 0):
+        assert route({"e2e": lows, "code_gen_mode": "mission-critical"}) == "pass", "0 turns Low fixing off"
+    fix_src = inspect.getsource(e2e_fix_node)
+    assert "_zap_fix_alerts(e2e, lows_allowed=lows_allowed)" in fix_src and 'e2e["zap_low_fix_laps"]' in fix_src, "the Low lap is counted"
+    assert "lows_allowed = _auth_violation_blocks(state)" in fix_src, "YOLO fix laps never send Lows"
+    assert default_e2e_state()["zap_low_fix_laps"] == 0 and default_e2e_state()["prod_routes"] is None
+
+
 def _demo_ui_probe() -> None:
-    """The runtime UI probe: which routes block, the input it gets, its status rules, and that blocking
-    findings reach the fix loop while a probe that measured nothing never does."""
+    """The runtime UI probe: which routes block, the design input, the entry's text, and -- through
+    _production_scans and appscan's own scan -- that blocking findings reach the fix loop while a probe that
+    measured nothing never does."""
     _demo_ui_probe_scope()
-    _demo_ui_probe_status(_demo_ui_probe_input())
+    _demo_ui_probe_error_text()
     _demo_ui_probe_design()
     _demo_ui_probe_whole_step()
     _demo_ui_probe_run_scopes()
@@ -6756,256 +6421,24 @@ def _demo_ui_probe() -> None:
     _demo_ui_probe_static_gaps()
     _demo_ui_probe_limits()
     _demo_ui_probe_not_measured()
-    _demo_ui_probe_lighthouse()
     _demo_ui_probe_ownership()
+    _demo_lighthouse_failures()
     print("e2e_nodes ui-probe self-check: ok")
 
 
-class _ProdRoutesRec:
-    """Records every exec of the production route check and plays its answers per tier and path."""
-
-    TOKEN = "ROUTES-TOKEN-xyz"
-
-    def __init__(self) -> None:
-        """Starts with no calls and no headers, and the canned answers."""
-        self.calls: list[dict[str, Any]] = []
-        self.headers: dict[str, str] = {}
-        # Per tier and path: what the production boot answers (signed in).
-        self.answers = self._answers()
-
-    @staticmethod
-    def _answers() -> dict[int, dict[str, str]]:
-        """Port -> route -> status and final URL the production apps answer."""
-        return {
-            3100: {"/": "200 http://127.0.0.1:3100/", "/notes": "200 http://127.0.0.1:3100/notes",
-                   "/api/notes": "405 http://127.0.0.1:3100/api/notes", "/admin": "404 http://127.0.0.1:3100/admin",
-                   "/api/notes/1": "404 http://127.0.0.1:3100/api/notes/1", "/notes/1": "404 http://127.0.0.1:3100/notes/1",
-                   "/notes/abc": "500 http://127.0.0.1:3100/notes/abc"},
-            3101: {"/": "404 http://127.0.0.1:3101/", "/notes": "404 http://127.0.0.1:3101/notes",
-                   "/api/notes": "200 http://127.0.0.1:3101/api/notes?x=secret", "/admin": "404 http://127.0.0.1:3101/admin",
-                   "/api/notes/1": "404 http://127.0.0.1:3101/api/notes/1", "/notes/1": "404 http://127.0.0.1:3101/notes/1",
-                   "/notes/abc": "404 http://127.0.0.1:3101/notes/abc"},
-        }
-
-    async def exec_in_sandbox(self, _tid: str, command: str, *, runs_as: str | None = None,
-                              stdin: Any = None, **kw: Any) -> Any:
-        """Records each production-route probe and answers it from the canned table."""
-        from .gates import prod_routes
-        from .sandbox.provider import ExecResult, sandbox_command
-
-        sandbox_command(command, runs_as=runs_as)  # past R2's platform refusals
-        self.calls.append({"command": command, "runs_as": runs_as, "stdin": stdin})
-        if "python3 -I -c" in command:  # fake_idp.mint_secret
-            return ExecResult(0, "MINT-SECRET", "")
-        if "aidw/mint" in command:
-            return ExecResult(0, json.dumps({"token": self.TOKEN}), "")
-        if "cat > " in command:
-            self.headers[shlex.split(command.rsplit("cat > ", 1)[1])[0]] = (stdin or b"").decode()
-            return ExecResult(0, "", "")
-        if "curl -q" in command and stdin:
-            lines = [prod_routes._SENTINEL]  # noqa: SLF001
-            for row in stdin.decode().splitlines():
-                url = row.split(" ", 1)[1]
-                parts = urllib.parse.urlsplit(url)
-                lines.append(self.answers[parts.port][parts.path])
-            return ExecResult(0, "\n".join(lines) + "\n", "")
-        return ExecResult(0, "", "")
-
-
-def _demo_prod_routes_seeds() -> list[dict[str, str]]:
-    """The production boot's known routes: each once, its strongest source first, the auth plumbing never."""
-    seeds = _seed_rows(
-        launch_routes=["/", "/notes"], api_routes=["POST /api/notes", "/api/notes/{id}"],
-        spec_routes=["/notes", "/notes/abc", "/signin"],
-        rules=[{"route": "/admin"}, {"route": "/notes/{}"}, {"route": "/api/auth/*"}],
-    )
-    assert seeds == [
-        {"path": "/", "source": "launch"}, {"path": "/notes", "source": "launch"},
-        {"path": "/api/notes", "source": "api"}, {"path": "/admin", "source": "rule"},
-        {"path": "/api/notes/1", "source": "param"}, {"path": "/notes/1", "source": "param"},
-        {"path": "/notes/abc", "source": "spec"},
-    ], seeds
-    # Final review C2/M3: a concrete id in ANY route (the launch prompt asks for `/api/orders/1`) is a
-    # sample, and a rule for a non-GET method is not a GET-able must-exist route.
-    assert _seed_rows(launch_routes=["/api/orders/1"], api_routes=["DELETE /api/orders/2"], spec_routes=[],
-                      rules=[{"route": "/notes", "method": "POST"}, {"route": "/reports", "method": "*"},
-                             {"route": "/admin", "method": "GET"}]) == [
-        {"path": "/reports", "source": "rule"}, {"path": "/admin", "source": "rule"}, {"path": "/notes", "source": "rule_write"},
-        {"path": "/api/orders/1", "source": "param"}, {"path": "/api/orders/2", "source": "param"},
-    ], "a write-only plan rule is its own source (run 10 showed it labelled 'launch API route')"
-    return seeds
-
-
-def _demo_prod_routes_signed_in(tid: str, seeds: list[dict[str, str]]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """The route check over every booted tier, signed in through a platform-only header file: its
-    blocking verdicts are ONE failed_tests entry. Returns (e2e, targets)."""
-    import asyncio as _aio
-    from unittest.mock import AsyncMock
-
-    cookie_val, token = "sess-ROUTES-abc", _ProdRoutesRec.TOKEN
-    storage = json.dumps({"cookies": [{"name": "session", "value": cookie_val, "domain": "localhost", "path": "/"}]})
-    e2e = default_e2e_state()
-    e2e["prod_boot"] = {"status": "booted", "error": None, "log": "agent-work/e2e-prod-2.log", "failures_before": 0,
-                        "tiers": [{"path": "apps/api", "port": 3101, "boot": "production", "log": "agent-work/e2e-prod-1.log"},
-                                  {"path": "apps/web", "port": 3100, "boot": "production", "log": "agent-work/e2e-prod-2.log"}]}
-    e2e["app_candidates"] = [{"path": "apps/api", "likely_class": "api"}, {"path": "apps/web", "likely_class": "web"}]
-    e2e["storage_state"], e2e["idp_port"] = "apps/web/test-results/.auth/wide.json", 4000
-    personas = [{"name": "Wide", "roles": ["Admin", "Member"]}]
-    rec = _ProdRoutesRec()
-
-    async def logs(_p, _t, path, *_a):
-        """Stub log read: names the path."""
-        return f"LOG OF {path}"
-
-    with patch.object(repo_files, "read_repo_file", AsyncMock(return_value=storage)), \
-         patch(f"{__name__}._boot_log_tail", logs):
-        try:
-            targets, why = _aio.run(_prod_scan_targets(rec, tid, e2e, idp_overrides={"AzureAd__TenantId": "tid-1"},
-                                                      personas=personas))
-            assert why == "" and [(t["tier"], t["base_url"], t["credential"]["kind"]) for t in targets] == [
-                ("api", "http://127.0.0.1:3101", "bearer"), ("ui", "http://127.0.0.1:3100", "cookie")], targets
-            _aio.run(_check_prod_routes(rec, tid, {"run_id": "r1", "code_gen_mode": "yolo"}, e2e, targets=targets,
-                                        target_error=why, seeds=seeds, ca_bundle="/home/vscode/ca.pem"))
-        finally:
-            redaction.forget_secrets(tid)
-    pr = e2e["prod_routes"]
-    assert (pr["status"], pr["boot"], pr["run_id"], pr["probed"], pr["over_cap"]) == ("complete", "production", "r1", 14, 0), pr
-    verdict = {(r["tier"], r["path"]): r["verdict"] for r in pr["rows"]}
-    assert verdict[("ui", "/")] == "ok" and verdict[("api", "/")] == "not_found", verdict
-    assert verdict[("ui", "/admin")] == verdict[("api", "/admin")] == "missing", "a plan route 404ing on every tier"
-    assert verdict[("ui", "/notes/abc")] == "error", "a 5xx anywhere"
-    assert verdict[("ui", "/notes/1")] == "absent", "a sample id never blocks"
-    assert all(r["final"].split("?")[0] == r["final"] for r in pr["rows"]), "finals keep origin + path only"
-    assert not pr["passed"], pr
-    _demo_prod_routes_failure_entry(e2e)
-    _demo_prod_routes_header_files(rec, cookie_val, token)
-    return e2e, targets
-
-
-def _demo_prod_routes_failure_entry(e2e: dict[str, Any]) -> None:
-    """The route check's blocking verdicts are ONE failed_tests entry, even in YOLO, naming each blocking
-    route once with its tier and status and carrying each failing tier's log tail."""
-    # ONE failed_tests entry, even in YOLO (production-boot health is never advisory), naming each
-    # blocking route once with its tier and status, and carrying each failing tier's log tail.
-    (entry,) = [t for t in e2e["failed_tests"] if t["title"] == PROD_ROUTES_FAILED]
-    assert e2e["status"] == "failed", e2e["status"]
-    assert "/admin" in entry["error"] and "404 on every tier" in entry["error"] and entry["error"].count("/admin") == 1, entry
-    assert "/notes/abc" in entry["error"] and "500" in entry["error"], entry
-    assert "LOG OF agent-work/e2e-prod-2.log" in entry["error"], entry
-
-
-def _demo_prod_routes_header_files(rec: _ProdRoutesRec, cookie_val: str, token: str) -> None:
-    """The route check signs in through header files in a platform-only dir, never on a command line, and
-    removes them."""
-    # Signed in through header files in a platform-only dir, never on a command line; then removed.
-    curls = [c for c in rec.calls if "aidw-probe-batch" in c["command"]]
-    assert len(curls) == 2 and all(c["runs_as"] == "platform" for c in curls), curls
-    assert all("-H @/home/vscode/aidw/routes/r1-0/" in c["command"] for c in curls), curls
-    assert any(v.startswith("Cookie: session=") for v in rec.headers.values()), rec.headers
-    assert any(v.startswith("Authorization: Bearer ") for v in rec.headers.values()), rec.headers
-    assert not any(cookie_val in c["command"] or token in c["command"] for c in rec.calls), "no credential in argv"
-    assert any(c["command"].startswith("rm -rf /home/vscode/aidw/routes/r1-0") for c in rec.calls), "header dir removed"
-
-
-def _demo_prod_routes_limits(tid: str, seeds: list[dict[str, str]], e2e: dict[str, Any], targets: list[dict[str, Any]]) -> None:
-    """Over the cap: counted, never probed. A tier that booted for development is not checked, so a plan
-    route 404ing on every CHECKED tier is absent, never a blocker."""
-    import asyncio as _aio
-
-    _Rec = _ProdRoutesRec
-    e2e_cap = default_e2e_state()
-    e2e_cap["prod_boot"] = e2e["prod_boot"]
-    with patch.object(workflow_config, "AIDW_PROD_ROUTE_CHECK_MAX_PROBES", 3):
-        _aio.run(_check_prod_routes(_Rec(), tid, {"run_id": "r1"}, e2e_cap,
-                                    targets=[{**t, "credential": None} for t in targets], target_error="", seeds=seeds, ca_bundle=None))
-    assert (e2e_cap["prod_routes"]["probed"], e2e_cap["prod_routes"]["over_cap"]) == (3, 11), e2e_cap["prod_routes"]
-    # Final review C1: a tier that booted for development (no production recipe) was not checked, so
-    # a plan route 404ing on every CHECKED tier is absent, never a blocker; the record names the tier.
-    e2e_dev = default_e2e_state()
-    e2e_dev["prod_boot"] = {**e2e["prod_boot"], "tiers": [
-        {"path": "apps/api", "port": 3101, "boot": "production", "log": "agent-work/e2e-prod-1.log"},
-        {"path": "apps/web", "port": 3100, "boot": "development", "log": "agent-work/e2e-prod-2.log"}]}
-    api_only = [{**t, "credential": None} for t in targets if t["tier"] == "api"]
-    _aio.run(_check_prod_routes(_Rec(), tid, {"run_id": "r1"}, e2e_dev, targets=api_only, target_error="",
-                                seeds=[{"path": "/admin", "source": "rule"}], ca_bundle=None))
-    dev_rows = e2e_dev["prod_routes"]["rows"]
-    assert [r["verdict"] for r in dev_rows] == ["absent"] and not e2e_dev["failed_tests"], (dev_rows, e2e_dev["failed_tests"])
-    assert e2e_dev["prod_routes"]["unchecked_tiers"] == ["apps/web"], e2e_dev["prod_routes"]
-    assert e2e["prod_routes"]["unchecked_tiers"] == [], "every tier booted for production"
-
-
-def _demo_prod_routes_could_not_run(tid: str, seeds: list[dict[str, str]], e2e: dict[str, Any], targets: list[dict[str, Any]]) -> None:
-    """A check that could not run (a header file that can't be written, no production boot, a platform
-    fault mid-check, a dead signed-out probe) is recorded as such: never a crash, never a fix item."""
-    import asyncio as _aio
-
-    from .sandbox.provider import ExecResult
-
-    _Rec = _ProdRoutesRec
-
-    # Final review M1: a credential header file that can't be written makes the check one that could
-    # not run -- never "every route answered nothing" to the fixer.
-    class _NoHeader(_Rec):
-        """Route recorder whose header file write fails."""
-        async def exec_in_sandbox(self, _tid, command, **kw):
-            """Fails the header write as a full disk; everything else as the base recorder."""
-            if "cat > " in command:
-                return ExecResult(1, "", "disk full")
-            return await super().exec_in_sandbox(_tid, command, **kw)
-    e2e_nh = default_e2e_state()
-    e2e_nh["prod_boot"] = e2e["prod_boot"]
-    _aio.run(_check_prod_routes(_NoHeader(), tid, {"run_id": "r1"}, e2e_nh, targets=targets, target_error="",
-                                seeds=seeds, ca_bundle=None))
-    assert e2e_nh["prod_routes"]["status"] == "failed" and not e2e_nh["failed_tests"], e2e_nh
-    # No production boot: nothing probed, the reason recorded, no failed_tests entry of its own.
-    e2e_none = default_e2e_state()
-    _aio.run(_check_prod_routes(_Rec(), tid, {"run_id": "r1"}, e2e_none, targets=[],
-                                target_error="no production boot to scan (failed)", seeds=seeds, ca_bundle=None))
-    assert e2e_none["prod_routes"]["status"] == "failed" and "no production boot" in e2e_none["prod_routes"]["reason"]
-    assert not e2e_none["failed_tests"], e2e_none["failed_tests"]
-    # A platform fault mid-check: recorded as a check that could not run, never a crash or a fix item.
-    class _Broken(_Rec):
-        """Route recorder whose curl fails."""
-        async def exec_in_sandbox(self, _tid, command, **kw):
-            """Fails curl; everything else as the base recorder."""
-            if "curl -q" in command:
-                return ExecResult(1, "", "")
-            return await super().exec_in_sandbox(_tid, command, **kw)
-    e2e_bad = default_e2e_state()
-    _aio.run(_check_prod_routes(_Broken(), tid, {"run_id": "r1"}, e2e_bad,
-                                targets=[{**t, "credential": None} for t in targets], target_error="", seeds=seeds, ca_bundle=None))
-    assert e2e_bad["prod_routes"]["status"] == "failed" and not e2e_bad["failed_tests"], e2e_bad
-    # Final review I1: a platform fault in the signed-out probe (a docker exec timeout drops stdout,
-    # so probe_batch raises) is recorded as a probe that could not run -- criterion 7 not measured --
-    # never a crash of the e2e node and never an "authentication enforcement" fix item.
-    class _Dead:
-        """Stand-in provider whose every exec times out."""
-        async def exec_in_sandbox(self, *_a, **_kw):
-            """Answers every command with an exec timeout."""
-            return ExecResult(-1, "", "docker exec timed out")
-    e2e_ap = default_e2e_state()
-    probe = _aio.run(_signed_out_probe(_Dead(), tid, {"run_id": "r1"}, e2e_ap, ui_port=3000, routes=["/"], api_routes=[],
-                                       service_urls=[], anonymous_routes=[], idp_port=None, ca_bundle=None))
-    assert probe is None and e2e_ap["auth_check"]["probe_error"] and not e2e_ap["auth_check"]["passed"], e2e_ap["auth_check"]
-    assert e2e_ap["auth_check"]["run_id"] == "r1" and "could not run" in e2e_ap["auth_check"]["feedback"]
-    assert not e2e_ap["failed_tests"]
-
-
-def _demo_prod_routes() -> None:
-    """Plan 2026-11-02 rev 4 A: the production boot's known routes (each once, its strongest source
-    first; the auth plumbing never) and the production route check over every booted tier, signed in
-    through a platform-only header file -- its blocking verdicts are ONE failed_tests entry."""
-    import inspect
-
-    tid = "t-routes"
-    seeds = _demo_prod_routes_seeds()
-    e2e, targets = _demo_prod_routes_signed_in(tid, seeds)
-    _demo_prod_routes_limits(tid, seeds, e2e, targets)
-    _demo_prod_routes_could_not_run(tid, seeds, e2e, targets)
-    # Reset every attempt (never an earlier lap's) and in the default state.
-    assert default_e2e_state()["prod_routes"] is None
-    assert 'e2e["prod_routes"] = None' in inspect.getsource(_e2e_run_attempt)
-    print("e2e_nodes prod-routes self-check: ok")
+def _demo_app_scan() -> None:
+    """appscan Step 4 (4F): the two app_scan.run calls of a lap -- the development boot's signed-out probe and
+    the production boot's checks -- their documents, the records kept as appscan wrote them, the failed_tests
+    entries and routes they lead to, a scan that could not run, and cancellation."""
+    _demo_app_scan_development()
+    _demo_app_scan_production()
+    _demo_app_scan_pages()
+    _demo_app_scan_development_primary()
+    _demo_app_scan_blocking()
+    _demo_app_scan_not_measured()
+    _demo_app_scan_cancelled()
+    _demo_zap_routing()
+    print("e2e_nodes app-scan self-check: ok")
 
 
 def _demo_app_logs_masked() -> None:
@@ -7957,33 +7390,6 @@ def _demo_sign_in_rules() -> None:
     assert _signed_in_storage_state("", []) is None and _widest_persona([]) is None
 
 
-def _demo_lighthouse_command() -> None:
-    """The Lighthouse command and its route selection."""
-    # Lighthouse command choice: signed in (through the platform script, same browser session) vs
-    # plain CLI (no saved session) -- both feed the same JSON extractor either way.
-    _lh_report = f"{LIGHTHOUSE_REPORT_DIR}/aidw-lighthouse-1.json"
-    _lh_signed = _lighthouse_command("http://localhost:3000/orders", _lh_report,
-                                     "apps/web/test-results/.auth/bo.json", "https://localhost:9400")
-    assert "node /opt/aidw/playwright/aidw.lighthouse.mjs apps/web/test-results/.auth/bo.json https://localhost:9400 " in _lh_signed, _lh_signed
-    assert "NODE_PATH=" in _lh_signed and "--chrome-flags" not in _lh_signed, _lh_signed
-    _lh_plain = _lighthouse_command("http://localhost:3000/", _lh_report, None, "")
-    assert _lh_plain.startswith("timeout ") and " lighthouse " in _lh_plain and "--chrome-flags=" in _lh_plain, _lh_plain
-    assert "aidw.lighthouse.mjs" not in _lh_plain
-    for _c in (_lh_signed, _lh_plain):
-        assert "--only-categories=performance,accessibility" in _c and "--output=json" in _c, _c
-
-    # M4: _lighthouse_routes' three regimes, pure and pinned here (extracted from the e2e call site).
-    _lh_all_routes = ["/", "/orders", "/signin", "/logout", "/api/auth-config"]
-    _lh_anon = ["/"]
-    assert _lighthouse_routes(_lh_all_routes, _lh_anon, "test-results/.auth/bo.json", "https://localhost:9400") == [
-        "/", "/orders",
-    ], "signed in: every screen minus the platform's own auth plumbing, including a sign-out path"
-    assert _lighthouse_routes(_lh_all_routes, _lh_anon, None, "https://localhost:9400") == [
-        "/",
-    ], "IdP up, no saved session: only the declared-anonymous routes"
-    assert _lighthouse_routes(_lh_all_routes, _lh_anon, None, "") == _lh_all_routes, "no IdP: every route"
-
-
 def _demo_run_node_cleanup() -> None:
     """e2e_run_node's cleanup on a crash or a missing sandbox, and _finalize_run's order of effects."""
     import asyncio as _asyncio
@@ -8172,8 +7578,7 @@ def _demo() -> None:
     _demo_agent_boot()
     _demo_production_boot()
     _demo_ui_probe()
-    _demo_zap_scan()
-    _demo_prod_routes()
+    _demo_app_scan()
     _demo_app_logs_masked()
     _demo_idp_stop()
     _demo_build_output_and_launch_prompt()
@@ -8186,7 +7591,6 @@ def _demo() -> None:
     _demo_diff_and_suite_command()
     _demo_sign_in_rules()
     _demo_per_persona_audits()
-    _demo_lighthouse_command()
     _demo_run_node_cleanup()
     _demo_failure_record()
     print("e2e_nodes self-check: ok")

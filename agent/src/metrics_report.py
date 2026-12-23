@@ -26,9 +26,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-from jinja2 import FileSystemLoader
+from jinja2 import FileSystemLoader, PackageLoader
 
 from . import config
+# App Health's security-check evidence blocks and its DAST template are appscan's (ratifyr/images, MIT).
+from appscan import evidence
 from ratifyr_report.redaction import redact_text
 from ratifyr_report.report_text import clean_text, clip, clip_middle
 # The page is ratifyr-report's (ratifyr/images, MIT; codescan's and appscan's reports use it too): the display
@@ -39,9 +41,9 @@ from codescan import report as codescan_report
 from codescan.scores import ISSUE_CHARS, TOP_ISSUES
 from codescan.report import code_health_issues as _code_health_issues, scan_policy_block
 from ratifyr_report import page
-from ratifyr_report.page import CONTEXT_MAX, EVIDENCE_CELL_CHARS, EVIDENCE_NOTE_CHARS, LABEL_CHARS
+from ratifyr_report.page import CONTEXT_MAX
 from ratifyr_report.page import capped as _capped, count as _count
-from ratifyr_report.page import display_code as _code, display_plain as _plain, display_text as _text, evidence as _evidence
+from ratifyr_report.page import display_code as _code, display_plain as _plain, display_text as _text
 
 logger = logging.getLogger(__name__)
 
@@ -64,20 +66,9 @@ DEP_CHARS = 60
 RISKS_MAX = 3
 RISK_CHARS = 160
 CRITERION_LABEL_CHARS = 48
-# App Health's DAST detail (P5 display): the open and filtered alert lists and the found-but-fixed
-# titles, each capped like every other list so the size bound in _demo holds. Code constants, not
-# settings: the report's shape is a product decision (spec 3.1).
-DAST_ALERTS_MAX = 20  # per open/filtered list; the rest are "+N more"
-DAST_RESOLVED_MAX = 10
-DAST_NAME_CHARS = 60
-DAST_LOCATION_CHARS = 80  # method + decoded path
-DAST_RESOLVED_CHARS = 100
-# The security-check evidence blocks under App Health (plan 2026-11-02 rev 4 C): the signed-out route
-# probe, the production route check and the DAST scan, each with a one-line summary shown collapsed.
-# Code constants like the DAST caps; the rows also give way first in _fit, and every row stays in
-# report.json's raw App Health.
-SECURITY_SUMMARY_CHARS = 320  # a block's summary: its criterion's own detail (criterion 7's runs ~230)
-DAST_UNSEEN_MAX = 20
+# App Health's security-check evidence blocks (plan 2026-11-02 rev 4 C: the signed-out route probe, the
+# production route check, the runtime UI probe and the DAST scan) and their caps are appscan.evidence's; their rows
+# also give way first in _fit, and every row stays in report.json's raw App Health.
 CONFIG_NAMES_MAX = 5  # per configuration list: fill in, set secrets, proposed values (new settings are uncapped, I6)
 CONFIG_NAME_CHARS = 48
 CONFIG_VALUE_CHARS = 60
@@ -301,222 +292,6 @@ def _app_health_issues(criteria: list | None) -> dict:
     return {"items": [{"text": "", "code": t} for t in unique[:TOP_ISSUES]], "more": max(0, len(unique) - TOP_ISSUES)}
 
 
-def _dast_detail_view(dast: dict | None) -> dict | None:
-    """App Health's DAST detail as displayed (report_scores.dast_detail): every string cleaned and
-    clipped, each list capped with a "+N more" tail. The alert text is already masked upstream; this
-    is hygiene and size only. None when there is no detail (the template then omits the expander)."""
-    if not dast:
-        return None
-
-    def alerts(items: list | None) -> dict:
-        """The DAST alerts as displayed: risk, name and method-plus-path, each clipped, the count, capped with a
-        +N more tail."""
-        items = items or []
-        shown = [
-            {
-                "risk": _text(r.get("risk"), LABEL_CHARS),
-                "name": _text(r.get("name"), DAST_NAME_CHARS),
-                "location": _code(f"{r.get('method', '')} {r.get('path', '')}".strip(), DAST_LOCATION_CHARS),
-                "count": _count(r.get("count")) or 1,
-            }
-            for r in items[:DAST_ALERTS_MAX]
-        ]
-        return {"items": shown, "more": max(len(items) - DAST_ALERTS_MAX, 0)}
-
-    resolved = dast.get("resolved") or []
-    return {
-        "open": alerts(dast.get("open")),
-        "filtered": alerts(dast.get("filtered")),
-        "resolved": {
-            "items": [_text(t, DAST_RESOLVED_CHARS) for t in resolved[:DAST_RESOLVED_MAX]],
-            "more": max(len(resolved) - DAST_RESOLVED_MAX, 0),
-        },
-    }
-
-
-# Display copy for the evidence blocks' verdicts and route sources (server-side, like every label).
-_PROBE_VERDICTS = {
-    "protected": "protected (sign-in required)", "anonymous_ok": "public, as allowed",
-    "violation": "VIOLATION: answered signed out", "error": "ERROR: failed before auth",
-    "inconclusive": "inconclusive (404/405: no proof either way)", "not_applicable": "n/a (SPA shell page)",
-}
-_ROUTE_VERDICTS = {"ok": "ok", "not_found": "not found on this tier (not blocking)", "error": "BROKEN",
-                   "missing": "MISSING on every tier", "absent": "not found on any tier (not blocking)"}
-_UI_PROBE_VERDICTS = {"passed": "pass", "failed": "FAIL", "not_measured": "not measured (no route scanned)"}
-_ROUTE_SOURCES = {"launch": "launch report", "api": "launch API route", "rule": "plan access rule",
-                  "rule_write": "plan access rule (non-GET)", "param": "sample id", "spec": "test suite"}
-
-
-def _evidence_note(text: str) -> str:
-    """An evidence note cleaned and clipped to its budget."""
-    return _text(text, EVIDENCE_NOTE_CHARS)
-
-
-def _evidence_cell(value: object) -> str:
-    """An evidence table cell as code, middle-clipped to its budget."""
-    return _code(value, EVIDENCE_CELL_CHARS)
-
-
-def _evidence_status(value: object) -> str:
-    """A count of answers as displayed: no answer for 0, ? when unknown."""
-    n = _count(value)
-    return "no answer" if n == 0 else (str(n) if n is not None else "?")
-
-
-def _route_probe_evidence(app_health: dict, summary_text: str) -> dict:
-    """_security_blocks' route access probe block (criterion 7's detail as its summary)."""
-    probe = app_health.get("route_probe") or {}
-    probe_notes: list[str] = []
-    if probe:
-        over = _count(probe.get("dropped_over_cap")) or 0
-        probe_notes.append(_evidence_note(f"{_count(probe.get('probed')) or 0} request(s) sent signed out"
-                                + (f"; {over} more over the probe cap (AIDW_AUTH_GATE_MAX_PROBES), not sent" if over else "")))
-        if probe.get("spa_shell"):
-            probe_notes.append(_evidence_note("SPA shell: the UI answers 200 for every path, so its API routes carry the verdict"))
-        if probe.get("anonymous_routes"):
-            probe_notes.append(_evidence_note("Public by design (anonymous allowlist): " + ", ".join(map(str, probe["anonymous_routes"]))))
-        probe_notes.append(_evidence_note("Sign-in plumbing paths are not probed"))
-    route_probe = _evidence(
-        "Route access probe (signed out, development boot)", summary_text, probe_notes,
-        ["Route", "Method", "URL", "Status", "Result", "Ended at"], [0, 2, 5],
-        [[_evidence_cell(r.get("route")), _text(r.get("method"), LABEL_CHARS), _evidence_cell(r.get("url")), _evidence_status(r.get("status")),
-          _PROBE_VERDICTS.get(str(r.get("verdict")), _text(r.get("verdict"), LABEL_CHARS)), _evidence_cell(r.get("final"))]
-         for r in probe.get("rows") or []],
-    )
-    return route_probe
-
-
-def _prod_routes_summary(check: dict | None, tiers: int) -> tuple[str, list[str]]:
-    """The production route check block's summary and notes: not run (and why), or what its requests
-    on `tiers` tier(s) found."""
-    check_notes: list[str] = []
-    if not check:
-        return "not run in this lap", check_notes
-    if check.get("status") != "complete":
-        return f"not run: {check.get('reason') or 'no reason recorded'}", check_notes
-    counts = check.get("counts") or {}
-    broken = (_count(counts.get("error")) or 0) + (_count(counts.get("missing")) or 0)
-    elsewhere = (_count(counts.get("not_found")) or 0) + (_count(counts.get("absent")) or 0)
-    check_summary = (f"{_count(check.get('probed')) or 0} request(s) on {tiers} tier(s): "
-                     f"{_count(counts.get('ok')) or 0} ok, {broken} broken"
-                     + (f", {elsewhere} not found (not blocking)" if elsewhere else ""))
-    check_notes.append(_evidence_note("Requested signed in as the widest test persona. A 5xx, no answer, a redirect loop, or a "
-                            "plan access-rule route answering 404 on every tier blocks the run"))
-    if check.get("unchecked_tiers"):
-        check_notes.append(_evidence_note("Not checked (no production build, booted for development): "
-                                + ", ".join(map(str, check["unchecked_tiers"]))))
-    if _count(check.get("over_cap")):
-        check_notes.append(_evidence_note(f"{check['over_cap']} more over the cap (AIDW_PROD_ROUTE_CHECK_MAX_PROBES), not sent"))
-    return check_summary, check_notes
-
-
-def _prod_routes_evidence(app_health: dict) -> dict:
-    """_security_blocks' production route check block."""
-    check = app_health.get("prod_routes")
-    rows = [r for r in (check or {}).get("rows") or [] if isinstance(r, dict)]
-    order = {origin: i for i, origin in enumerate(dict.fromkeys(str(r.get("origin")) for r in rows))}
-    rows.sort(key=lambda r: order[str(r.get("origin"))])  # grouped by tier, route order kept
-    check_summary, check_notes = _prod_routes_summary(check, len(order))
-    prod_routes = _evidence(
-        "Production route check (production boot)", _text(check_summary, SECURITY_SUMMARY_CHARS), check_notes,
-        ["Tier", "Origin", "Route", "Known from", "Status", "Result"], [1, 2],
-        [[_text(r.get("tier"), LABEL_CHARS), _evidence_cell(r.get("origin")), _evidence_cell(r.get("path")),
-          _ROUTE_SOURCES.get(str(r.get("source")), _text(r.get("source"), LABEL_CHARS)), _evidence_status(r.get("status")),
-          _ROUTE_VERDICTS.get(str(r.get("verdict")), _text(r.get("verdict"), LABEL_CHARS))] for r in rows],
-    )
-    return prod_routes
-
-
-def _ui_probe_notes(ui_run: dict) -> list[str]:
-    """The runtime UI probe block's notes: what it scanned, what it skipped over the cap, its screenshots,
-    its notices and the routes it could not scan."""
-    ui_notes: list[str] = []
-    ui_notes.append(_evidence_note(f"{_count(ui_run.get('routes_checked')) or 0} route(s) scanned: {_count(ui_run.get('blocking')) or 0} "
-                         f"blocking, {_count(ui_run.get('advisory')) or 0} advisory finding(s)"))
-    if _count(ui_run.get("over_cap")):
-        ui_notes.append(_evidence_note(f"{ui_run['over_cap']} more over the cap (AIDW_E2E_ROUTES_MAX), not scanned; routes this run touched go first"))
-    # The name alone: the Screenshots link is its folder, and redact_text takes a whole repo path
-    # for a secret-shaped run.
-    ui_notes += [_evidence_note(f"Screenshot of {s.get('route')} at {s.get('viewport')}: {str(s.get('path')).rsplit('/', 1)[-1]}")
-                 for s in ui_run.get("screenshots") or []]
-    # A brand asset that never arrived, or a linted-out DESIGN.md: its checks did not run, so the
-    # person reading a green probe must see it here. The Top risks list is capped and can drop it.
-    ui_notes += [_evidence_note(str(n)) for n in ui_run.get("notices") or []]
-    missed = ui_run.get("errors") or []
-    ui_notes += [_evidence_note(f"Not scanned: {e}") for e in missed[:CONTEXT_MAX]]
-    if len(missed) > CONTEXT_MAX:
-        ui_notes.append(_evidence_note(f"+{len(missed) - CONTEXT_MAX} more not scanned (every one is in report.json)"))
-    return ui_notes
-
-
-def _ui_probe_evidence(app_health: dict, summary_text: str) -> dict:
-    """_security_blocks' runtime UI probe block (criterion 14's detail as its summary)."""
-    ui_run = app_health.get("ui_probe") or {}
-    ui_notes = _ui_probe_notes(ui_run) if ui_run else []
-    ui_probe = _evidence(
-        "Runtime UI probe (responsive and brand, production boot)", summary_text, ui_notes,
-        ["Viewport", "Result", "Routes scanned", "Blocking", "Advisory"], [0],
-        [[_evidence_cell(v.get("viewport")), _UI_PROBE_VERDICTS.get(str(v.get("status")), _text(v.get("status"), LABEL_CHARS)),
-          str(_count(v.get("measured")) or 0), str(_count(v.get("blocking")) or 0), str(_count(v.get("advisory")) or 0)]
-         for v in ui_run.get("viewports") or []],
-    )
-    return ui_probe
-
-
-def _dast_evidence(app_health: dict, summary_text: str) -> dict:
-    """_security_blocks' DAST block (criterion 13's detail as its summary)."""
-    zap = app_health.get("dast")
-    empty = {"items": [], "more": 0}
-    dast = _dast_detail_view(zap) or {"open": empty, "filtered": empty, "resolved": empty}
-    dast_notes: list[str] = []
-    unseen = empty
-    clean = False
-    if zap and "status" in zap:  # a judged App Health stored before these fields (final review M7) has none
-        reason = clean_text(zap.get("reason"))
-        dast_notes.append(_evidence_note(f"Status: {zap.get('status') or 'failed'}" + (f" ({reason})" if reason else "")))
-        dast_notes.append(_evidence_note("Passes finished: " + (", ".join(map(str, zap.get("passes") or [])) or "none")))
-        mapped = zap.get("mapped")
-        for target in (zap.get("targets") or [])[:CONTEXT_MAX]:
-            origin = str(target.get("origin"))
-            where = f"{origin} ({target.get('tier')})"
-            dast_notes.append(_evidence_note(f"{where}: {(mapped or {}).get(origin, 0)} URL(s) mapped" if mapped is not None
-                                   else f"{where}: mapped URLs not recorded (the site-tree export is missing)"))
-        seeds, missing = _count(zap.get("seed_count")), zap.get("unseen")
-        if seeds is None:
-            dast_notes.append(_evidence_note("Seeded routes and mapped URLs: not recorded (this scan predates coverage recording)"))
-        elif missing is None:
-            dast_notes.append(_evidence_note(f"Seeded routes: {seeds} (whether ZAP reached each is not recorded)"))
-        else:
-            dast_notes.append(_evidence_note(f"{seeds - len(missing)} of {seeds} seeded routes are in ZAP's site tree"))
-            unseen = _capped(missing, DAST_UNSEEN_MAX, EVIDENCE_CELL_CHARS, code=True)
-        clean = zap.get("status") == "complete" and not zap.get("open")
-    dast = {**dast, "title": "DAST scan (ZAP, production boot)", "summary": summary_text, "notes": dast_notes,
-            "unseen": unseen, "clean": clean}
-    return dast
-
-
-def _security_blocks(app_health: dict, criteria: list | None) -> dict:
-    """App Health's evidence blocks as displayed (plan 2026-11-02 rev 4 C), each rendered even when
-    everything passed -- that is the point: the reader sees every route the signed-out probe sent,
-    every route the production boot answered, each viewport the UI probe opened, and that ZAP ran and
-    what it reached. A block's summary is its criterion's own detail (7 for the probe, 13 for the scan,
-    14 for the UI probe), so the words match the criteria and a check that did not run says why. Every string cleaned and clipped,
-    each table capped with "+N more". The frontend paints these rows; nothing is decided there."""
-    by_id = {str(c.id): c for c in criteria or []}
-
-    def summary(cid: str) -> str:
-        """The evidence block's summary: its criterion's own detail, or not measured."""
-        c = by_id.get(cid)
-        return _text(c.detail if c is not None and clean_text(c.detail) else "not measured", SECURITY_SUMMARY_CHARS)
-
-    return {
-        "route_probe": _route_probe_evidence(app_health, summary("7")),
-        "prod_routes": _prod_routes_evidence(app_health),
-        "ui_probe": _ui_probe_evidence(app_health, summary("14")),
-        "dast": _dast_evidence(app_health, summary("13")),
-    }
-
-
 def prompt_view(report: dict) -> dict:
     """The report model as the metrics-exit draft prompt reads it: no uncapped long tail ("full"),
     and each security-check block cut to its title and summary -- its rows are evidence for a person,
@@ -560,7 +335,7 @@ def _category_view(key: str, category: dict | None, issues: dict, code_health: d
             {"label": "Settings digest", "value": clean_text(digests.get("settings"))[:DIGEST_CHARS]},
         ]
     # App Health's evidence blocks (dast, route_probe, prod_routes, ui_probe) are added by build_report
-    # (_security_blocks: they read the criteria); no other category has them.
+    # (appscan.evidence.security_blocks, summarised by the criteria); no other category has them.
     return codescan_report.category_view(key, category, issues, code_health, generated_at, extra_context=scanned_with)
 
 
@@ -684,7 +459,11 @@ def _report_categories(inputs: ReportInputs, section: dict, criteria: list | Non
         "framework": _category_view("framework", inputs.framework, {"items": [], "more": 0}) if full else None,
     }
     if categories["app_health"] is not None and inputs.app_health is not None:
-        categories["app_health"].update(_security_blocks(inputs.app_health, criteria))
+        # Each evidence block's summary is its criterion's own detail (7 the probe, 14 the UI probe, 13 the scan),
+        # so the words match the criteria and a check that did not run says why.
+        details = {str(c.id): c.detail for c in criteria or []}
+        summaries = {"route_probe": details.get("7"), "ui_probe": details.get("14"), "dast": details.get("13")}
+        categories["app_health"].update(evidence.security_blocks(inputs.app_health, summaries))
     if (policy_block := scan_policy_block(section, _POLICY_NOTE)) is not None:
         categories["code_health"]["scan_policy"] = policy_block
     return categories
@@ -862,8 +641,8 @@ def _full_part(
 @lru_cache(maxsize=1)
 def _template():
     """The report's Jinja template, built once, in ratifyr-report's page environment (autoescaped, strict about undefined
-    values, whitespace-trimmed): it includes codescan's category.html.j2 for each category."""
-    return page.environment(FileSystemLoader(str(_TEMPLATE_DIR))).get_template(_TEMPLATE_NAME)
+    values, whitespace-trimmed): it includes codescan's category.html.j2 and appscan's dast.html.j2 for each category."""
+    return page.environment(FileSystemLoader(str(_TEMPLATE_DIR)), PackageLoader("appscan", "templates")).get_template(_TEMPLATE_NAME)
 
 
 def render_html(report: dict) -> str:
@@ -1183,8 +962,8 @@ def _demo() -> None:
             assert "<summary><b>DAST scan (ZAP, production boot)</b>: " in dast_html and "<b>Open alerts</b>" in dast_html, "DAST block"
             assert "<th>Risk</th><th>Alert</th><th>Location</th><th>Count</th>" in dast_html, "alert table head"
             assert "<b>Found and fixed during this run</b>" in dast_html, "found-but-fixed list"
-            assert f"+{3996 - DAST_ALERTS_MAX} more" in dast_html, "open/filtered capped"
-            assert f"+{999 - DAST_RESOLVED_MAX} more" in dast_html, "resolved capped"
+            assert f"+{3996 - evidence.DAST_ALERTS_MAX} more" in dast_html, "open/filtered capped"
+            assert f"+{999 - evidence.DAST_RESOLVED_MAX} more" in dast_html, "resolved capped"
             # The light (code) report has no App Health, so no security block.
             assert "<summary><b>" not in html_of(_demo_inputs("x", 3, scope="code", app_health=None), "code")
 
@@ -1238,7 +1017,6 @@ def _demo() -> None:
         assert "Public by design (anonymous allowlist): /health" in out, out
         assert "<summary><b>Production route check (production boot)</b>: 2 request(s) on 1 tier(s): 1 ok, 1 broken" in out, out
         assert "BROKEN" in out and "test suite" in out, "route-check labels"
-        assert _ROUTE_SOURCES["rule_write"] == "plan access rule (non-GET)" and _ROUTE_SOURCES["api"] == "launch API route"
         assert "<summary><b>DAST scan (ZAP, production boot)</b>: High 0, Medium 0, Low 0, Info 0" in out, out
         assert "No alerts raised" in out and "Passes finished: anonymous, signed-in" in out, out
         # The UI probe's block: per-viewport verdicts, the counts, the failing screenshots, what went unscanned.
@@ -1478,12 +1256,14 @@ def _demo() -> None:
             assert dup["summary"] is None and "Not written: the metrics-exit model did not run" in render_html(dup)
 
             # --- n/a vs not measured, in rows, scores and criteria; a missing category still renders. ---
+            from appscan.rows import dast_row
+
             app = _demo_category("app_health", "App Health", 0, "v", 0)
             app["rows"] = [
                 {"key": "route_security", "label": "Route security", "value": "n/a", "score": None, "status": "not_applicable", "scored": True},
                 {"key": "a11y", "label": "Accessibility", "value": "no score", "score": None, "status": "not_measured", "scored": True},
                 # Display-only (P5): the scan's counts, never a subscore.
-                report_scores._dast_row({"status": "complete", "boot": "production", "alerts": [{"risk": "Medium"}], "filtered": [{}]}, True),  # noqa: SLF001
+                dast_row({"status": "complete", "boot": "production", "alerts": [{"risk": "Medium"}], "filtered": [{}]}, True),
                 {"key": "perf", "label": "Performance", "value": "44", "score": 44, "status": "measured", "scored": False},
             ]
             app.update(score=None, status="not_measured")

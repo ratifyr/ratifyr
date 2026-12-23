@@ -20,7 +20,7 @@ import re
 import shlex
 import time
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Generic, Protocol, TypeVar
+from typing import Any, Awaitable, Callable, Generic, Protocol, TypeVar
 
 from .. import config
 from ratifyr_report.redaction import forget_secrets
@@ -63,6 +63,16 @@ class ExecResult:
     def ok(self) -> bool:
         """Whether the command exited 0."""
         return self.returncode == 0
+
+
+@dataclass(frozen=True)
+class AppScanRun:
+    """One app scan's outcome (SandboxProvider.run_app_scan): appscan's result JSON, or None when the scan could
+    not start, finish or print one; its --progress events in order; and why there is no result ("" when there
+    is one -- a result whose checks failed or timed out still says so inside it)."""
+    result: dict[str, Any] | None
+    progress: tuple[dict[str, Any], ...]
+    error: str
 
 
 # A plain `cat <path>` on a genuinely absent file is the single most common, fully-expected
@@ -216,6 +226,17 @@ class SandboxProvider(abc.ABC):
         return await _traced_exec(
             self, session_id, command, runs_as=runs_as, timeout_seconds=timeout_seconds, stdin=stdin, detach=detach,
         )
+
+    async def run_app_scan(self, session_id: str, doc: dict[str, Any], *, deadline_seconds: int) -> AppScanRun:
+        """Runs appscan (`scan --input - --progress`) against the app running in session_id's sandbox, from a
+        container of its own that shares only the sandbox's network. `doc` is the input document; it carries
+        the credentials, so it travels on that container's stdin only, never in argv, env, a log or a file.
+        The container is removed however the call ends (cancel and timeout included), and terminate removes
+        any still running first. A scan that cannot start, finish or print a result comes back with
+        `result` None and the reason in `error` -- not measured, never a failed check. Raises RuntimeError for
+        an unknown session, and this default -- factory.DisabledSandboxProvider and azure_aci keep it -- for a
+        provider that has no app scan."""
+        raise RuntimeError("app scan: not supported by this sandbox provider")
 
     async def _exec_wrapped(
         self, session_id: str, wrapped: str, *, runs_as: str, timeout_seconds: float | None, stdin: bytes | None,

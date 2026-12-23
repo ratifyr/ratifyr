@@ -15,11 +15,13 @@ import json
 import logging
 import os
 import re
+import secrets
 import tarfile
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 from . import registry
 from .. import agent_sweep, run_activity
@@ -27,6 +29,7 @@ from .. import config as workflow_config
 from ratifyr_report.redaction import forget_secrets, mask_known, register_secrets, secrets_for
 from .provider import (
     PLATFORM_PATH,
+    AppScanRun,
     ExecResult,
     SandboxSession,
     TrackedSandboxProvider,
@@ -456,6 +459,82 @@ async def _inject_git_token(container_id: str, token: str) -> None:
         raise RuntimeError(f"docker cp of git token failed: {stderr}")
 
 
+# appscan's own USER (its Dockerfile): an image fact, not a tunable.
+_APP_SCAN_UID = "10001"
+# How much of an app scan's own stderr (its error lines, progress lines left out) an error keeps: an error
+# message's size, not a tunable -- appscan prints one line per error, so this only bounds a surprise.
+_APP_SCAN_ERROR_CHARS = 2000
+
+
+def _app_scan_args(name: str, session_id: str, container_id: str, pull: str, image: str) -> list[str]:
+    """The `docker run` argv of one app scan (LocalDockerProvider.run_app_scan): container `name`, labelled
+    with the session (terminate finds it by that), in the sandbox's network namespace and nothing else of it,
+    no capabilities and no privilege gain, a read-only root with a fresh /tmp, the resource settings (read
+    live) and appscan's own user; the input document comes on stdin (`-i`), never in argv."""
+    from .scan_box import APP_SCAN_LABEL  # scan_box imports this module
+
+    return [
+        "run", "--rm", "-i", "--name", name, "--label", f"{APP_SCAN_LABEL}={session_id}",
+        "--network", f"container:{container_id}", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--read-only", "--tmpfs", "/tmp", "--memory", f"{workflow_config.APP_SCAN_MEMORY_MB}m",
+        "--cpus", str(workflow_config.APP_SCAN_CPUS), "--pids-limit", str(workflow_config.APP_SCAN_PIDS_LIMIT),
+        "--shm-size", "1g", "--user", _APP_SCAN_UID, "--pull", pull, image, "scan", "--input", "-", "--progress",
+    ]
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    """`text` parsed as a JSON object, or None when it is not one. Pure."""
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _app_scan_outcome(returncode: int, stdout: str, stderr: str, image: str) -> AppScanRun:
+    """The AppScanRun of one app-scan container's exit code, stdout and (already masked) stderr. appscan's
+    result JSON whenever it exited 0, 1 (its own gate) or 2 (incomplete: a check failed or timed out) and
+    printed one; otherwise no result, and an error naming the exit and appscan's own error lines -- Docker's
+    failures (125: could not start, 137: killed, -1: our deadline) never carry one. Pure."""
+    progress: list[dict[str, Any]] = []
+    other: list[str] = []
+    for line in stderr.splitlines():
+        event = _json_object(line)
+        if event is not None and "event" in event:
+            progress.append(event)
+        elif line.strip():
+            other.append(line.strip())
+    result = _json_object(stdout) if returncode in (0, 1, 2) else None
+    if result is not None:
+        return AppScanRun(result, tuple(progress), "")
+    tail = "\n".join(other)[-_APP_SCAN_ERROR_CHARS:] or "no error output"
+    if returncode == 125:
+        return AppScanRun(None, tuple(progress), f"app scan: Docker could not start {image} (exit 125, twice): {tail}")
+    return AppScanRun(None, tuple(progress), f"app scan: exit {returncode} and no result: {tail}")
+
+
+async def _quietly_pull(image: str) -> None:
+    """Pulls a registry image that is not here yet, so its first use does not wait on the download. Best
+    effort: a failure is logged, never raised (the run that uses the image pulls it again)."""
+    from . import scan_data  # scan_data imports this module
+
+    try:
+        if not await scan_data._image_id(image, image_pull_policy(image)):
+            logger.warning("image %s is not here and could not be pulled; its first use pulls it again", image)
+    except Exception as exc:  # noqa: BLE001 -- see docstring
+        logger.warning("pre-pulling image %s failed; its first use pulls it again: %s", image, exc)
+
+
+async def _remove_app_scans(session_id: str) -> None:
+    """Removes every app-scan container labelled with the session, running or not: before its sandbox goes,
+    so no scan outlives the network namespace it shares (a Stop mid-scan included)."""
+    from .scan_box import APP_SCAN_LABEL  # scan_box imports this module
+
+    returncode, out, _ = await _run_docker("ps", "-aq", "--filter", f"label={APP_SCAN_LABEL}={session_id}")
+    if returncode == 0 and out.split():
+        await _run_docker("rm", "-f", *out.split())
+
+
 @dataclass
 class _RunningSandbox:
     """One running local sandbox: its container, host port, connection token, when it was last active, how
@@ -600,6 +679,8 @@ class LocalDockerProvider(TrackedSandboxProvider[_RunningSandbox]):
         # checks' tools, copied out of the same scan image (raises when that image is not here).
         await scan_data.prepare(scan_box.scan_image(), ref)
         quick_tools = await scan_box.quick_tools_args(scan_box.scan_image())
+        # The app scan's image, so the e2e stage's first scan does not wait on the download (never raises).
+        await _quietly_pull(scan_box.app_scan_image())
         functions_app = ""
         async with self._lock:
             container_name = f"{_CONTAINER_NAME_PREFIX}{session_id}"
@@ -811,13 +892,14 @@ class LocalDockerProvider(TrackedSandboxProvider[_RunningSandbox]):
         return _RunningSandbox(container_id, 0, "")
 
     async def terminate(self, session_id: str) -> None:
-        """Forgets the session (here and in the shared registry) and stops its container, falling back to
-        rm -f; logs an error when the container is still there or docker does not answer. The workspace
-        volume is kept."""
+        """Forgets the session (here and in the shared registry), removes its app scans and stops its
+        container, falling back to rm -f; logs an error when the container is still there or docker does not
+        answer. The workspace volume is kept."""
         sandbox = await self._forget(session_id)
         if sandbox is None:
             return
         logger.info("Terminating sandbox session_id=%s container=%s", session_id, sandbox.container_id[:12])
+        await _remove_app_scans(session_id)
         # Checked (R2): a failed stop -- _run_docker's own timeout included (-1) -- falls back to
         # rm -f. Then inspect: rc 0 means the container is still there, rc < 0 that docker did not
         # answer -- both an error. Any other rc means it's gone (--rm removed it).
@@ -836,9 +918,10 @@ class LocalDockerProvider(TrackedSandboxProvider[_RunningSandbox]):
         # Explicit close is the one signal that means "discard my state"; idle reaps keep it. The
         # session is over, so its registered secrets go too (R12) -- LAST, once the container is
         # gone: a cancelled run's final event, flushed while it stops, is still masked.
-        """Removes the session's container and its workspace volume (retrying while the volume is still in
-        use), then forgets its registered secrets; the explicit end of a session."""
+        """Removes the session's app scans, its container and its workspace volume (retrying while the volume
+        is still in use), then forgets its registered secrets; the explicit end of a session."""
         try:
+            await _remove_app_scans(session_id)
             # terminate()'s `docker stop` hands removal to --rm's async autoremove, so force-remove
             # the container first and retry briefly -- a volume rm racing the autoremove fails with
             # "volume is in use" and used to leave the volume behind.
@@ -860,17 +943,7 @@ class LocalDockerProvider(TrackedSandboxProvider[_RunningSandbox]):
         holding an agent slot for agent execs and counting the exec in flight so the reaper waits; an
         app boot first gets Core Tools if the project became a Functions app. Raises RuntimeError for
         an unknown session."""
-        async with self._lock:
-            sandbox = self._sandboxes.get(session_id)
-            if sandbox is not None:
-                # Every exec is activity, for its whole run: the reaper skips a sandbox with one in
-                # flight, and the clock restarts when it ends.
-                sandbox.last_active = time.monotonic()
-                sandbox.execs_in_flight += 1
-        if sandbox is None:
-            raise RuntimeError(f"no active sandbox for session_id={session_id!r}")
-
-        try:
+        async with self._in_flight(session_id) as sandbox:
             if runs_as == "agent:app":  # an app boot or build: Core Tools first if it became a Functions app
                 await self._ensure_functions_tools(sandbox)
             # /bin/sh, never a bare `sh`: docker exec looks a bare name up on the image's ENV PATH,
@@ -885,12 +958,58 @@ class LocalDockerProvider(TrackedSandboxProvider[_RunningSandbox]):
                     input_bytes=stdin,
                     timeout_seconds=timeout_seconds,
                 )
+        return ExecResult(returncode=returncode, stdout=stdout, stderr=stderr)
+
+    @asynccontextmanager
+    async def _in_flight(self, session_id: str) -> AsyncIterator[_RunningSandbox]:
+        """The session's sandbox, counted in flight while the block runs: every exec and app scan is
+        activity for its whole run -- the reaper skips a sandbox with one in flight, and the clock restarts
+        when it ends. Raises RuntimeError for an unknown session."""
+        async with self._lock:
+            sandbox = self._sandboxes.get(session_id)
+            if sandbox is not None:
+                sandbox.last_active = time.monotonic()
+                sandbox.execs_in_flight += 1
+        if sandbox is None:
+            raise RuntimeError(f"no active sandbox for session_id={session_id!r}")
+        try:
+            yield sandbox
         finally:
             # No await between these two (and no lock needed): the reaper never sees the count
             # drop without the fresh clock. A cancelled exec counts down too.
             sandbox.execs_in_flight -= 1
             sandbox.last_active = time.monotonic()
-        return ExecResult(returncode=returncode, stdout=stdout, stderr=stderr)
+
+    async def run_app_scan(self, session_id: str, doc: dict[str, Any], *, deadline_seconds: int) -> AppScanRun:
+        """SandboxProvider.run_app_scan on local Docker: one `docker run` of the app-scan image
+        (_app_scan_args) in the sandbox's network namespace, the input document on its stdin, stdout (the
+        result) and stderr (progress) read together, bounded by deadline_seconds plus the long docker
+        timeout. Exit 125 (Docker could not start it, a failed pull) is retried once. The container is
+        removed (shielded) after every attempt, so a cancel or timeout -- which only kills the docker client
+        -- leaves nothing running. stderr is masked before anything reads it; stdin is never logged."""
+        from . import scan_box  # scan_box imports this module
+
+        image = scan_box.app_scan_image()
+        async with self._in_flight(session_id) as sandbox:
+            try:
+                pull = image_pull_policy(image)
+            except ValueError as exc:
+                return AppScanRun(None, (), f"app scan: {exc}")
+            name = f"aidw-appscan-{secrets.token_hex(6)}"
+            argv = _app_scan_args(name, session_id, sandbox.container_id, pull, image)
+            payload = json.dumps(doc).encode()
+            timeout = deadline_seconds + workflow_config.SANDBOX_DOCKER_LONG_TIMEOUT_SECONDS
+            for _attempt in range(2):
+                try:
+                    returncode, out, err = await _run_docker(*argv, input_bytes=payload, timeout_seconds=timeout)
+                finally:
+                    await asyncio.shield(_run_docker("rm", "-f", name))
+                if returncode != 125:
+                    break
+        run = _app_scan_outcome(returncode, out, mask_known(err, secrets_for(session_id)), image)
+        if run.error:
+            logger.warning("app scan session_id=%s: %s", session_id, run.error)
+        return run
 
     async def is_session_alive(self, session_id: str) -> bool:
         """Whether this session's container is ACTUALLY running right now -- `docker inspect`
@@ -1252,7 +1371,9 @@ def _demo_reaper(module: Any, patch: Any, AsyncMock: Any) -> None:
             patch.object(run_activity, "driven_elsewhere", lambda sid: sid == "owned"), \
             patch.object(module, "_run_docker", AsyncMock(return_value=(0, "", ""))) as run_docker:
         asyncio.run(_reap_once())
-    assert "idle" not in reaper._sandboxes and [c.args for c in run_docker.call_args_list] == [("stop", "cid-idle")]
+    # The reaper goes through terminate: the session's app scans are looked up (none here) before the stop.
+    assert "idle" not in reaper._sandboxes and [c.args for c in run_docker.call_args_list] == [
+        ("ps", "-aq", "--filter", "label=org.ratifyr.app-scan=idle"), ("stop", "cid-idle")], run_docker.call_args_list
     assert time.monotonic() - reaper._sandboxes["owned"].last_active < 60, "an owned sandbox's clock is refreshed"
 
     # A slow exec in flight (a locked build waiting, then building, past the idle window) is never
@@ -1264,7 +1385,10 @@ def _demo_reaper(module: Any, patch: Any, AsyncMock: Any) -> None:
     stopped: list[tuple[str, ...]] = []
 
     async def _slow_docker(*args: str, **_kw: object) -> tuple[int, str, str]:
-        """_run_docker stand-in whose exec waits until released; any other call is recorded as a stop."""
+        """_run_docker stand-in whose exec waits until released; no app scans are running; any other call is
+        recorded as a stop."""
+        if args[0] == "ps":
+            return 0, "", ""
         if args[0] == "exec":
             await release.wait()
         else:
@@ -1300,14 +1424,18 @@ def _demo_terminate(module: Any, patch: Any) -> None:
     # or an inspect docker never answers, logs one ERROR naming it -- gone means --rm removed it.
     """Self-check of terminate: the registry entry is gone before docker stop, a failed stop falls back to
     rm -f, and a container still there (or no answer from docker) logs one error."""
-    def _terminate(stop_rc: int, rm_rc: int = 1, inspect_rc: int = 1) -> tuple[list[tuple[str, ...]], list[str]]:
-        """Terminates a test session with the given docker stop, rm and inspect exit codes; returns the
-        docker calls and the error logs."""
+    def _terminate(
+        stop_rc: int, rm_rc: int = 1, inspect_rc: int = 1, scans: str = "",
+    ) -> tuple[list[tuple[str, ...]], list[str]]:
+        """Terminates a test session with the given docker stop, rm and inspect exit codes and app-scan
+        containers (`docker ps` output, not recorded); returns the docker calls and the error logs."""
         seen: list[tuple[str, ...]] = []
 
         async def _run(*args: str, **_kw: object) -> tuple[int, str, str]:
-            """_run_docker stand-in answering stop, rm and inspect with the scripted exit codes, recording
-            each call."""
+            """_run_docker stand-in answering ps with `scans`, and stop, rm and inspect with the scripted exit
+            codes, recording each of those calls."""
+            if args[0] == "ps":
+                return 0, scans, ""
             if args[0] == "stop":
                 assert registry.get("t-stop") is None, "the registry entry is popped before docker stop"
             seen.append(args)
@@ -1322,6 +1450,8 @@ def _demo_terminate(module: Any, patch: Any) -> None:
         return seen, [call.args[0] % call.args[1:] for call in error.call_args_list]
 
     assert _terminate(0) == ([("stop", "cid-stop")], [])
+    # 4D: the session's app-scan containers go first, each one, before the sandbox they share a network with.
+    assert _terminate(0, rm_rc=0, scans="a1\na2\n") == ([("rm", "-f", "a1", "a2"), ("stop", "cid-stop")], [])
     seen, errors = _terminate(-1, rm_rc=0)
     assert seen == [("stop", "cid-stop"), ("rm", "-f", "cid-stop")] and not errors, (seen, errors)
     seen, errors = _terminate(-1, inspect_rc=0)
@@ -1331,6 +1461,136 @@ def _demo_terminate(module: Any, patch: Any) -> None:
     # A wedged docker (every call times out: -1) is not "gone": one ERROR names the container.
     seen, errors = _terminate(-1, rm_rc=-1, inspect_rc=-1)
     assert len(seen) == 3 and len(errors) == 1 and f"{_CONTAINER_NAME_PREFIX}t-stop" in errors[0], (seen, errors)
+
+
+_DEMO_BEARER = "bearer-planted-value"
+_DEMO_PROGRESS = ('{"event": "check", "check": "routes", "status": "ok", "duration_ms": 5}',
+                  '{"event": "done", "gating": true, "score": 90}')
+
+
+def _demo_app_scan_harness(module: Any, patch: Any) -> tuple[Any, dict[str, Any], list[tuple[tuple[str, ...], Any]]]:
+    """(scan(*answers), the input document, the docker calls): scan() runs one app scan of session "t"
+    (container "cid", the doc's bearer registered for masking) against a fake Docker whose `docker run`s
+    answer `answers` in turn -- each asserting the scan is counted in flight -- and returns its AppScanRun."""
+    docker = LocalDockerProvider()
+    docker._sandboxes["t"] = _RunningSandbox("cid", 0, "")
+    register_secrets("t", _DEMO_BEARER)
+    doc = {"schema_version": 1, "checks": ["routes"], "credentials": [{"tier": "api", "bearer": _DEMO_BEARER}]}
+    calls: list[tuple[tuple[str, ...], Any]] = []
+
+    def scan(*answers: tuple[int, str, str]) -> AppScanRun:
+        """Runs the app scan against the scripted `docker run` answers."""
+        calls.clear()
+        queue = list(answers)
+
+        async def _run(*args: str, **kw: Any) -> tuple[int, str, str]:
+            """Records the docker call; a `docker run` answers the next scripted result."""
+            calls.append((args, kw))
+            if args[0] != "run":
+                return 0, "", ""
+            assert docker._sandboxes["t"].execs_in_flight == 1, "an app scan keeps the idle reaper off"
+            return queue.pop(0)
+
+        with patch.object(module, "_run_docker", _run):
+            run = asyncio.run(docker.run_app_scan("t", doc, deadline_seconds=60))
+        assert docker._sandboxes["t"].execs_in_flight == 0 and not queue, (docker._sandboxes["t"], queue)
+        return run
+
+    return scan, doc, calls
+
+
+def _demo_app_scan(module: Any, patch: Any) -> None:
+    """Self-check of run_app_scan (4D): the docker run argv (every isolation flag, the settings read live, no
+    credential) and its stdin; appscan's exits with and without a result; the pull retry; the container
+    removed after every attempt."""
+    from .scan_box import APP_SCAN_LABEL, DEFAULT_APP_SCAN_IMAGE
+
+    scan, doc, calls = _demo_app_scan_harness(module, patch)
+    result = {"schema_version": 1, "summary": {"gating": True, "degraded": []}}
+    events = tuple(json.loads(line) for line in _DEMO_PROGRESS)
+    with patch.object(workflow_config, "APP_SCAN_MEMORY_MB", 3072), patch.object(workflow_config, "APP_SCAN_CPUS", 3), \
+            patch.object(workflow_config, "APP_SCAN_PIDS_LIMIT", 999):
+        # (1)+(2) Exit 1 is appscan's own gate and carries the result: kept whole, its progress parsed.
+        assert scan((1, json.dumps(result), "\n".join(_DEMO_PROGRESS))) == AppScanRun(result, events, "")
+    (argv, kw), (removed, _) = calls
+    name = argv[argv.index("--name") + 1]
+    assert name.startswith("aidw-appscan-") and len(name) == len("aidw-appscan-") + 12, name
+    assert argv == (
+        "run", "--rm", "-i", "--name", name, "--label", f"{APP_SCAN_LABEL}=t", "--network", "container:cid",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp",
+        "--memory", "3072m", "--cpus", "3", "--pids-limit", "999", "--shm-size", "1g", "--user", "10001",
+        "--pull", "missing", DEFAULT_APP_SCAN_IMAGE, "scan", "--input", "-", "--progress",
+    ), argv
+    assert kw["input_bytes"] == json.dumps(doc).encode() and not any(_DEMO_BEARER in a for a in argv), kw
+    assert kw["timeout_seconds"] == 60 + workflow_config.SANDBOX_DOCKER_LONG_TIMEOUT_SECONDS, kw
+    assert removed == ("rm", "-f", name), "the container is removed after the run, whatever happened"
+    # (2) Exit 2 with a result is an incomplete scan, still a result; without one, the exit and appscan's own
+    # (masked) error line, never the progress lines. Docker's own failures carry no result.
+    assert scan((2, json.dumps(result), "")) == AppScanRun(result, (), "")
+    broken = scan((2, "", f"{_DEMO_PROGRESS[0]}\nappscan: internal error KeyError at scan.py:12 {_DEMO_BEARER}"))
+    assert broken.result is None and broken.progress == events[:1], broken
+    assert broken.error.startswith("app scan: exit 2 and no result: appscan: internal error KeyError at scan.py:12 "), broken
+    assert _DEMO_BEARER not in broken.error and '"event"' not in broken.error, broken
+    for code, err in ((137, ""), (-1, "docker run timed out after 660s"), (0, "")):
+        run = scan((code, "not json", err))
+        assert run.result is None and run.error.startswith(f"app scan: exit {code} and no result: "), (code, run)
+    # (3) A failed pull (Docker's 125: no container started) is retried once; twice names the image.
+    pull_failed = (125, "", "docker: Error response from daemon: pull access denied")
+    assert scan(pull_failed, (0, json.dumps(result), "")).result == result
+    assert [c[0][0] for c in calls] == ["run", "rm", "run", "rm"], calls
+    twice = scan(pull_failed, pull_failed)
+    assert twice.result is None and f"could not start {DEFAULT_APP_SCAN_IMAGE} (exit 125, twice)" in twice.error, twice
+    assert "pull access denied" in twice.error, twice
+    _demo_app_scan_cancel_and_refusals(module, patch, doc)
+
+
+def _demo_app_scan_cancel_and_refusals(module: Any, patch: Any, doc: dict[str, Any]) -> None:
+    """Self-check, continued from _demo_app_scan: (4) a cancelled scan removes its container and still raises
+    CancelledError; (5) an unpinned registry image is an error before Docker is touched, an unknown session
+    raises, and a provider without app scans (factory.DisabledSandboxProvider) says so."""
+    from . import factory
+
+    docker = LocalDockerProvider()
+    docker._sandboxes["t"] = _RunningSandbox("cid", 0, "")
+    sent: list[tuple[str, ...]] = []
+
+    async def _cancel_mid_scan() -> None:
+        """Starts a scan whose `docker run` never ends, cancels it, and expects the CancelledError."""
+        started = asyncio.Event()
+
+        async def _hang(*args: str, **_kw: Any) -> tuple[int, str, str]:
+            """Records the docker call; a `docker run` hangs until cancelled."""
+            sent.append(args)
+            if args[0] == "run":
+                started.set()
+                await asyncio.Event().wait()
+            return 0, "", ""
+
+        with patch.object(module, "_run_docker", _hang):
+            task = asyncio.create_task(docker.run_app_scan("t", doc, deadline_seconds=60))
+            await started.wait()
+            task.cancel()
+            try:
+                await task
+                raise AssertionError("a cancelled app scan must raise CancelledError")
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(_cancel_mid_scan())
+    name = sent[0][sent[0].index("--name") + 1]
+    assert sent[1:] == [("rm", "-f", name)] and docker._sandboxes["t"].execs_in_flight == 0, sent
+    sent.clear()
+    with patch.object(workflow_config, "APP_SCAN_IMAGE", "ghcr.io/ratifyr/appscan:latest"), \
+            patch.object(module, "_run_docker", lambda *a, **_k: sent.append(a)):
+        run = asyncio.run(docker.run_app_scan("t", doc, deadline_seconds=60))
+    assert run.result is None and "no @sha256: digest" in run.error and not sent, (run, sent)
+    for provider, needle in ((docker, "no active sandbox for session_id='gone'"),
+                             (factory.DisabledSandboxProvider(), "app scan: not supported by this sandbox provider")):
+        try:
+            asyncio.run(provider.run_app_scan("gone", doc, deadline_seconds=60))
+            raise AssertionError(needle)
+        except RuntimeError as exc:
+            assert needle in str(exc), exc
 
 
 def _demo() -> None:
@@ -1345,8 +1605,9 @@ def _demo() -> None:
 
     module = sys.modules[__name__]
     _demo_image_rule(patch)
-    # Everything below provisions with the default image, whatever the developer has configured.
+    # Everything below provisions (and app-scans) with the default images, whatever the developer has configured.
     patch.object(workflow_config, "SANDBOX_IMAGE", "").start()
+    patch.object(workflow_config, "APP_SCAN_IMAGE", "").start()
     _demo_exec_wrappers(module, patch, AsyncMock, agent_command, platform_command)
     _demo_functions_tools_later(module, patch, AsyncMock)
     _demo_network_rule_text()
@@ -1388,11 +1649,14 @@ def _demo() -> None:
     ensure = AsyncMock()
     prepare = AsyncMock()
     quick = AsyncMock(return_value=["-v", f"{scan_box.QUICK_TOOLS_PREFIX}x:{scan_box.QUICK_TOOLS_DIR}:ro"])
+    pre_pull = AsyncMock(return_value="")  # scan_data._image_id: the app-scan image is not here and cannot be pulled
     with patch.object(workflow_config, "SANDBOX_PROVISION_RETRY_ATTEMPTS", 1), \
             patch.object(LocalDockerProvider, "_ensure_reaper_running", lambda self: None), \
             patch.object(tools_installer, "ensure", ensure), patch.object(scan_data, "prepare", prepare), \
-            patch.object(scan_box, "quick_tools_args", quick):
+            patch.object(scan_box, "quick_tools_args", quick), patch.object(scan_data, "_image_id", pre_pull):
         _demo_provision_create(_fake_docker, _provision, agent_command, module, patch, sent)
+        # 4D: the app scan's image is pulled ahead; that pull failed here, and the provision went on.
+        assert pre_pull.await_args.args == (scan_box.DEFAULT_APP_SCAN_IMAGE, "missing"), pre_pull.await_args
         # The Claude CLI is installed before the container exists, and every on-demand tool's volume
         # is mounted read-only; the clone holds no host.json, so no Core Tools.
         assert [c.args for c in ensure.await_args_list] == [("claude", DEFAULT_IMAGE)], ensure.await_args_list
@@ -1405,12 +1669,18 @@ def _demo() -> None:
         # The quick checks' tools come from the same scan image, read-only.
         assert quick.await_args.args == (scan_box.scan_image(),), quick.await_args
         assert f"{scan_box.QUICK_TOOLS_PREFIX}x:{scan_box.QUICK_TOOLS_DIR}:ro" in create, create
+        # A pre-pull that raises does not stop the provision either.
+        pre_pull.side_effect = RuntimeError("docker daemon gone")
+        with patch.object(module, "_run_docker", _fake_docker()):
+            assert _provision().session_id == "s"
+        pre_pull.side_effect = None
         _demo_provision_network_rule(AGENT_UID, _fake_docker, _provision, module, patch, sent)
         _demo_provision_ownership(_fake_docker, _provision, module, patch, sent)
         _demo_provision_tools(_fake_docker, module, patch, ensure, sent)
 
     _demo_reaper(module, patch, AsyncMock)
     _demo_terminate(module, patch)
+    _demo_app_scan(module, patch)
 
     # R12: provision registers both credentials for masking (a reattach provisions too); the
     # explicit close (discard_workspace) forgets them.
@@ -1427,7 +1697,8 @@ def _demo() -> None:
 
     with patch.object(module, "_run_docker", _discard_docker):
         asyncio.run(LocalDockerProvider().discard_workspace("s"))
-    assert [(step, bool(known)) for step, known in known_at] == [("rm", True), ("volume rm", True)], known_at
+    # The session's app scans are looked up and removed first (4D), before its container and volume.
+    assert [(step, bool(known)) for step, known in known_at] == [("ps", True), ("rm", True), ("volume rm", True)], known_at
     assert secrets_for("s") == frozenset()
 
     # R12: a docker timeout names the subcommand only -- never the argv, which carries the command

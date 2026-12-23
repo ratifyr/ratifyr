@@ -21,7 +21,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 # The category model is ratifyr-report's and the Code Health category codescan's (ratifyr/images, MIT: their reports
 # show the same categories); App Health and Framework below build on its row and blend helpers.
@@ -30,11 +29,17 @@ from codescan.scores import code_health_row as code_health_row  # read as report
 from ratifyr_report.scores import MEASURED, NOT_APPLICABLE, NOT_MEASURED, Category, Row, score_category
 from ratifyr_report.scores import NOT_APPLICABLE_TEXT as _NOT_APPLICABLE_TEXT, NOT_MEASURED_TEXT as _NOT_MEASURED_TEXT
 from ratifyr_report.scores import category as _category, clamped as _clamped, row as _row
+# App Health's route security, accessibility, DAST and performance rows and the evidence details are appscan's (its
+# App Scan category is built from them too); the names below are read as report_scores.<name> (exit_criteria).
+from appscan.rows import accessibility_row, dast_detail, dast_row, performance_row, route_security_row
+from appscan.rows import dast_summary as dast_summary, prod_routes_detail as prod_routes_detail
+from appscan.rows import route_probe_detail as route_probe_detail, route_security as route_security
+from appscan.rows import ui_probe_detail as ui_probe_detail
 
-from . import config, repo_scan, zap_report
+from . import config, repo_scan
 
 #   App Health also carries "dast": {"open","filtered": [row], "resolved": [title]} when a complete
-#   scan has detail to show (dast_detail); the Metrics Report renders it as the DAST row's expander.
+#   scan has detail to show (rows.dast_detail); the Metrics Report renders it as the DAST row's expander.
 
 
 # Each category's fixed rows (key, label, scored), in display order. A row is never omitted (spec
@@ -54,27 +59,6 @@ CATEGORY_ROWS: dict[str, tuple[tuple[str, str, bool], ...]] = {
 
 
 # --- App Health --------------------------------------------------------------------------------
-
-
-def route_security(auth_check: dict[str, Any] | None, *, enforced: bool, run_id: str) -> str:
-    """Spec §5.2 / criterion 7, one rule: not_applicable when the run does not enforce sign-in
-    (graph.auth_enforced, the predicate that runs the probe); not_measured unless the probe ran
-    THIS run (its report carries this run_id, R50); violation on any violating route; error on any
-    route that errored signed out (plan 2026-11-02 rev 4 D1: a 5xx, no answer or a redirect loop);
-    protected when the probe passed with at least one protected route; otherwise not_measured."""
-    if not enforced:
-        return NOT_APPLICABLE
-    check = auth_check or {}
-    if not run_id or check.get("run_id") != run_id:
-        return NOT_MEASURED
-    verdicts = [v.get("verdict") for v in check.get("verdicts") or [] if isinstance(v, dict)]
-    if "violation" in verdicts:
-        return "violation"
-    if "error" in verdicts:
-        return "error"
-    if check.get("passed") and "protected" in verdicts:
-        return "protected"
-    return NOT_MEASURED
 
 
 def excused_failures(ac_execution: dict[str, Any], quarantined: Iterable[str]) -> set[str]:
@@ -101,133 +85,6 @@ def pass_rate_pct(ac_execution: dict[str, Any] | None, quarantined: Iterable[str
     return round(100.0 * passed / denominator, 1) if denominator > 0 else None
 
 
-_DAST_RISKS = (("High", "High"), ("Medium", "Medium"), ("Low", "Low"), ("Informational", "Info"))
-
-
-def dast_summary(zap: dict[str, Any]) -> str:
-    """A complete ZAP scan's counts (criterion 13's detail, App Health's DAST row): its open alerts
-    by risk, the alerts an admin filter moved, and what weakens the scan -- a development boot (its
-    alerts are reported, never blocking: ZAP design §11) or no signed-in pass (no personas, §10).
-    Pure."""
-    alerts = [a for a in zap.get("alerts") or [] if isinstance(a, dict)]
-    parts = [", ".join(f"{label} {sum(1 for a in alerts if a.get('risk') == risk)}" for risk, label in _DAST_RISKS)]
-    if zap.get("filtered"):
-        parts.append(f"{len(zap['filtered'])} filtered")
-    if zap.get("boot") != "production":
-        parts.append("development boot")
-    if set(zap.get("passes") or ()) == {"anonymous"}:
-        parts.append("anonymous only")
-    return "; ".join(parts)
-
-
-def _dast_row(zap: dict[str, Any] | None, applies: bool) -> Row:
-    """Display-only (P5): criterion 13 judges the scan; this row only shows its counts."""
-    if not applies:
-        return _row("dast", "DAST", _NOT_APPLICABLE_TEXT, None, NOT_APPLICABLE, scored=False)
-    status = (zap or {}).get("status")
-    if status == "complete":
-        return _row("dast", "DAST", dast_summary(zap or {}), None, MEASURED, scored=False)
-    return _row("dast", "DAST", f"scan {status}" if status else _NOT_MEASURED_TEXT, None, NOT_MEASURED, scored=False)
-
-
-def dast_detail(zap: dict[str, Any] | None, ever_blocking: dict[str, str] | None) -> dict[str, Any] | None:
-    """The DAST block's detail (spec DAST display, P5; plan 2026-11-02 rev 4 C) for EVERY scan this
-    lap recorded -- a clean one too, so the report shows that ZAP ran: its status and the reason it is
-    not complete, the boot, the passes that finished, what it covered (targets, seed_count, and from
-    the site-tree export the URLs mapped per origin and the seeds never reached; None = not
-    recorded), its open alerts and the alerts an admin/default filter moved, each as {risk, name,
-    method, path, count}, and the found-but-fixed titles: an alert the fixer was sent (Medium, High,
-    Low) that a scan this run raised and the final, complete scan no longer reports. A partial scan's
-    alerts are listed (they are real) but nothing reads as fixed from it. None when no scan was
-    recorded. The frontend only paints these rows. Pure; strings are already masked by zap_report."""
-    if not zap:
-        return None
-    complete = zap.get("status") == "complete"
-    final = set(zap_report.fixable_fingerprints(zap)) if complete else set()  # type: ignore[arg-type]
-    # A rule still open anywhere is never "fixed" on another path (final review M4: an alert on a hashed
-    # asset path moves whenever a lap changes code).
-    open_rules = {fp.split(" ", 1)[0] for fp in final}
-    return {
-        "status": zap.get("status") or "failed", "reason": str(zap.get("reason") or ""), "boot": zap.get("boot"),
-        "passes": list(zap.get("passes") or []), "targets": list(zap.get("targets") or []),
-        # None (not 0) for a scan recorded before coverage was: the report says "not recorded".
-        "seed_count": zap.get("seed_count"), "mapped": zap.get("mapped"), "unseen": zap.get("unseen"),
-        "open": zap_report.alert_rows(zap.get("alerts") or []),
-        "filtered": zap_report.alert_rows(zap.get("filtered") or []),
-        "resolved": [title for fp, title in (ever_blocking or {}).items()
-                     if fp not in final and fp.split(" ", 1)[0] not in open_rules] if complete else [],
-    }
-
-
-def _counts(verdicts: Iterable[Any]) -> dict[str, int]:
-    """How many times each verdict occurs, keyed by its string form."""
-    out: dict[str, int] = {}
-    for verdict in verdicts:
-        out[str(verdict)] = out.get(str(verdict), 0) + 1
-    return out
-
-
-def route_probe_detail(auth_check: dict[str, Any] | None, *, enforced: bool, run_id: str) -> dict[str, Any] | None:
-    """Criterion 7's evidence for the Route access block (plan rev 4 C): every route the signed-out
-    probe sent, with its method, URL, status and verdict, the final URL cut to origin + path (an IdP
-    authorize URL carries state, nonce and PKCE values), the verdict counts, and the probe's notes
-    (probed, dropped_over_cap, spa_shell, the anonymous allowlist). None unless the run enforces
-    sign-in and the probe is THIS run's -- route_security's own rule. Pure."""
-    check = auth_check or {}
-    if not enforced or not run_id or check.get("run_id") != run_id:
-        return None
-    rows = []
-    for v in check.get("verdicts") or []:
-        if not isinstance(v, dict):
-            continue
-        final = urlsplit(str(v.get("final_url") or ""))
-        rows.append({"route": v.get("route"), "method": v.get("method"), "url": v.get("url"), "status": v.get("status"),
-                     "verdict": v.get("verdict"), "final": urlunsplit((final.scheme, final.netloc, final.path, "", ""))})
-    return {"probed": int(check.get("probed") or len(rows)), "dropped_over_cap": int(check.get("dropped_over_cap") or 0),
-            "spa_shell": bool(check.get("spa_shell")), "anonymous_routes": list(check.get("anonymous_routes") or []),
-            "counts": _counts(r["verdict"] for r in rows), "rows": rows}
-
-
-def prod_routes_detail(prod_routes: dict[str, Any] | None) -> dict[str, Any] | None:
-    """The Production route check block's detail (plan rev 4 A, C): the check's status and reason,
-    every (tier, route) it requested with its source, status, final URL and verdict
-    (gates/prod_routes), the verdict counts, and how many probes were sent and how many fell over the
-    cap. None when no check was recorded this lap. Pure; e2e already cut the finals and masked them."""
-    if not isinstance(prod_routes, dict):
-        return None
-    rows = [r for r in prod_routes.get("rows") or [] if isinstance(r, dict)]
-    return {"status": prod_routes.get("status") or "failed", "reason": str(prod_routes.get("reason") or ""),
-            "probed": int(prod_routes.get("probed") or 0), "over_cap": int(prod_routes.get("over_cap") or 0),
-            "unchecked_tiers": list(prod_routes.get("unchecked_tiers") or []),
-            "counts": _counts(r.get("verdict") for r in rows), "rows": rows}
-
-
-def ui_probe_detail(ui_probe: dict[str, Any] | None) -> dict[str, Any] | None:
-    """The runtime UI probe block's detail: its status and reason, each viewport's verdict, the
-    blocking and advisory counts, the failing screenshots, the routes it could not scan and how many
-    fell over the cap. None when no probe was recorded this lap. Pure; e2e already masked it."""
-    if not isinstance(ui_probe, dict):
-        return None
-    return {"status": ui_probe.get("status") or "not_measured", "reason": str(ui_probe.get("reason") or ""),
-            "routes_checked": int(ui_probe.get("routes_checked") or 0), "over_cap": int(ui_probe.get("over_cap") or 0),
-            "blocking": len(ui_probe.get("blocking") or []), "advisory": len(ui_probe.get("advisory") or []),
-            "viewports": list(ui_probe.get("viewports") or []), "screenshots": list(ui_probe.get("screenshots") or []),
-            "errors": list(ui_probe.get("errors") or []), "notices": list(ui_probe.get("notices") or [])}
-
-
-def _route_security_row(route: str) -> Row:
-    """App Health's Route security row from route_security()'s verdict."""
-    if route == "protected":
-        return _row("route_security", "Route security", "protected, 0 violations", 100, MEASURED)
-    if route == "violation":
-        return _row("route_security", "Route security", "a route answered signed out", 0, MEASURED)
-    if route == "error":
-        return _row("route_security", "Route security", "a route errored signed out", 0, MEASURED)  # D1
-    if route == NOT_APPLICABLE:
-        return _row("route_security", "Route security", _NOT_APPLICABLE_TEXT, None, NOT_APPLICABLE)
-    return _row("route_security", "Route security", _NOT_MEASURED_TEXT, None, NOT_MEASURED)
-
-
 def _unstartable_app_health() -> Category:
     """App Health for an app tech-stack marked not startable: every row not_applicable, no score."""
     rows = [
@@ -237,7 +94,7 @@ def _unstartable_app_health() -> Category:
             ("route_security", "Route security"), ("accessibility", "Accessibility"),
         )
     ]
-    rows.append(_dast_row(None, False))
+    rows.append(dast_row(None, False))
     rows.append(_row("performance", "Performance", _NOT_APPLICABLE_TEXT, None, NOT_APPLICABLE, scored=False))
     return _category("app_health", "App Health", rows, {}, "", context=())
 
@@ -260,32 +117,10 @@ def _pass_rate_row(pct: Any, quarantined: int) -> Row:
     return _row("pass_rate", "Test pass rate", _NOT_MEASURED_TEXT, None, NOT_MEASURED)
 
 
-def _accessibility_row(ui_app: bool, a11y: Any) -> Row:
-    """Accessibility: Lighthouse's worst route; not_applicable for an app with no UI."""
-    if not ui_app:
-        return _row("accessibility", "Accessibility", _NOT_APPLICABLE_TEXT, None, NOT_APPLICABLE)
-    if isinstance(a11y, (int, float)):
-        return _row("accessibility", "Accessibility", f"Lighthouse {a11y:g}, worst route", _clamped(a11y), MEASURED)
-    return _row("accessibility", "Accessibility", _NOT_MEASURED_TEXT, None, NOT_MEASURED)
-
-
-def _performance_row(ui_app: bool, perf: Any, perf_boot: Any) -> Row:
-    """Performance (unscored context): Lighthouse's worst route and which boot it scored."""
-    if not ui_app:
-        return _row("performance", "Performance", _NOT_APPLICABLE_TEXT, None, NOT_APPLICABLE, scored=False)
-    if isinstance(perf, (int, float)):
-        # Which boot Lighthouse scored (e2e's lighthouse["boot"]); a score without one predates the
-        # production boot, so it was the development boot.
-        boot = "production boot" if perf_boot == "production" else "development boot"
-        return _row("performance", "Performance", f"Lighthouse {perf:g}, worst route, {boot} (not scored)",
-                    _clamped(perf), MEASURED, scored=False)
-    return _row("performance", "Performance", _NOT_MEASURED_TEXT, None, NOT_MEASURED, scored=False)
-
-
 def app_health_category(inputs: dict[str, Any]) -> Category | None:
     """Test coverage, Test pass rate, Route security, Accessibility, then DAST and Performance
     (both unscored context: P5, D4). `inputs`: coverage {line, branch} | None, pass_rate_pct,
-    route_security (route_security() above), a11y, perf, perf_boot ("production" | "development": the
+    route_security (appscan's route_security()), a11y, perf, perf_boot ("production" | "development": the
     boot Lighthouse scored), dast (this lap's e2e["zap"] or None), dast_applies (a server tier was
     booted to scan), ui_app, startable, quarantined_flaky.
     The whole category is not_applicable when tech-stack marked the app not startable."""
@@ -295,10 +130,10 @@ def app_health_category(inputs: dict[str, Any]) -> Category | None:
     rows: list[Row] = [
         _coverage_row(inputs.get("coverage")),
         _pass_rate_row(inputs.get("pass_rate_pct"), int(inputs.get("quarantined_flaky") or 0)),
-        _route_security_row(inputs.get("route_security") or NOT_MEASURED),
-        _accessibility_row(ui_app, inputs.get("a11y")),
-        _dast_row(inputs.get("dast"), bool(inputs.get("dast_applies"))),
-        _performance_row(ui_app, inputs.get("perf"), inputs.get("perf_boot")),
+        route_security_row(inputs.get("route_security") or NOT_MEASURED),
+        accessibility_row(ui_app, inputs.get("a11y")),
+        dast_row(inputs.get("dast"), bool(inputs.get("dast_applies"))),
+        performance_row(ui_app, inputs.get("perf"), inputs.get("perf_boot"), scored=False),
     ]
 
     weights = {
@@ -558,104 +393,21 @@ def _demo() -> None:
     _s01_golden_fixture_blazor_run_e3()
     _s01b_multiplier_and_not_measured()
     _s01c_app_health_and_dast()
-    def _s02_dast_detail_p5_display_the_s() -> None:
-        """Self-check part 2: the DAST summary and detail block -- open and filtered alerts, highest risk first."""
-        nonlocal low
+    def _s02_details_attached() -> None:
+        """Self-check part 2: App Health carries appscan's DAST detail for a recorded scan (the found-but-fixed
+        titles from dast_ever_blocking) and the evidence blocks it is handed; an absent one adds no key."""
         assert dast_of(dast=None, dast_applies=True)["status"] == NOT_MEASURED and dast_of(dast=scan)["status"] == NOT_APPLICABLE
-        assert dast_summary({**scan, "boot": "development", "passes": ["anonymous"], "filtered": []}) == (
-            "High 1, Medium 2, Low 0, Info 1; development boot; anonymous only")
-
-        # DAST detail (P5 display): the scan's open + filtered alerts, highest risk first, and the
-        # found-but-fixed titles (a complete final scan only). Attached for every recorded scan.
-        def detail_of(**kw: Any) -> dict[str, Any] | None:
-            """The DAST detail block of App Health for the golden inputs with DAST applying and `kw` overriding."""
-            return app_health_category({**blz_app_inputs, "dast_applies": True, **kw}).get("dast")
-
-        det = detail_of(dast=scan)
-        assert det and len(det["open"]) == 4 and det["open"][0]["risk"] == "High", det
-        assert det["open"][0] == {"risk": "High", "name": "XSS", "method": "GET", "path": "/s", "count": 1}, det["open"][0]
-        assert len(det["filtered"]) == 1 and det["filtered"][0]["name"].startswith("Missing"), det["filtered"]
-        assert det["resolved"] == [], det  # nothing was ever blocking recorded
-        # found-but-fixed: an earlier scan's blocking fp that the final scan no longer reports is "fixed";
-        # a fp the final scan still blocks on is excluded.
-        ever = {"99 GET /gone": "Old alert GET /gone", **zap_report.blocking_fingerprints(scan)}  # type: ignore[arg-type]
-        assert detail_of(dast=scan, dast_ever_blocking=ever)["resolved"] == ["Old alert GET /gone"], ever
-        clean = {**scan, "alerts": [_a("10036", "Version", "Informational", "/c")], "filtered": []}
-        assert set(detail_of(dast=clean, dast_ever_blocking=ever)["resolved"]) == set(ever.values()), "a clean final scan fixed them all"
-        assert detail_of(dast=None) is None
+        ever = {"99 GET /gone": "Old alert GET /gone"}
+        det = app_health_category({**blz_app_inputs, "dast": scan, "dast_applies": True, "dast_ever_blocking": ever})["dast"]
+        assert len(det["open"]) == 4 and det["resolved"] == ["Old alert GET /gone"], det
         assert "dast" not in app_health_category({**blz_app_inputs, "dast": None, "dast_applies": True}), "no detail -> no key"
-        # Plan 2026-11-02 rev 4 C: EVERY recorded scan has a detail -- a clean one (so the report shows
-        # that ZAP ran), a partial one (its alerts are real; nothing reads as fixed from it), a failed one
-        # (its reason) -- carrying what it covered.
-        covered = {"targets": [{"origin": "http://127.0.0.1:3000", "tier": "ui"}], "seed_count": 4,
-                   "mapped": {"http://127.0.0.1:3000": 9}, "unseen": ["http://127.0.0.1:3000/gone"]}
-        tidy = detail_of(dast={**scan, "alerts": [], "filtered": [], **covered})
-        assert tidy and tidy["open"] == [] and tidy["filtered"] == [] and tidy["status"] == "complete", tidy
-        assert (tidy["boot"], tidy["passes"], tidy["reason"]) == ("production", ["anonymous", "signed_in"], ""), tidy
-        assert {k: tidy[k] for k in covered} == covered, tidy
-        part = detail_of(dast={**scan, "status": "incomplete", "reason": "the signed-in pass did not finish"},
-                         dast_ever_blocking={"99 GET /gone": "Old alert GET /gone"})
-        assert part["status"] == "incomplete" and len(part["open"]) == 4 and part["resolved"] == [], part
-        assert part["reason"] == "the signed-in pass did not finish" and part["mapped"] is None, part
-        assert part["seed_count"] is None, "a scan recorded before coverage was: not recorded, never 0 seeds"
-        gone = detail_of(dast={**scan, "status": "failed", "reason": "ZAP wrote no report (exit 1)", "alerts": [], "filtered": []})
-        assert gone["status"] == "failed" and gone["reason"].startswith("ZAP wrote no report"), gone
-        # Plan rev 4 D3: Lows are fixed too -- a Low still open is never "fixed"; one the final scan dropped is.
-        low = _a("10021", "X-Content-Type-Options Missing", "Low", "/l")
-        with_low = {**scan, "alerts": [*scan["alerts"], low]}
-        ever_low = zap_report.fixable_fingerprints(with_low)  # type: ignore[arg-type]
-        assert detail_of(dast=with_low, dast_ever_blocking=ever_low)["resolved"] == [], "a Low still open is not fixed"
-        assert detail_of(dast=scan, dast_ever_blocking=ever_low)["resolved"] == ["X-Content-Type-Options Missing GET /l"]
-        # Final review M4: an alert on a hashed asset path moves when a lap changes code -- never "fixed"
-        # while the same rule is still open on another path.
-        moved = {**scan, "alerts": [*scan["alerts"], _a("10021", "X-Content-Type-Options Missing", "Low", "/_next/b.js")]}
-        ever_hash = zap_report.fixable_fingerprints({**scan, "alerts": [_a("10021", "X-Content-Type-Options Missing", "Low", "/_next/a.js")]})  # type: ignore[arg-type]
-        assert detail_of(dast=moved, dast_ever_blocking=ever_hash)["resolved"] == [], "same rule still open elsewhere"
+        evidence = {"route_probe": {"rows": []}, "prod_routes": {"rows": []}, "ui_probe": {"status": "passed"}}
+        attached = app_health_category({**blz_app_inputs, **evidence})
+        assert all(attached[k] is v for k, v in evidence.items()), attached
+        assert not set(evidence) & set(app_health_category(blz_app_inputs)), "absent keys stay absent"
 
-    def _s02b_probe_details() -> None:
-        """Self-check part 2b: the route probe, production route and UI probe detail blocks."""
-        nonlocal _a, blz_app_inputs, blz_auth, blz_metrics, blz_tools, broken, by_sev, dast_of, low, nx_code, patch, row, scan
-
-        # The route probe's detail (criterion 7's evidence): every probed route with its answer, the final
-        # URL cut to origin + path (an IdP authorize URL carries state, nonce and PKCE values), counted by
-        # verdict; only for a probe of THIS run on an enforce run (route_security's own rule).
-        probe = {**blz_auth, "probed": 3, "dropped_over_cap": 1, "spa_shell": False, "anonymous_routes": ["/health"],
-                 "verdicts": [
-                     {"route": "/notes", "url": "http://localhost:3000/notes", "method": "GET", "status": 200,
-                      "final_url": "https://localhost:9400/t/authorize?state=s3cr3t&nonce=n", "allowlisted": False,
-                      "verdict": "protected", "origin": "ui"},
-                     {"route": "POST /api/notes", "url": "http://localhost:5000/api/notes", "method": "POST", "status": 500,
-                      "final_url": "http://localhost:5000/api/notes", "allowlisted": False, "verdict": "error", "origin": "api"},
-                     {"route": "/health", "url": "http://localhost:3000/health", "method": "GET", "status": 200,
-                      "final_url": "http://localhost:3000/health", "allowlisted": True, "verdict": "anonymous_ok", "origin": "ui"}]}
-        rp = route_probe_detail(probe, enforced=True, run_id="e3a7dd24")
-        assert rp["counts"] == {"protected": 1, "error": 1, "anonymous_ok": 1}, rp["counts"]
-        assert (rp["probed"], rp["dropped_over_cap"], rp["spa_shell"], rp["anonymous_routes"]) == (3, 1, False, ["/health"]), rp
-        assert rp["rows"][0] == {"route": "/notes", "method": "GET", "url": "http://localhost:3000/notes", "status": 200,
-                                 "verdict": "protected", "final": "https://localhost:9400/t/authorize"}, rp["rows"][0]
-        assert "s3cr3t" not in repr(rp), "the final URL's query never reaches the report"
-        assert route_probe_detail(probe, enforced=False, run_id="e3a7dd24") is None
-        assert route_probe_detail({**probe, "run_id": "older000"}, enforced=True, run_id="e3a7dd24") is None, "R50"
-        assert route_probe_detail(None, enforced=True, run_id="e3a7dd24") is None
-        # The production route check's detail: its rows as recorded, counted by verdict, with its status.
-        checked = {"status": "complete", "boot": "production", "probed": 2, "over_cap": 0, "passed": False, "reason": "",
-                   "rows": [{"origin": "http://127.0.0.1:3100", "tier": "ui", "path": "/", "source": "launch", "status": 200,
-                             "final": "http://127.0.0.1:3100/", "verdict": "ok"},
-                            {"origin": "http://127.0.0.1:3100", "tier": "ui", "path": "/boom", "source": "spec", "status": 500,
-                             "final": "http://127.0.0.1:3100/boom", "verdict": "error"}]}
-        pr = prod_routes_detail(checked)
-        assert (pr["status"], pr["probed"], pr["over_cap"], pr["counts"]) == ("complete", 2, 0, {"ok": 1, "error": 1}), pr
-        assert pr["rows"] == checked["rows"] and prod_routes_detail(None) is None
-        attached = app_health_category({**blz_app_inputs, "route_probe": rp, "prod_routes": pr})
-        assert attached["route_probe"] is rp and attached["prod_routes"] is pr
-        assert "route_probe" not in app_health_category(blz_app_inputs) and "prod_routes" not in app_health_category(blz_app_inputs)
-        probed = ui_probe_detail({"status": "failed", "routes_checked": 2, "over_cap": 4, "blocking": [{"check": "overflow"}], "advisory": [{}, {}],
-                                  "viewports": [{"viewport": "320x640", "status": "failed"}], "screenshots": [{"path": "a.png"}], "errors": ["x"]})
-        assert (probed["blocking"], probed["advisory"], probed["routes_checked"], probed["over_cap"]) == (1, 2, 2, 4) and ui_probe_detail(None) is None, probed
-        assert app_health_category({**blz_app_inputs, "ui_probe": probed})["ui_probe"] is probed
-        assert "ui_probe" not in app_health_category(blz_app_inputs)
     def _s02c_weights_and_route_security() -> None:
-        """Self-check part 2c: App Health's weighted rows and coverage blend, and the route-security mapping."""
+        """Self-check part 2c: App Health's weighted rows and coverage blend, and an errored route scoring 0."""
         nonlocal _a, blz_app_inputs, blz_auth, blz_metrics, blz_tools, broken, by_sev, dast_of, low, nx_code, patch, row, scan
 
         # Weighted check off 100: coverage 80/80 -> 80; (.30*80 + .30*100 + .15*100 + .15*100) / .90 = 93.33 -> 93.
@@ -669,24 +421,10 @@ def _demo() -> None:
         assert (no_branch["score"], no_branch["rows"][0]["status"]) == (None, NOT_MEASURED), no_branch
         # A violation scores the row 0: (.30*100 + .30*100 + .15*0 + .15*100) / .90 = 83.33 -> 83.
         assert app_health_category({**blz_app_inputs, "route_security": "violation"})["score"] == 83
-
-        # Route security mapping.
-        assert route_security(blz_auth, enforced=False, run_id="e3a7dd24") == NOT_APPLICABLE
-        assert route_security({**blz_auth, "run_id": "older000"}, enforced=True, run_id="e3a7dd24") == NOT_MEASURED, "R50"
-        assert route_security({k: v for k, v in blz_auth.items() if k != "run_id"}, enforced=True, run_id="e3a7dd24") == NOT_MEASURED
-        assert route_security({**blz_auth, "verdicts": [{"verdict": "protected"}, {"verdict": "violation"}]},
-                              enforced=True, run_id="e3a7dd24") == "violation"
-        assert route_security({**blz_auth, "verdicts": [{"verdict": "inconclusive"}]}, enforced=True, run_id="e3a7dd24") == NOT_MEASURED
-        # D1: a route that errored signed out is its own verdict (a violation still names first), scored 0.
-        assert route_security({**blz_auth, "verdicts": [{"verdict": "protected"}, {"verdict": "error"}]},
-                              enforced=True, run_id="e3a7dd24") == "error"
-        assert route_security({**blz_auth, "verdicts": [{"verdict": "error"}, {"verdict": "violation"}]},
-                              enforced=True, run_id="e3a7dd24") == "violation"
+        # D1: a route that errored signed out scores the row 0 too.
         errored = next(r for r in app_health_category({**blz_app_inputs, "route_security": "error"})["rows"] if r["key"] == "route_security")
         assert (errored["value"], errored["score"], errored["status"]) == ("a route errored signed out", 0, MEASURED), errored
-        assert route_security(None, enforced=True, run_id="e3a7dd24") == NOT_MEASURED
-    _s02_dast_detail_p5_display_the_s()
-    _s02b_probe_details()
+    _s02_details_attached()
     _s02c_weights_and_route_security()
     def _s03_breaking_any_single_measurem() -> None:
         """Self-check part 3: breaking any single required measurement turns its category not measured, never a

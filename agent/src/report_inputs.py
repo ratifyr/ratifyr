@@ -14,6 +14,8 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
+from appscan import zap_report
+
 from . import (
     config_secrets, exit_criteria, sandbox_env, repo_design_settings, report_scores, repo_test_config, run_event_store,
     run_event_summary, session_store,
@@ -79,8 +81,6 @@ def _route_risks(auth: dict) -> list[str]:
 def _zap_low_risks(zap: dict | None, measurement: dict) -> list[str]:
     """Criterion 13's open ZAP Low alerts from a complete scan, as one risk naming the fix laps spent
     on them; [] when there are none or the scan was not complete."""
-    from . import zap_report  # local, like exit_nodes in code_risks
-
     lows = len(zap_report.fixable(zap, zap_report.LOW_RISKS)) if zap and zap.get("status") == "complete" else 0  # type: ignore[arg-type]
     if not lows:
         return []
