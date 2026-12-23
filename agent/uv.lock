@@ -2574,9 +2574,9 @@ requires-dist = [
     { name = "pyodbc", marker = "extra == 'move'", specifier = ">=5.2.0" },
     { name = "python-dotenv", specifier = ">=1.2.2" },
     { name = "pyyaml", specifier = ">=6.0.2" },
-    { name = "ratifyr-appscan", git = "https://github.com/ratifyr/images.git?subdirectory=appscan&rev=5d9d13c5376bf0f5ffc1e6077d2b83ecf9e7a071" },
-    { name = "ratifyr-codescan", git = "https://github.com/ratifyr/images.git?subdirectory=codescan&rev=5d9d13c5376bf0f5ffc1e6077d2b83ecf9e7a071" },
-    { name = "ratifyr-report", git = "https://github.com/ratifyr/images.git?subdirectory=report&rev=5d9d13c5376bf0f5ffc1e6077d2b83ecf9e7a071" },
+    { name = "ratifyr-appscan", git = "https://github.com/ratifyr/images.git?subdirectory=appscan&rev=77a57fbf7a6187fa2c0a22faf677d07930a37c76" },
+    { name = "ratifyr-codescan", git = "https://github.com/ratifyr/images.git?subdirectory=codescan&rev=77a57fbf7a6187fa2c0a22faf677d07930a37c76" },
+    { name = "ratifyr-report", git = "https://github.com/ratifyr/images.git?subdirectory=report&rev=77a57fbf7a6187fa2c0a22faf677d07930a37c76" },
     { name = "uvicorn", specifier = ">=0.52.1" },
 ]
 provides-extras = ["move"]
@@ -2594,8 +2594,8 @@ dev = [
 
 [[package]]
 name = "ratifyr-appscan"
-version = "1.0.1"
-source = { git = "https://github.com/ratifyr/images.git?subdirectory=appscan&rev=5d9d13c5376bf0f5ffc1e6077d2b83ecf9e7a071#5d9d13c5376bf0f5ffc1e6077d2b83ecf9e7a071" }
+version = "1.0.3"
+source = { git = "https://github.com/ratifyr/images.git?subdirectory=appscan&rev=77a57fbf7a6187fa2c0a22faf677d07930a37c76#77a57fbf7a6187fa2c0a22faf677d07930a37c76" }
 dependencies = [
     { name = "jinja2" },
     { name = "pyyaml" },
@@ -2604,8 +2604,8 @@ dependencies = [
 
 [[package]]
 name = "ratifyr-codescan"
-version = "1.2.1"
-source = { git = "https://github.com/ratifyr/images.git?subdirectory=codescan&rev=5d9d13c5376bf0f5ffc1e6077d2b83ecf9e7a071#5d9d13c5376bf0f5ffc1e6077d2b83ecf9e7a071" }
+version = "1.2.2"
+source = { git = "https://github.com/ratifyr/images.git?subdirectory=codescan&rev=77a57fbf7a6187fa2c0a22faf677d07930a37c76#77a57fbf7a6187fa2c0a22faf677d07930a37c76" }
 dependencies = [
     { name = "jinja2" },
     { name = "ratifyr-report" },
@@ -2614,7 +2614,7 @@ dependencies = [
 [[package]]
 name = "ratifyr-report"
 version = "1.1.0"
-source = { git = "https://github.com/ratifyr/images.git?subdirectory=report&rev=5d9d13c5376bf0f5ffc1e6077d2b83ecf9e7a071#5d9d13c5376bf0f5ffc1e6077d2b83ecf9e7a071" }
+source = { git = "https://github.com/ratifyr/images.git?subdirectory=report&rev=77a57fbf7a6187fa2c0a22faf677d07930a37c76#77a57fbf7a6187fa2c0a22faf677d07930a37c76" }
 dependencies = [
     { name = "jinja2" },
 ]

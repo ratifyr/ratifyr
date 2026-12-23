@@ -1189,12 +1189,14 @@ def codescan_command(
     JSON on stdout and progress lines on stderr. syft's SBOM to the box's tmpfs (`--sbom`); the org's
     gitleaks allowlist when it has entries and gitleaks runs; semgrep-platform over every path (R119,
     `--platform-tree`): the commit's unfiltered twin in root mode (scan_box.TREE_FULL), the live tree's
-    whole snapshot otherwise -- codescan's own copy drops the root-level non-application folders. No
-    `--policy`: ratifyr applies its scan policy to raw_findings itself. Pure."""
+    whole snapshot otherwise -- codescan's own copy drops the root-level non-application folders. The tree is
+    the exact file set (`--resolved-tree`): ratifyr resolved it (the commit, or the live tree's snapshot), so
+    codescan neither runs git nor reads a .gitignore in it. No `--policy`: ratifyr applies its scan policy to
+    raw_findings itself. Pure."""
     from .sandbox import scan_box  # local: keeps the pure half importable without the sandbox package
 
     argv = [CODESCAN_CLI, "scan", scan_box.TREE, "--profile", "ratifyr", "--tools", ",".join(box_tools),
-            "--format", "json", "--progress"]
+            "--format", "json", "--progress", "--resolved-tree"]
     if "syft" in box_tools:
         argv += ["--sbom", f"{scan_box.TREE}/{_BOX_SBOM}"]
     if "gitleaks" in box_tools:
@@ -3669,7 +3671,8 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
             (_cmd, _who, _limit, _env), (_sbom_read, *_) = _box.calls
             assert shlex.split(_cmd) == [
                 CODESCAN_CLI, "scan", "/scan/tree", "--profile", "ratifyr", "--tools", "bandit,gitleaks,nosem,scc,syft",
-                "--format", "json", "--progress", "--sbom", "/scan/tree/agent-work/sbom.json", "--gitleaks-stopword", "e2e-smoke",
+                "--format", "json", "--progress", "--resolved-tree", "--sbom", "/scan/tree/agent-work/sbom.json",
+                "--gitleaks-stopword", "e2e-smoke",
             ], _cmd
             assert _who == "agent:verify" and _limit == int(workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS) * 6, (_who, _limit)
             assert set(_env) == {*RATIFYR_TUNED.values(), "CODESCAN_TOOL_TIMEOUT_SECONDS"} and _env["LIZARD_MAX_CCN"] == "17", _env
@@ -3683,6 +3686,7 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
             assert "--gitleaks" not in codescan_command(["gitleaks"], root_mode=True), "no allowlist flags when it is empty"
             assert "--gitleaks" not in codescan_command(["scc"], root_mode=True, gitleaks_extra_stopwords=("w",))
             assert "--sbom" not in codescan_command(["scc"], root_mode=True) and "--policy" not in _cmd
+            assert all("--resolved-tree" in shlex.split(codescan_command(["scc"], root_mode=m)) for m in (True, False))
             # (2) The report: every raw_findings entry but the platform-written one, a policy-scoped one included
             # (Code Health's set drops it), codescan's metrics, tools, direct dependencies and dedupe count.
             assert _opened == [(_fake, _rt)], _opened

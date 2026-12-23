@@ -1390,8 +1390,9 @@ def _idp_mode(posture: str | None, kind: str) -> str:
 def _check_record(check: str, result: dict[str, Any] | None, why: str) -> tuple[str, dict[str, Any] | None]:
     """(appscan's status for `check`, the record to store). A scan that could not run (`result` None, `why`
     says why) is "failed" with app_scan.not_measured; a check that failed or timed out keeps the record appscan
-    left, else not_measured with its reason; an ok one is appscan's record; not_applicable and skipped have
-    none, for the caller to judge. Pure."""
+    left (a partial ZAP scan's alerts still go to the fixer) unless that record still reads as measured (mask_result
+    failed the check for a gate field outside its vocabulary), else not_measured with its reason; an ok one is
+    appscan's record; not_applicable and skipped have none, for the caller to judge. Pure."""
     if result is None:
         return "failed", app_scan.not_measured(check, why)
     entry = (result.get("checks") or {}).get(check) or {}
@@ -1399,7 +1400,10 @@ def _check_record(check: str, result: dict[str, Any] | None, why: str) -> tuple[
     if status not in ("ok", "failed", "timed_out"):
         return status, None
     reason = str(entry.get("reason") or f"the app scan's {check} check came back {status} with no record")
-    return status, result.get(app_scan.RECORD_KEYS[check]) or app_scan.not_measured(check, reason)
+    record = result.get(app_scan.RECORD_KEYS[check])
+    if status != "ok" and record and app_scan.measured(check, record):
+        record = None  # appscan failed the check: its record must not read as measured to a gate
+    return status, record or app_scan.not_measured(check, reason)
 
 
 async def _signed_out_probe(
@@ -6254,7 +6258,19 @@ def _demo_app_scan_not_measured() -> None:
     import sys
     from unittest.mock import AsyncMock
 
+    from appscan import scan as appscan_scan
+
     from .sandbox.provider import AppScanRun
+
+    # A failed check's record: a partial scan keeps its alerts for the fixer; a record mask_result failed (a gate
+    # field outside its vocabulary) that still reads complete is not measured, never a met criterion 13.
+    partial = {"status": "incomplete", "boot": "production", "alerts": [{"risk": "Medium"}], "reason": "deadline"}
+    assert _check_record("zap", {"checks": {"zap": {"status": "failed", "reason": "deadline"}}, "zap": partial}, "") == ("failed", partial)
+    odd = appscan_scan.mask_result({"summary": {"degraded": []}, "checks": {"zap": {"status": "ok"}},
+                                    "zap": {"status": "complete", "boot": "production", "alerts": [{"risk": "Severe"}]}}, [])
+    status, record = _check_record("zap", odd, "")
+    assert status == "failed" and record == app_scan.not_measured("zap", odd["checks"]["zap"]["reason"]), record
+    assert _check_record("lighthouse", {"checks": {"lighthouse": {"status": "failed"}}, "lighthouse": {"per_route": {}}}, "")[1] is None
 
     reads = {"test-results/.auth/wide.json": _demo_session()}
     for box, why in ((_DemoUiProbeBox(outcome=AppScanRun(None, (), "app scan: exit 2 and no result: boom"), reads=reads), "exit 2 and no result"),

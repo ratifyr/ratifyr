@@ -222,7 +222,8 @@ async def read_ca(provider: Any, thread_id: str, path: str | None) -> str:
 async def run(provider: Any, thread_id: str, doc: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     """(appscan's result, "") or (None, why it could not run). The document is checked first (a refused one
     never starts a container). The result and any error text of this call are masked with every credential value
-    in the document (appscan's own secret_values, so ratifyr masks exactly what appscan masks); only the bearers
+    in the document (appscan's own secret_values and mask_result, so ratifyr masks exactly what appscan masks: a
+    closed field is never rewritten, and one holding a value outside its vocabulary fails its check); only the bearers
     and cookies stay registered under the thread for later text (_thread_secrets). A result is returned whatever
     its checks say: one that failed or timed out says so in result["checks"]. SandboxInUseElsewhere and
     cancellation propagate."""
@@ -244,7 +245,7 @@ async def run(provider: Any, thread_id: str, doc: dict[str, Any]) -> tuple[dict[
         return None, why
     if got.result is None or not isinstance(got.result.get("checks"), dict):
         return None, redaction.mask_known(got.error or "the app scan printed no result", every)
-    result: dict[str, Any] = redaction.mask_value(got.result, every)
+    result: dict[str, Any] = appscan_scan.mask_result(got.result, every)
     return result, ""
 
 
@@ -286,6 +287,19 @@ def not_measured(check: str, reason: str) -> dict[str, Any] | None:
     if check == "lighthouse":
         return None
     raise ValueError(f"not an appscan check: {check!r}")
+
+
+def measured(check: str, record: dict[str, Any]) -> bool:
+    """Whether `check`'s record reads as a measurement to the gates (criteria 7, 13 and 14): a signed-out probe
+    without probe_error, a complete route check or ZAP scan, a UI probe that is not not_measured, any Lighthouse
+    record. not_measured's records never do."""
+    if check == "routes_signed_out":
+        return not record.get("probe_error")
+    if check in ("routes", "zap"):
+        return record.get("status") == "complete"
+    if check == "ui":
+        return record.get("status") != "not_measured"
+    return True
 
 
 def stamped(record: dict[str, Any] | None, run_id: Any, lap: Any) -> dict[str, Any] | None:
@@ -419,6 +433,13 @@ def _demo_run(doc: dict[str, Any]) -> None:
     assert {_COOKIE, "planted-cookie-bbbb", "planted-bearer-aaaa", _BEARER} <= known, "registered before the call"
     assert result == {"checks": {}, "auth_check": {"feedback": "saw <redacted> and <redacted>"}}, result
     assert _STORED not in known and _STORED not in redaction.secrets_for(_TID), "a localStorage value is masked here only"
+    # appscan's own masking: a closed field keeps its value; one outside its vocabulary is masked and fails its check.
+    odd = AppScanRun({"summary": {"degraded": []}, "checks": {"zap": {"status": "ok"}},
+                      "zap": {"alerts": [{"risk": "High", "name": f"near {_COOKIE}"}, {"risk": _COOKIE}]}}, (), "")
+    result, why = asyncio.run(run(_Box(outcome=odd), _TID, doc))
+    assert result is not None and why == "" and result["zap"]["alerts"] == [
+        {"risk": "High", "name": "near <redacted>"}, {"risk": "<redacted>"}], result
+    assert result["checks"]["zap"]["status"] == "failed" and result["summary"]["degraded"] == ["zap"], result
     for outcome, want in ((RuntimeError(f"app scan: not supported near {_COOKIE} or {_STORED}"),
                            "the app scan could not run: app scan: not supported near <redacted> or <redacted>"),
                           (AppScanRun(None, (), "app scan: exit 2 and no result: boom"), "app scan: exit 2 and no result: boom"),
@@ -505,6 +526,9 @@ def _demo_not_measured() -> None:
     assert not_measured("ui", "boom") == {
         "status": "not_measured", "reason": "boom", "blocking": [], "advisory": [], "viewports": [], "screenshots": [],
         "errors": [], "routes_checked": 0, "over_cap": 0, "notices": []}
+    assert not any(measured(c, not_measured(c, "boom") or {}) for c in RECORD_KEYS if c != "lighthouse")
+    assert measured("zap", {"status": "complete"}) and not measured("zap", {"status": "incomplete"})
+    assert measured("routes_signed_out", {"passed": True}) and measured("ui", {"status": "passed"})
     assert set(RECORD_KEYS) == set(scan_input.CHECKS) == {*DEV_CHECKS, *PROD_CHECKS}
     try:
         not_measured("sqlmap", "boom")

@@ -68,10 +68,10 @@ logger = logging.getLogger(__name__)
 
 # ghcr.io/ratifyr/codescan, pinned by digest: equal to .github/codescan.digest (release.yml checks it;
 # Renovate moves both in its ratifyr/images digest group).
-DEFAULT_SCAN_IMAGE = "ghcr.io/ratifyr/codescan@sha256:13fbdd110d1ae64d2f0e852758f51c28276b81decd8f577853485c5661cf6930"
+DEFAULT_SCAN_IMAGE = "ghcr.io/ratifyr/codescan@sha256:206ce468b5f7188a0ea6add365ea4053a3ba0a885109f514ad3af1fb528d0d02"
 # ghcr.io/ratifyr/appscan, the running-app checks' image (provider.run_app_scan), pinned by digest: equal to
 # .github/appscan.digest, built from the same images commit as the codescan image (ci.yml's codescan-pin check).
-DEFAULT_APP_SCAN_IMAGE = "ghcr.io/ratifyr/appscan@sha256:844dfc2650c1654bf1bf0b5c5cddb78ba49eafd5472fda212cbfd4dd11229823"
+DEFAULT_APP_SCAN_IMAGE = "ghcr.io/ratifyr/appscan@sha256:fda7bc65842fa42e857c9b23c9dc1de2faf4b7eaf108fdc201cc22d06837c8af"
 APP_SCAN_LABEL = "org.ratifyr.app-scan"
 LABEL = "org.ratifyr.scan-box"
 VOLUME_PREFIX = "aidw-scansrc-"

@@ -109,14 +109,18 @@ All notable changes to ratifyr are recorded here. The format follows
   product footer, light only, like the rest of the app.
 - **The full check runs the codescan CLI**: the scan box runs one `codescan scan --profile ratifyr`
   instead of ratifyr's own tool runner. Finding keys, rule ids, Code Health scores and gating are
-  unchanged (compared on a .NET, a Next.js and a Python repository).
+  unchanged (compared on a .NET, a Next.js and a Python repository). It scans exactly the files ratifyr
+  hands it, as before: a committed file that a `.gitignore` matches is still scanned.
 - **Running-app checks**: the end-to-end stage's records, gates and fix laps are unchanged, with these
   differences. A scan that cannot run, or an input it cannot read, leaves only the checks that
   needed it "not measured" (no failed test, no fix lap, no red gate). GET rules the plan gives the
   UI tier are now loaded by Lighthouse and the UI probe too, and a rule that makes a route anonymous
   extends the signed-out probe's anonymous list. A signed-out probe with more routes than
   `AUTH_GATE_MAX_PROBES` reports "incomplete" (not measured) instead of passing on the routes it
-  reached. `E2E_LIGHTHOUSE_TIMEOUT_SECONDS` must be 1 or more.
+  reached. `E2E_LIGHTHOUSE_TIMEOUT_SECONDS` must be 1 or more. Credentials are masked in the scan's
+  text, never in the fields the gates read (a session cookie whose value is `High` no longer hides
+  every High ZAP alert's risk); a gate field holding a value outside its vocabulary fails that check
+  (not measured).
 
 - License: ratifyr is now under the Business Source License 1.1 (`BUSL-1.1`), not MIT. Evaluation
   and non-production use are free for anyone; individuals, non-profit organizations, government
