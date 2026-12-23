@@ -33,7 +33,8 @@ PostgreSQL saver, attached at the top of run()), so a crashed run's thread state
 the next process.
 
     cd agent && uv run python run_headless.py <owner> <repo> <branch> \
-        --requirements-file req.md [--discard-sandbox] [--auth-mode MODE] [--roles-file roles.json]
+        --requirements-file req.md [--discard-sandbox] [--auth-mode MODE] [--roles-file roles.json] \
+        [--my-claude-token]
 
 Expectation: a full run is 25-40+ LLM calls -- hours of wall time and real Copilot spend.
 Docker Desktop and both tokens must survive the whole window.
@@ -66,7 +67,8 @@ logger = logging.getLogger("run_headless")
 from langchain_core.messages import HumanMessage  # noqa: E402
 from langgraph.types import Command  # noqa: E402
 
-from src import app_config, app_discovery, branch_naming, chat_model, config, config_secrets, git_ops, repo_auth_settings, repo_test_users, review_view, run_activity, runtime_settings, seats, session_store  # noqa: E402
+from ratifyr_report import redaction  # noqa: E402
+from src import app_config, app_discovery, branch_naming, chat_model, config, config_secrets, git_ops, repo_auth_settings, repo_test_users, review_view, run_activity, runtime_settings, sandbox_env, seats, session_store  # noqa: E402
 from src.graph import CONFIG_NEEDS_VALUE, POSTURE_NEEDS_ACK, POSTURE_NEEDS_ADMIN, graph  # noqa: E402
 from src.report_gate_nodes import headless_exit_code, merge_ready_of  # noqa: E402
 from src.sandbox import factory as sandbox_factory, get_sandbox_provider, registry  # noqa: E402
@@ -138,6 +140,13 @@ def _parse_args() -> argparse.Namespace:
         "--roles-file", default=None, metavar="JSON",
         help="JSON array of roles [{value, display_name, description}] replacing this repo's role "
         "catalog for THIS run only (never saved); dropping a role a test user holds exits 2",
+    )
+    parser.add_argument(
+        "--my-claude-token", action="store_true",
+        help="claude provider only: run this run's Claude turns on CLAUDE_CODE_OAUTH_TOKEN from the environment "
+        "(your own `claude setup-token`), handed to the sandbox the way the app hands a signed-in person's token "
+        "to their session; the turns count against that subscription's limits. Without it only the org key "
+        "(the vault credential or ANTHROPIC_API_KEY) is used",
     )
     return parser.parse_args()
 
@@ -304,9 +313,9 @@ async def _close_abandoned_row(thread_id: str, outcome: dict) -> None:
 
 async def _preflight_inputs(
     args: argparse.Namespace, thread_id: str,
-) -> tuple[str, str, str, str, str | None] | None:
+) -> tuple[str, str, str, str, str, str | None] | None:
     """The run's inputs, read before any row, sandbox or LLM work: (requirements, git_token,
-    active_provider, runtime_auth_token, greenfield_stack_markdown), or None
+    active_provider, runtime_auth_token, claude_token, greenfield_stack_markdown), or None
     when a pre-flight check refuses the run (exit 2)."""
     requirements = Path(args.requirements_file).read_text(encoding="utf-8")
     if not requirements.strip():
@@ -334,8 +343,15 @@ async def _preflight_inputs(
     # but there is no reason to leave even a rare cache-boundary disagreement on the table when the
     # value is already sitting right here.
     runtime_auth_token = await chat_model.get_runtime_auth_token(provider=active_provider)
-    if not git_token or not runtime_auth_token:
-        token_env_var = "ANTHROPIC_API_KEY" if active_provider == "claude" else "GITHUB_TOKEN"
+    # --my-claude-token: the operator's own subscription token, read from the environment only when
+    # asked (chat_model never reads it). _ready_sandbox hands it to the sandbox, as sessions_api does
+    # for a signed-in person; either it or the org key is enough to run.
+    claude_token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "") if args.my_claude_token else ""
+    if args.my_claude_token and (active_provider != "claude" or not claude_token):
+        logger.error("--my-claude-token needs the claude provider and CLAUDE_CODE_OAUTH_TOKEN set (root .env)")
+        return None
+    if not git_token or not (runtime_auth_token or claude_token):
+        token_env_var = "ANTHROPIC_API_KEY (or --my-claude-token)" if active_provider == "claude" else "GITHUB_TOKEN"
         logger.error("E2E_GITHUB_TOKEN and %s must both be set (root .env)", token_env_var)
         return None
     if git_token.startswith("github_pat_"):
@@ -352,7 +368,7 @@ async def _preflight_inputs(
     known, greenfield_stack_markdown = _greenfield_stack(args)
     if not known:
         return None
-    return requirements, git_token, active_provider, runtime_auth_token, greenfield_stack_markdown
+    return requirements, git_token, active_provider, runtime_auth_token, claude_token, greenfield_stack_markdown
 
 
 async def _another_ticket_open(args: argparse.Namespace, thread_id: str) -> bool:
@@ -624,7 +640,7 @@ async def _run_pipeline(args: argparse.Namespace, thread_id: str) -> int:
     pre = await _preflight_inputs(args, thread_id)
     if pre is None:
         return 2
-    requirements, git_token, active_provider, runtime_auth_token, greenfield_stack_markdown = pre
+    requirements, git_token, active_provider, runtime_auth_token, claude_token, greenfield_stack_markdown = pre
     # Same generous ceiling as main.py's AG-UI endpoint (see its own comment): LangGraph's default
     # recursion_limit=25 is far below what this pipeline's per-stage retry loops need across a
     # full run, and this call site builds its own config independent of that one.
@@ -673,7 +689,7 @@ async def _run_pipeline(args: argparse.Namespace, thread_id: str) -> int:
             logger.error("thread %s: %s", exc.session_id, exc)
             outcome.update(error="sandbox_in_use_elsewhere", refused=True)
             return 2
-        await _ready_sandbox(provider, thread_id, session, git_token, args, reopen_meta)
+        await _ready_sandbox(provider, thread_id, session, git_token, args, reopen_meta, claude_token)
         await _drive_gates(provider, thread_id, cfg, outcome, requirements, args, greenfield_stack_markdown)
     except BaseException as exc:
         # What _close_abandoned_row records when the run dies without a verdict (a failed
@@ -709,9 +725,11 @@ async def _run_pipeline(args: argparse.Namespace, thread_id: str) -> int:
 
 async def _ready_sandbox(
     provider: Any, thread_id: str, session: Any, git_token: str, args: argparse.Namespace, reopen_meta: dict[str, bool],
+    claude_token: str = "",
 ) -> None:
     """Registers the provisioned sandbox and its push token, records the seat, writes the repo's config
-    values into it (best-effort) and sets the reopen flags."""
+    values into it (best-effort), hands it the operator's own Claude token (--my-claude-token) and sets
+    the reopen flags."""
     registry.set(thread_id, session)
     git_ops.set_push_token(thread_id, git_token)
     # A headless run's seat is its token's GitHub user (design D6). Best-effort, never blocks.
@@ -723,6 +741,14 @@ async def _ready_sandbox(
         await app_config.prepare_app_env(provider, thread_id, owner=args.owner, repo=args.repo, platform=None)
     except Exception:  # noqa: BLE001 -- see comment
         logger.warning("could not write the app env files for thread %s", thread_id, exc_info=True)
+    # The turns that follow run on the operator's own plan: cli.env, which run-as-agent reads on every
+    # turn, as sessions_api._hand_claude_token writes it. Not best-effort: without it no turn has a
+    # credential. The token rides on stdin, never in a command line.
+    if claude_token:
+        redaction.register_secrets(thread_id, claude_token)
+        await sandbox_env.write_env_file(
+            provider, thread_id, {}, {"CLAUDE_CODE_OAUTH_TOKEN": claude_token}, path=sandbox_env.CLI_ENV_PATH,
+        )
     if reopen_meta:
         registry.set_meta(thread_id, **reopen_meta)
 
@@ -957,6 +983,7 @@ def _demo() -> None:
     args = argparse.Namespace(
         owner="o", repo="r", branch="main", requirements_file="", discard_sandbox=True, thread="t-owned",
         fresh_run=False, reset_e2e=False, confirm_reopen=False, greenfield_stack=None, auth_mode=None, roles_file=None,
+        my_claude_token=False,
     )
     module = sys.modules[__name__]
     with tempfile.TemporaryDirectory() as beats, patch.object(run_activity, "_HEARTBEAT_DIR", Path(beats)), \
@@ -1061,6 +1088,45 @@ def _demo() -> None:
     # The stop finished inside the beat: drained, not cancelled by asyncio.run's end.
     assert order == ["schedule", "drain", "stopped", "heartbeat exit", "close_checkpointer", "pool reset"], order
     assert registry.get("t-abandoned") is None
+
+    # --my-claude-token: the operator's subscription token is read from the env only when asked, is
+    # enough without an org key, needs the claude provider, and reaches cli.env on stdin after provision.
+    sub = "sk-ant-oat01-demo-subscription"
+    args.thread = None
+    with tempfile.TemporaryDirectory() as tmp, _demo_run_start_stubs(_get), \
+            patch.object(chat_model, "get_runtime_auth_token", AsyncMock(return_value="")), \
+            patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": sub}):
+        args.requirements_file = str(Path(tmp) / "req.md")
+        Path(args.requirements_file).write_text("add a search box", encoding="utf-8")
+        args.my_claude_token = False
+        assert asyncio.run(_preflight_inputs(args, "t-sub")) is None, "an env subscription token is never used unasked"
+        args.my_claude_token = True
+        pre = asyncio.run(_preflight_inputs(args, "t-sub"))
+        assert pre is not None and pre[3:5] == ("", sub), pre
+        with patch.object(chat_model, "get_provider", AsyncMock(return_value="copilot")):
+            assert asyncio.run(_preflight_inputs(args, "t-sub")) is None, "claude provider only"
+
+    from src.sandbox.provider import ExecResult
+
+    sent: list[tuple[str, bytes | None]] = []
+
+    class _Rec:
+        """Stand-in provider recording every sandbox exec."""
+        async def exec_in_sandbox(self, _thread: str, command: str, *, stdin: bytes | None = None, **_kw: object) -> ExecResult:
+            """Records the command and its stdin; succeeds."""
+            sent.append((command, stdin))
+            return ExecResult(0, "", "")
+
+    with patch.object(seats, "record_token_user", AsyncMock()), patch.object(app_config, "prepare_app_env", AsyncMock()):
+        asyncio.run(_ready_sandbox(_Rec(), "t-sub", SandboxSession("t-sub", "localhost", 0, ""), "gh-tok", args, {}))
+        assert not sent, "no cli.env write without the switch"
+        asyncio.run(_ready_sandbox(_Rec(), "t-sub", SandboxSession("t-sub", "localhost", 0, ""), "gh-tok", args, {}, sub))
+    ((command, stdin),) = sent
+    assert command == sandbox_env._env_write_command(sandbox_env.CLI_ENV_PATH) and sub not in command, command
+    assert stdin == f"CLAUDE_CODE_OAUTH_TOKEN={sub}\0".encode(), "the token rides on stdin"
+    assert sub in redaction.secrets_for("t-sub"), "masked in every sink"
+    registry.pop("t-sub")
+    redaction.forget_secrets("t-sub")
     print("run_headless self-check: ok")
 
 

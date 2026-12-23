@@ -475,9 +475,10 @@ def runtime_auth_env(provider: str, runtime_auth_token: str) -> list[tuple[str, 
 
     An empty runtime_auth_token yields NO pairs at all: a scan-only sandbox (the light Code Health
     report job, health_report.py) never drives an agent turn, so its container carries no model
-    credential variable, not even an empty one (spec 2026-10-08 5.1). Every agent-driving caller
-    (sessions_api.provision_session, run_headless.py) already refuses an empty token before it
-    provisions, so this branch is reachable only from a scan-only job.
+    credential variable, not even an empty one (spec 2026-10-08 5.1). An agent-driving caller
+    provisions with an empty one only when a person's own Claude subscription token goes into the
+    sandbox's cli.env right after (sessions_api.provision_session, run_headless.py --my-claude-token);
+    both refuse to provision with neither credential.
     """
     if not runtime_auth_token:
         return []
