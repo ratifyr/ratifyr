@@ -827,6 +827,55 @@ def _demo_run_start_stubs(get_session: Any) -> Iterator[None]:
         yield
 
 
+def _demo_my_claude_token(args: argparse.Namespace, get_session: Any) -> None:
+    """Self-check, last part of _demo: --my-claude-token reads the operator's subscription token from the env
+    only when asked, and _ready_sandbox writes it to cli.env on stdin (emptying cli.env without it). `get_session`
+    serves the session rows."""
+    import tempfile
+    from unittest.mock import AsyncMock, patch
+
+    from src.sandbox import SandboxSession
+    from src.sandbox.provider import ExecResult
+
+    # --my-claude-token: the operator's subscription token is read from the env only when asked, is
+    # enough without an org key, needs the claude provider, and reaches cli.env on stdin after provision.
+    sub = "sk-ant-oat01-demo-subscription"
+    args.thread = None
+    with tempfile.TemporaryDirectory() as tmp, _demo_run_start_stubs(get_session), \
+            patch.object(chat_model, "get_runtime_auth_token", AsyncMock(return_value="")), \
+            patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": sub}):
+        args.requirements_file = str(Path(tmp) / "req.md")
+        Path(args.requirements_file).write_text("add a search box", encoding="utf-8")
+        args.my_claude_token = False
+        assert asyncio.run(_preflight_inputs(args, "t-sub")) is None, "an env subscription token is never used unasked"
+        args.my_claude_token = True
+        pre = asyncio.run(_preflight_inputs(args, "t-sub"))
+        assert pre is not None and pre[3:5] == ("", sub), pre
+        with patch.object(chat_model, "get_provider", AsyncMock(return_value="copilot")):
+            assert asyncio.run(_preflight_inputs(args, "t-sub")) is None, "claude provider only"
+
+    sent: list[tuple[str, bytes | None]] = []
+
+    class _Rec:
+        """Stand-in provider recording every sandbox exec."""
+        async def exec_in_sandbox(self, _thread: str, command: str, *, stdin: bytes | None = None, **_kw: object) -> ExecResult:
+            """Records the command and its stdin; succeeds."""
+            sent.append((command, stdin))
+            return ExecResult(0, "", "")
+
+    with patch.object(seats, "record_token_user", AsyncMock()), patch.object(app_config, "prepare_app_env", AsyncMock()):
+        asyncio.run(_ready_sandbox(_Rec(), "t-sub", SandboxSession("t-sub", "localhost", 0, ""), "gh-tok", args, {}))
+        asyncio.run(_ready_sandbox(_Rec(), "t-sub", SandboxSession("t-sub", "localhost", 0, ""), "gh-tok", args, {}, sub))
+    ((cleared, no_token), (command, stdin)) = sent
+    cli_write = sandbox_env._env_write_command(sandbox_env.CLI_ENV_PATH)
+    assert cleared == cli_write and no_token == b"", "without the switch cli.env is emptied: no earlier token survives a reattach"
+    assert command == cli_write and sub not in command, command
+    assert stdin == f"CLAUDE_CODE_OAUTH_TOKEN={sub}\0".encode(), "the token rides on stdin"
+    assert sub in redaction.secrets_for("t-sub"), "masked in every sink"
+    registry.pop("t-sub")
+    redaction.forget_secrets("t-sub")
+
+
 def _demo() -> None:
     """Pure-helper self-check (imports the graph, touches no DB):
     `cd agent && uv run python -c "import run_headless; run_headless._demo()"`.
@@ -1091,45 +1140,7 @@ def _demo() -> None:
     assert order == ["schedule", "drain", "stopped", "heartbeat exit", "close_checkpointer", "pool reset"], order
     assert registry.get("t-abandoned") is None
 
-    # --my-claude-token: the operator's subscription token is read from the env only when asked, is
-    # enough without an org key, needs the claude provider, and reaches cli.env on stdin after provision.
-    sub = "sk-ant-oat01-demo-subscription"
-    args.thread = None
-    with tempfile.TemporaryDirectory() as tmp, _demo_run_start_stubs(_get), \
-            patch.object(chat_model, "get_runtime_auth_token", AsyncMock(return_value="")), \
-            patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": sub}):
-        args.requirements_file = str(Path(tmp) / "req.md")
-        Path(args.requirements_file).write_text("add a search box", encoding="utf-8")
-        args.my_claude_token = False
-        assert asyncio.run(_preflight_inputs(args, "t-sub")) is None, "an env subscription token is never used unasked"
-        args.my_claude_token = True
-        pre = asyncio.run(_preflight_inputs(args, "t-sub"))
-        assert pre is not None and pre[3:5] == ("", sub), pre
-        with patch.object(chat_model, "get_provider", AsyncMock(return_value="copilot")):
-            assert asyncio.run(_preflight_inputs(args, "t-sub")) is None, "claude provider only"
-
-    from src.sandbox.provider import ExecResult
-
-    sent: list[tuple[str, bytes | None]] = []
-
-    class _Rec:
-        """Stand-in provider recording every sandbox exec."""
-        async def exec_in_sandbox(self, _thread: str, command: str, *, stdin: bytes | None = None, **_kw: object) -> ExecResult:
-            """Records the command and its stdin; succeeds."""
-            sent.append((command, stdin))
-            return ExecResult(0, "", "")
-
-    with patch.object(seats, "record_token_user", AsyncMock()), patch.object(app_config, "prepare_app_env", AsyncMock()):
-        asyncio.run(_ready_sandbox(_Rec(), "t-sub", SandboxSession("t-sub", "localhost", 0, ""), "gh-tok", args, {}))
-        asyncio.run(_ready_sandbox(_Rec(), "t-sub", SandboxSession("t-sub", "localhost", 0, ""), "gh-tok", args, {}, sub))
-    ((cleared, no_token), (command, stdin)) = sent
-    cli_write = sandbox_env._env_write_command(sandbox_env.CLI_ENV_PATH)
-    assert cleared == cli_write and no_token == b"", "without the switch cli.env is emptied: no earlier token survives a reattach"
-    assert command == cli_write and sub not in command, command
-    assert stdin == f"CLAUDE_CODE_OAUTH_TOKEN={sub}\0".encode(), "the token rides on stdin"
-    assert sub in redaction.secrets_for("t-sub"), "masked in every sink"
-    registry.pop("t-sub")
-    redaction.forget_secrets("t-sub")
+    _demo_my_claude_token(args, _get)
     print("run_headless self-check: ok")
 
 

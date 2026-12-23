@@ -3643,32 +3643,26 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
                 self.stdin[command] = _kw.get("stdin")
                 return types.SimpleNamespace(ok=True, returncode=0, stdout="v1", stderr="")
 
-        async def _box_scan_check() -> None:
-            """Checks run_repo_scan's box half: the codescan argv and env, the report from its JSON, exit 2 with and
-            without a document, the SBOM read, and which tools open a box at all."""
-            from contextlib import asynccontextmanager
-            from unittest.mock import patch as _patch
+        # run_repo_scan's box half, in four checks: the codescan argv and env with the report from its JSON and the
+        # SBOM read; exit 2 with and without a document; which tools open a box at all; churn hotspots.
+        from contextlib import asynccontextmanager
+        from unittest.mock import patch as _patch
 
-            _rt, _opened = f"{EXTRACT_ROOT}/" + "a" * 40, []
+        _rt, _opened = f"{EXTRACT_ROOT}/" + "a" * 40, []
+        _five = ["bandit", "gitleaks", "nosem", "scc", "syft"]
 
-            def _opener(box: Any) -> Any:
-                """A stub for scan_box.open_box that records what it was opened on and yields `box`."""
-                @asynccontextmanager
-                async def _open_box(provider: Any, thread_id: str, *, source: str | None, lifetime_seconds: int) -> Any:
-                    """Records the open and yields the box fake."""
-                    _opened.append((provider, source))
-                    yield box
-                return _open_box
+        def _opener(box: Any) -> Any:
+            """A stub for scan_box.open_box that records what it was opened on and yields `box`."""
+            @asynccontextmanager
+            async def _open_box(provider: Any, thread_id: str, *, source: str | None, lifetime_seconds: int) -> Any:
+                """Records the open and yields the box fake."""
+                _opened.append((provider, source))
+                yield box
+            return _open_box
 
-            _five = ["bandit", "gitleaks", "nosem", "scc", "syft"]
-            _fake, _box = _Fake(), _Box(1, json.dumps(_recorded), '{"event": "done", "gating": 1, "health": null}\n')
-            _policy = [{"tool": "bandit", "rule_id": "B605", "paths": []}]
-            with _patch.object(scan_box, "open_box", _opener(_box)), _patch.object(workflow_config, "LIZARD_MAX_CCN", 17):
-                _rep = await run_repo_scan(_fake, "t", tools=_five, root=_rt, scan_policy=_policy,
-                                           gitleaks_extra_stopwords=("e2e-smoke",))
-            # (1) The argv: the ratifyr profile, JSON, only the selected box tools, the allowlist only when it has
-            # entries, the SBOM to the box's tmpfs, no --policy; -e for every tuned setting, read live.
-            (_cmd, _who, _limit, _env), (_sbom_read, *_) = _box.calls
+        def _assert_box_argv(_cmd: str, _who: str, _limit: Any, _env: dict[str, str]) -> None:
+            """(1) The argv: the ratifyr profile, JSON, only the selected box tools, the allowlist only when it has
+            entries, the SBOM to the box's tmpfs, no --policy; -e for every tuned setting, read live."""
             assert shlex.split(_cmd) == [
                 CODESCAN_CLI, "scan", "/scan/tree", "--profile", "ratifyr", "--tools", "bandit,gitleaks,nosem,scc,syft",
                 "--format", "json", "--progress", "--resolved-tree", "--sbom", "/scan/tree/agent-work/sbom.json",
@@ -3687,6 +3681,16 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
             assert "--gitleaks" not in codescan_command(["scc"], root_mode=True, gitleaks_extra_stopwords=("w",))
             assert "--sbom" not in codescan_command(["scc"], root_mode=True) and "--policy" not in _cmd
             assert all("--resolved-tree" in shlex.split(codescan_command(["scc"], root_mode=m)) for m in (True, False))
+
+        async def _box_scan_check() -> None:
+            """Checks run_repo_scan's box half: the codescan argv and env, the report from its JSON and the SBOM read."""
+            _fake, _box = _Fake(), _Box(1, json.dumps(_recorded), '{"event": "done", "gating": 1, "health": null}\n')
+            _policy = [{"tool": "bandit", "rule_id": "B605", "paths": []}]
+            with _patch.object(scan_box, "open_box", _opener(_box)), _patch.object(workflow_config, "LIZARD_MAX_CCN", 17):
+                _rep = await run_repo_scan(_fake, "t", tools=_five, root=_rt, scan_policy=_policy,
+                                           gitleaks_extra_stopwords=("e2e-smoke",))
+            (_cmd, _who, _limit, _env), (_sbom_read, *_) = _box.calls
+            _assert_box_argv(_cmd, _who, _limit, _env)
             # (2) The report: every raw_findings entry but the platform-written one, a policy-scoped one included
             # (Code Health's set drops it), codescan's metrics, tools, direct dependencies and dedupe count.
             assert _opened == [(_fake, _rt)], _opened
@@ -3702,6 +3706,8 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
             assert [s for c, s in _fake.stdin.items() if SBOM_PATH in c] == [_sbom_text.encode()], _fake.stdin
             assert not [c for c in _fake.commands if "agent-work" in c], _fake.commands
 
+        async def _box_exit_check() -> None:
+            """Checks codescan's exit 2: with a document the degraded tool is failed; without one every box tool is."""
             # (3) Exit 2 with a document: the degraded tool is failed, every finding kept, no SBOM read.
             _degraded = {**_recorded, "tools": [*_recorded["tools"][:4], _cs_run("syft", "failed", "syft exited 1")],
                          "summary": {**_recorded["summary"], "degraded": ["syft"]}}
@@ -3724,6 +3730,9 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
             assert _notes["scc"][1] == "codescan exited 2 with no result: codescan: error: <redacted> <redacted>", _notes
             assert not _rep3.findings and set(_rep3.summary()["degraded"]) >= {"bandit"}
 
+        async def _box_open_check() -> None:
+            """Checks which requests open a box: a sandbox-only one opens none, and a box that cannot start fails its
+            tools without raising."""
             # (4) A sandbox-only request opens no box; a box that cannot start fails its tools, never raises.
             def _no_open(*_a: Any, **_k: Any) -> Any:
                 """Stub for scan_box.open_box that must not be reached."""
@@ -3748,6 +3757,8 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
             assert "checkov" in _failed.summary()["degraded"], _status
             assert any("dotnet build" in c for c in _here.commands), "the sandbox's own tools still run"
 
+        async def _box_churn_check() -> None:
+            """Checks churn hotspots: codescan's complexity_by_path joins git-churn's files."""
             # (5) Churn hotspots: codescan's complexity_by_path (the box's lizard) joins git-churn's files (the
             # sandbox's) through codescan's own _assemble_metrics; null (lizard did not run) gives ccn 0.
             class _ChurnFake(_Fake):
@@ -3772,6 +3783,9 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
             assert _rep5.metrics.keys() == {"size", "churn"}, "no complexity section when lizard did not run"
 
         asyncio.run(_box_scan_check())
+        asyncio.run(_box_exit_check())
+        asyncio.run(_box_open_check())
+        asyncio.run(_box_churn_check())
 
         async def _live_tree_check() -> None:
             """Checks the sandbox tools on the live tree: output dirs are the agent's own, builds and restores run
@@ -3788,6 +3802,10 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
             assert all(_live.who[c] == "agent:verify" for c in _live.commands if "find . " in c), "applicability probes read the tree"
             assert {s.runs_as for s in TOOLS} == {"agent:verify", "agent"}
             assert {s.name for s in TOOLS if s.runs_as == "agent"} == {"dotnet-docs", "outdated"}, "only builds and restores"
+            _assert_tree_build_lock(_live)
+
+        def _assert_tree_build_lock(_live: Any) -> None:
+            """A tool that writes the tree's build output holds the tree-build lock; one that only reads it does not."""
             # A tool that writes the tree's build output holds the sandbox's tree-build lock, in turn with the
             # coverage run (thread ecb28cdf), and its exec's limit covers the lock wait. A tool that only reads the
             # tree runs exactly as before. Every locker is uid agent (any launcher mode), so one uid creates and
@@ -3799,6 +3817,9 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
             assert _live.limits.get(tool_shell(_docs)) == _docs_limit > _limit, _live.limits
             assert _live.limits.get(tool_shell(_build_git_churn_command())) == _limit, _live.limits
             assert [c for c in _live.commands if FLOCK in c] == [tool_shell(_docs)], "only the build takes the lock"
+
+        def _assert_version_probes() -> None:
+            """Every version probe passes the platform refusals and names a root-owned binary by absolute path."""
             # Every version probe passes the platform refusals and names a root-owned binary by absolute path
             # (outdated's is a bare echo).
             for _spec in TOOLS:
@@ -3806,6 +3827,8 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
                 assert _spec.name == "outdated" or _spec.version_command.startswith("/usr/bin/"), _spec.version_command
             assert _build_git_churn_command().startswith("/usr/bin/git log ")
 
+        async def _toolchain_check() -> None:
+            """Checks toolchain_lines: one exec of the probe box's codescan, its lines collapsed and sorted."""
             # toolchain_lines: `codescan tools` and `codescan version` in one exec, collapsed and sorted.
             from unittest.mock import patch as _patch
 
@@ -3827,6 +3850,8 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
                 assert await toolchain_lines(_ProbeBox(127, "sh: codescan: not found"), "t") == ["codescan missing"]
 
         asyncio.run(_live_tree_check())
+        _assert_version_probes()
+        asyncio.run(_toolchain_check())
 
         # --- cancel_background_refresh: the final measurement's guard against a racing refresh ------
         async def _cancel_check() -> None:
