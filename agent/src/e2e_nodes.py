@@ -6362,7 +6362,7 @@ def _demo_app_scan_not_measured() -> None:
     # field outside its vocabulary) that still reads complete is not measured, never a met criterion 13.
     partial = {"status": "incomplete", "boot": "production", "alerts": [{"risk": "Medium"}], "reason": "deadline"}
     assert _check_record("zap", {"checks": {"zap": {"status": "failed", "reason": "deadline"}}, "zap": partial}, "") == ("failed", partial)
-    odd = appscan_scan.mask_result({"summary": {"degraded": []}, "checks": {"zap": {"status": "ok"}},
+    odd = appscan_scan.mask_result({"summary": {"degraded": []}, "findings": [], "checks": {"zap": {"status": "ok"}},
                                     "zap": {"status": "complete", "boot": "production", "alerts": [{"risk": "Severe"}]}}, [])
     status, record = _check_record("zap", odd, "")
     assert status == "failed" and record == app_scan.not_measured("zap", odd["checks"]["zap"]["reason"]), record

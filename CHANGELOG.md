@@ -110,7 +110,10 @@ All notable changes to ratifyr are recorded here. The format follows
 - **The full check runs the codescan CLI**: the scan box runs one `codescan scan --profile ratifyr`
   instead of ratifyr's own tool runner. Finding keys, rule ids, Code Health scores and gating are
   unchanged (compared on a .NET, a Next.js and a Python repository). It scans exactly the files ratifyr
-  hands it, as before: a committed file that a `.gitignore` matches is still scanned.
+  hands it, as before: a committed file that a `.gitignore` matches is still scanned. One difference:
+  secrets are searched in every committed file, vendored and build folders included (`vendor/`,
+  `dist/`, a committed `node_modules/`), and a secret there gates the run; vulnerability and code
+  findings in those folders still do not.
 - **Running-app checks**: the end-to-end stage's records, gates and fix laps are unchanged, with these
   differences. A scan that cannot run, or an input it cannot read, leaves only the checks that
   needed it "not measured" (no failed test, no fix lap, no red gate). GET rules the plan gives the

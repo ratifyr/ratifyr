@@ -1043,8 +1043,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | querystring-es3 | UNKNOWN | MIT |
 | quick-format-unescaped | 4.0.4 | MIT |
 | range-parser | 1.2.1 | MIT |
-| ratifyr-appscan | 1.0.3 | MIT |
-| ratifyr-codescan | 1.2.2 | MIT |
+| ratifyr-appscan | 1.0.4 | MIT |
+| ratifyr-codescan | 1.3.0 | MIT |
 | ratifyr-report | 1.1.0 | MIT |
 | raw-body | 3.0.2 | MIT |
 | raw-body | UNKNOWN | MIT |

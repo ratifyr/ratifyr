@@ -68,10 +68,10 @@ logger = logging.getLogger(__name__)
 
 # ghcr.io/ratifyr/codescan, pinned by digest: equal to .github/codescan.digest (release.yml checks it;
 # Renovate moves both in its ratifyr/images digest group).
-DEFAULT_SCAN_IMAGE = "ghcr.io/ratifyr/codescan@sha256:206ce468b5f7188a0ea6add365ea4053a3ba0a885109f514ad3af1fb528d0d02"
+DEFAULT_SCAN_IMAGE = "ghcr.io/ratifyr/codescan@sha256:a525fd137e7af6cf4eebeeadf3765800143ec1f27d411b550716e3302ed03fd2"
 # ghcr.io/ratifyr/appscan, the running-app checks' image (provider.run_app_scan), pinned by digest: equal to
 # .github/appscan.digest, built from the same images commit as the codescan image (ci.yml's codescan-pin check).
-DEFAULT_APP_SCAN_IMAGE = "ghcr.io/ratifyr/appscan@sha256:fda7bc65842fa42e857c9b23c9dc1de2faf4b7eaf108fdc201cc22d06837c8af"
+DEFAULT_APP_SCAN_IMAGE = "ghcr.io/ratifyr/appscan@sha256:681ac878b18b15e0ac9a0d76d1c37de86d15574c741f9f765b0a3cea7de14daf"
 APP_SCAN_LABEL = "org.ratifyr.app-scan"
 # A scanner container's own fresh /tmp, private to it (its root is read-only): the box's and an app scan's.
 PRIVATE_TMP = ("--tmpfs", "/tmp")

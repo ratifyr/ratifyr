@@ -252,10 +252,17 @@ async def run(provider: Any, thread_id: str, doc: dict[str, Any]) -> tuple[dict[
         why = redaction.mask_known(f"the app scan could not run: {exc}", every)
         logger.warning("app scan for thread_id=%s: %s", thread_id, why)  # masked, no traceback: it would not be
         return None, why
-    if got.result is None or not isinstance(got.result.get("checks"), dict):
+    if not _readable(got.result):
         return None, redaction.mask_known(got.error or "the app scan printed no result", every)
     result: dict[str, Any] = appscan_scan.mask_result(got.result, every)
     return result, ""
+
+
+def _readable(result: Any) -> bool:
+    """Whether `result` has the shape appscan prints (checks, findings and summary), so mask_result and every gate
+    can read it; anything else is a run that printed no result, never a crash."""
+    return (isinstance(result, dict) and isinstance(result.get("checks"), dict)
+            and isinstance(result.get("findings"), list) and isinstance(result.get("summary"), dict))
 
 
 def _thread_secrets(loaded: dict[str, Any]) -> list[str]:
@@ -435,26 +442,31 @@ def _demo_run(doc: dict[str, Any]) -> None:
 
     from .sandbox.provider import AppScanRun
 
-    box = _Box(outcome=AppScanRun({"checks": {}, "auth_check": {"feedback": f"saw {_COOKIE} and {_STORED}"}}, (), ""))
+    empty = {"summary": {"degraded": []}, "findings": [], "checks": {}}
+    box = _Box(outcome=AppScanRun({**empty, "auth_check": {"feedback": f"saw {_COOKIE} and {_STORED}"}}, (), ""))
     result, why = asyncio.run(run(box, _TID, doc))
     sent, deadline, known = box.scans[0]
     assert sent is doc and deadline == config.APP_SCAN_DEADLINE_SECONDS and why == "", (deadline, why)
     assert {_COOKIE, "planted-cookie-bbbb", "planted-bearer-aaaa", _BEARER} <= known, "registered before the call"
-    assert result == {"checks": {}, "auth_check": {"feedback": "saw <redacted> and <redacted>"}}, result
+    assert result == {**empty, "auth_check": {"feedback": "saw <redacted> and <redacted>"}}, result
     assert _STORED not in known and _STORED not in redaction.secrets_for(_TID), "a localStorage value is masked here only"
-    # appscan's own masking: a closed field keeps its value; one outside its vocabulary is masked and fails its check.
-    odd = AppScanRun({"summary": {"degraded": []}, "checks": {"zap": {"status": "ok"}},
+    # appscan's own masking: a field outside its vocabulary fails its check closed (no record, no findings, the
+    # summary worked out again); the other checks' findings keep their closed fields and lose the credentials.
+    odd = AppScanRun({"summary": {"degraded": [], "gating": 2}, "checks": {"zap": {"status": "ok"}},
+                      "findings": [{"tool": "zap", "gating": True}, {"tool": "routes", "gating": True, "title": f"near {_COOKIE}"}],
                       "zap": {"alerts": [{"risk": "High", "name": f"near {_COOKIE}"}, {"risk": _COOKIE}]}}, (), "")
     result, why = asyncio.run(run(_Box(outcome=odd), _TID, doc))
-    assert result is not None and why == "" and result["zap"]["alerts"] == [
-        {"risk": "High", "name": "near <redacted>"}, {"risk": "<redacted>"}], result
+    assert result is not None and why == "" and result["zap"] is None, result
+    assert result["findings"] == [{"tool": "routes", "gating": True, "title": "near <redacted>"}], result
     assert result["checks"]["zap"]["status"] == "failed" and result["summary"]["degraded"] == ["zap"], result
+    assert result["summary"]["gating"] == 1, result
     for outcome, want in ((RuntimeError(f"app scan: not supported near {_COOKIE} or {_STORED}"),
                            "the app scan could not run: app scan: not supported near <redacted> or <redacted>"),
                           (AppScanRun(None, (), "app scan: exit 2 and no result: boom"), "app scan: exit 2 and no result: boom"),
-                          (AppScanRun({"oops": 1}, (), ""), "the app scan printed no result")):
+                          (AppScanRun({"oops": 1}, (), ""), "the app scan printed no result"),
+                          (AppScanRun({"checks": {}, "findings": {}, "summary": {}}, (), ""), "the app scan printed no result")):
         assert asyncio.run(run(_Box(outcome=outcome), _TID, doc)) == (None, want), want
-    refused = _Box(outcome=AppScanRun({"checks": {}}, (), ""))
+    refused = _Box(outcome=AppScanRun(empty, (), ""))
     result, why = asyncio.run(run(refused, _TID, {**doc, "targets": [{"url": "ftp://x"}]}))
     assert result is None and "refused the input document" in why and "targets[0].url" in why and not refused.scans, why
     try:
