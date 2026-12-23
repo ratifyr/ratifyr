@@ -1120,13 +1120,7 @@ def _demo_provision_capabilities_d12(agent_command: Any, sent: Any, create) -> N
     caps = [create[i + 1] for i, arg in enumerate(create) if arg == "--cap-add"]
     assert create[create.index("--cap-drop") + 1] == "ALL" and caps == list(SANDBOX_CAPABILITIES), create
     assert f"seccomp={SECCOMP_PROFILE}" in create and SECCOMP_PROFILE.is_file(), create
-    # The launcher test (run-as-agent.test.sh) starts its sandboxes with this same set and profile: with
-    # Docker's defaults root kept CAP_DAC_OVERRIDE there, and a launcher that could not read vscode's env
-    # files in a real sandbox passed it (2026-12-22).
-    launcher_test = (Path(__file__).parents[2] / "sandbox-image" / "test" / "run-as-agent.test.sh").read_text(encoding="utf-8")
-    cap_line = next(line.split() for line in launcher_test.splitlines() if "--cap-drop" in line)
-    assert cap_line == ["--cap-drop", "ALL", *(a for cap in SANDBOX_CAPABILITIES for a in ("--cap-add", cap)), "\\"], cap_line
-    assert '--security-opt "seccomp=$SECCOMP"' in launcher_test and "/../../src/sandbox/seccomp.json" in launcher_test
+    _demo_launcher_test_capabilities()
     assert create[create.index("--pull") + 1] == "missing" and create[-1] == DEFAULT_IMAGE, create
     steps = [
         "start" if a[0] == "start" else "rule" if a[0] == "run" else "marker" if a[-1] == _NET_MARKER
@@ -1134,6 +1128,16 @@ def _demo_provision_capabilities_d12(agent_command: Any, sent: Any, create) -> N
         for a in sent
     ]
     assert [s for s in steps if s] == ["start", "rule", "marker", "ready", "uid"], steps
+
+
+def _demo_launcher_test_capabilities() -> None:
+    """The launcher test (run-as-agent.test.sh) starts its sandboxes with the sandbox's capability set and seccomp
+    profile: with Docker's defaults root kept CAP_DAC_OVERRIDE there, and a launcher that could not read vscode's
+    env files in a real sandbox passed it (2026-12-22)."""
+    launcher_test = (Path(__file__).parents[2] / "sandbox-image" / "test" / "run-as-agent.test.sh").read_text(encoding="utf-8")
+    cap_line = next(line.split() for line in launcher_test.splitlines() if "--cap-drop" in line)
+    assert cap_line == ["--cap-drop", "ALL", *(a for cap in SANDBOX_CAPABILITIES for a in ("--cap-add", cap)), "\\"], cap_line
+    assert '--security-opt "seccomp=$SECCOMP"' in launcher_test and "/../../src/sandbox/seccomp.json" in launcher_test
 
 
 def _demo_provision_network_rule(

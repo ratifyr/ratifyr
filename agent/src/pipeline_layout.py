@@ -315,19 +315,42 @@ def _assert_sandbox_codescan(dockerfile: str, leaves: list[Path]) -> None:
     stage fetches the very commit agent/uv.lock pins for ratifyr-codescan, so a Stop hook and the agent run the same
     code."""
     import re
-    import sys
-
-    import codescan
 
     line = re.search(r"^COPY --from=codescan-src (.+) /opt/aidw-hooks/codescan/$", dockerfile, flags=re.M)
     assert line, "no `COPY --from=codescan-src <files> /opt/aidw-hooks/codescan/` line in the sandbox Dockerfile"
     copied = set(line.group(1).split())
     for leaf in leaves:
-        for module, names, level in _imports(leaf):
-            if level or (module != "codescan" and not module.startswith("codescan.")):
-                continue
-            for wanted in names if module == "codescan" else [module.split(".")[1]]:
-                assert f"{wanted}.py" in copied, f"{leaf.name} imports codescan.{wanted}, which the sandbox Dockerfile does not COPY"
+        for wanted in _codescan_modules_imported(leaf):
+            assert f"{wanted}.py" in copied, f"{leaf.name} imports codescan.{wanted}, which the sandbox Dockerfile does not COPY"
+    _assert_codescan_hooks_and_stdlib(copied)
+    lock = (Path(__file__).resolve().parents[1] / "uv.lock").read_text(encoding="utf-8")
+    locked = re.search(r"images\.git\?subdirectory=codescan&rev=([0-9a-f]{40})", lock)
+    added = re.search(r"^ADD https://github\.com/ratifyr/images\.git#([0-9a-f]{40}):codescan/src/codescan /$", dockerfile, flags=re.M)
+    assert locked and added and locked.group(1) == added.group(1), (
+        "the sandbox Dockerfile's codescan-src commit must equal the ratifyr-codescan commit agent/uv.lock pins: "
+        f"{added and added.group(1)} vs {locked and locked.group(1)}")
+
+
+def _codescan_modules_imported(leaf: Path) -> list[str]:
+    """The codescan modules one sandbox leaf imports: `import codescan.x` / `from codescan.x import` give x, `from
+    codescan import x` gives x."""
+    wanted: list[str] = []
+    for module, names, level in _imports(leaf):
+        if not level and module == "codescan":
+            wanted += names
+        elif not level and module.startswith("codescan."):
+            wanted.append(module.split(".")[1])
+    return wanted
+
+
+def _assert_codescan_hooks_and_stdlib(copied: set[str]) -> None:
+    """Every codescan module a hook runs (`pyHelper("codescan/x.py")`) is COPYed, and every COPYed one imports only the
+    standard library."""
+    import re
+    import sys
+
+    import codescan
+
     hooks = Path(__file__).resolve().parents[1] / "sandbox-image" / "hooks"
     run = {(hook.name, name) for hook in hooks.glob("*.mjs")
            for name in re.findall(r'pyHelper\("codescan/(\w+\.py)"', hook.read_text(encoding="utf-8"))}
@@ -340,12 +363,6 @@ def _assert_sandbox_codescan(dockerfile: str, leaves: list[Path]) -> None:
             assert not level and module.split(".")[0] in sys.stdlib_module_names, (
                 f"codescan/{name} is COPYed into the sandbox alone but imports {'.' * level}{module}: only the standard "
                 "library is there")
-    lock = (Path(__file__).resolve().parents[1] / "uv.lock").read_text(encoding="utf-8")
-    locked = re.search(r"images\.git\?subdirectory=codescan&rev=([0-9a-f]{40})", lock)
-    added = re.search(r"^ADD https://github\.com/ratifyr/images\.git#([0-9a-f]{40}):codescan/src/codescan /$", dockerfile, flags=re.M)
-    assert locked and added and locked.group(1) == added.group(1), (
-        "the sandbox Dockerfile's codescan-src commit must equal the ratifyr-codescan commit agent/uv.lock pins: "
-        f"{added and added.group(1)} vs {locked and locked.group(1)}")
 
 
 def _unreferenced_checks(checks: list[Check]) -> list[str]:

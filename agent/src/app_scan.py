@@ -140,17 +140,26 @@ def input_routes(
         method, path = route_model.split_method(str(raw))
         add(path, "api", method, "api")
     for rule in rules:
-        if not isinstance(rule, dict) or route_model.unprobeable(rule):
-            continue
-        method = str(rule.get("method") or "*").upper()
-        write = method not in ("*", "GET")
-        if write and not method.isalpha():
-            continue  # the schema takes letters only
-        add(rule.get("route_as_written") or rule.get("route"), "api" if rule.get("origin") == "api" else "ui",
-            method if write else "GET", "rule_write" if write else "rule",
-            **({"access": rule["access"]} if rule.get("access") in _ACCESS else {}),
-            roles=[str(role) for role in rule.get("roles") or []])
+        entry = _rule_route(rule)
+        if entry:
+            add(**entry)
     return out
+
+
+def _rule_route(rule: Any) -> dict[str, Any] | None:
+    """input_routes' arguments for one plan access rule, or None when route_model.unprobeable refuses it or its
+    write method is not letters (the schema takes letters only)."""
+    if not isinstance(rule, dict) or route_model.unprobeable(rule):
+        return None
+    method = str(rule.get("method") or "*").upper()
+    write = method not in ("*", "GET")
+    if write and not method.isalpha():
+        return None
+    return {"path": rule.get("route_as_written") or rule.get("route"),
+            "tier": "api" if rule.get("origin") == "api" else "ui",
+            "method": method if write else "GET", "source": "rule_write" if write else "rule",
+            **({"access": rule["access"]} if rule.get("access") in _ACCESS else {}),
+            "roles": [str(role) for role in rule.get("roles") or []]}
 
 
 def input_credentials(states: dict[str, dict[str, Any]], bearer: str | None) -> list[dict[str, Any]]:

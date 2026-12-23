@@ -1442,7 +1442,7 @@ async def _signed_out_probe(
         result, why = await app_scan.run(provider, thread_id, doc)
     status, record = _check_record(check, result, why)
     if status == "not_applicable":  # R51: a pass needs a route proven protected, and none needs sign-in
-        passed, feedback = appscan_probe._auth_feedback([], False, 0, 0)  # noqa: SLF001 -- appscan's own text
+        passed, feedback = appscan_probe._auth_feedback([], False)  # noqa: SLF001 -- appscan's own text
         record = {"spa_shell": False, "probed": 0, "dropped_over_cap": 0, "verdicts": [], "passed": passed,
                   "feedback": feedback}
     if status != "ok":  # not appscan's measured record: the allowlist is the caller's
@@ -2934,53 +2934,23 @@ async def _production_scans(
         scope = await _run_scope(provider, thread_id, state) if ui_app else _RunScope()
         states, unready = await _prod_scan_sessions(provider, thread_id, personas, config_dir, saved)
         readable = {_auth_file(config_dir, p) for p in personas if p.get("slug") in states}
-        rule_paths = [str(r.get("route_as_written") or r.get("route")) for r in rules
-                      if isinstance(r, dict) and (r.get("route_as_written") or r.get("route"))]
-        paths = list(dict.fromkeys([*routes, *rule_paths]))
+        paths = _known_paths(routes, rules)
         route_states = _route_storage_states(paths, rules, personas, config_dir, readable)
         touched = _touched_routes(paths, scope)
-        local_ui = None  # the UI probe's record when appscan is not asked for it
-        if ui_app and "design" not in state:
-            local_ui = {**(app_scan.not_measured("ui", "this run started before the runtime UI probe existed") or {}),
-                        "status": "skipped"}
-        elif ui_app and scope.error:
-            local_ui = app_scan.not_measured("ui", f"the UI probe could not run: {_masked(thread_id, scope.error)}")
+        local_ui = _local_ui_record(thread_id, state, scope) if ui_app else None
         groups = _prod_scan_groups(rows, f"http://localhost:{primary['port']}", lighthouse=ui_app,
                                    ui=ui_app and local_ui is None)
-        bearer = next((r["credential"]["header_value"] for r in rows if r["tier"] == "api" and r["credential"]), None)
-        try:
-            doc_routes = app_scan.input_routes(
-                ui_routes=routes, launch_routes=list(launch.routes or []),
-                api_routes=list(getattr(launch, "api_routes", None) or []), rules=rules, touched=touched,
-                personas_by_route={path: (persona or {}).get("slug") for path, (_file, persona) in route_states.items()},
-            )
-            credentials = app_scan.input_credentials(states, bearer)
-        except Exception as exc:  # noqa: BLE001 -- a document that cannot be built is a measurement gap, never a crash
-            logger.warning("production-boot checks: the app scan could not be prepared for thread_id=%s", thread_id, exc_info=True)
-            doc_routes, credentials = [], []
-            unready = unready or f"the app scan could not be prepared: {_masked(thread_id, str(exc))}"
+        doc_routes, credentials, unready = _prod_scan_inputs(
+            thread_id, launch, rows, states, unready, routes=routes, rules=rules, touched=touched, route_states=route_states)
         got.update(await _prod_scan_results(
             provider, thread_id, state, e2e, groups=groups, anonymous=anonymous, idp_overrides=idp_overrides,
             app_env=app_env, sess_row=sess_row, credentials=credentials, routes=doc_routes, unready=unready,
         ))
         if ui_app:
-            record = got.get("lighthouse", ("failed", None))[1]
-            e2e["lighthouse"] = {**record, "boot": primary["boot"]} if record else None
-            # appscan names each scored page by its concrete path (/notes/1 for /notes/{id}, no query), and marks
-            # touched the concrete paths of the routes marked touched: compare on that same form, and find each
-            # page's session the way appscan does (the first route that names the page).
-            page_states: dict[str, tuple[str | None, dict[str, Any] | None]] = {}
-            for path, seat in route_states.items():
-                for page in appscan_routes.concrete_paths(path):
-                    page_states.setdefault(page, seat)
-            _record_lighthouse_failures(e2e, page_states, {p for r in touched for p in appscan_routes.concrete_paths(r)})
-            over_cap = max(0, len(appscan_lighthouse.lighthouse_routes(
-                routes, anonymous, "saved" if states else None, e2e.get("idp_url") or "")) - workflow_config.E2E_ROUTES_MAX)
-            ui_status, ui_record = got.get("ui") or ("local", local_ui)
-            await _store_ui_probe(
-                provider, thread_id, state, e2e, status=ui_status, record=ui_record, scope=scope,
-                port=primary["port"], runner=runner, over_cap=over_cap, stamp=(run_id, lap),
-                sessions=lambda found: _route_storage_states(found, rules, personas, config_dir, readable),
+            await _store_prod_browser_records(
+                provider, thread_id, state, e2e, got, primary=primary, route_states=route_states, touched=touched,
+                routes=routes, anonymous=anonymous, signed_in=bool(states), local_ui=local_ui, scope=scope, runner=runner,
+                stamp=(run_id, lap), sessions=lambda found: _route_storage_states(found, rules, personas, config_dir, readable),
             )
     await _store_prod_routes(provider, thread_id, e2e, got["routes"], rows=rows, unchecked=unchecked, stamp=(run_id, lap))
     zap = app_scan.stamped(got["zap"][1], run_id, lap) or {}
@@ -2988,6 +2958,73 @@ async def _production_scans(
     # Every alert the fixer is sent (Medium, High, Low; any status) enters the run's found-but-fixed ledger
     # (survives the next lap's reset of e2e["zap"]); the report diffs it against the final scan's.
     e2e["dast_ever_blocking"] = {**(e2e.get("dast_ever_blocking") or {}), **zap_report.fixable_fingerprints(zap)}
+
+
+
+def _known_paths(routes: list[str], rules: list[dict[str, Any]]) -> list[str]:
+    """Every route the run knows, once each: the launch report's and the specs' (`routes`), then each plan access
+    rule's route as written."""
+    rule_paths = [str(r.get("route_as_written") or r.get("route")) for r in rules
+                  if isinstance(r, dict) and (r.get("route_as_written") or r.get("route"))]
+    return list(dict.fromkeys([*routes, *rule_paths]))
+
+
+def _local_ui_record(thread_id: str, state: dict[str, Any], scope: Any) -> dict[str, Any] | None:
+    """The UI probe's record on a UI stack when appscan is not asked for it: skipped on a run that started before
+    the probe existed, not measured when the run's scope could not be read; else None (appscan runs it)."""
+    if "design" not in state:
+        return {**(app_scan.not_measured("ui", "this run started before the runtime UI probe existed") or {}),
+                "status": "skipped"}
+    if scope.error:
+        return app_scan.not_measured("ui", f"the UI probe could not run: {_masked(thread_id, scope.error)}")
+    return None
+
+
+def _prod_scan_inputs(
+    thread_id: str, launch: Any, rows: list[dict[str, Any]], states: dict[str, dict[str, Any]], unready: str, *,
+    routes: list[str], rules: list[dict[str, Any]], touched: set[str], route_states: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """(document routes, credentials, unready) for the production scan: the routes app_scan.input_routes builds and
+    the ui sessions plus the api bearer app_scan.input_credentials does. One that cannot be built leaves both empty
+    and `unready` naming why (unless it already did): a measurement gap, never a crash."""
+    bearer = next((r["credential"]["header_value"] for r in rows if r["tier"] == "api" and r["credential"]), None)
+    try:
+        doc_routes = app_scan.input_routes(
+            ui_routes=routes, launch_routes=list(launch.routes or []),
+            api_routes=list(getattr(launch, "api_routes", None) or []), rules=rules, touched=touched,
+            personas_by_route={path: (persona or {}).get("slug") for path, (_file, persona) in route_states.items()},
+        )
+        return doc_routes, app_scan.input_credentials(states, bearer), unready
+    except Exception as exc:  # noqa: BLE001 -- a document that cannot be built is a measurement gap, never a crash
+        logger.warning("production-boot checks: the app scan could not be prepared for thread_id=%s", thread_id, exc_info=True)
+        return [], [], unready or f"the app scan could not be prepared: {_masked(thread_id, str(exc))}"
+
+
+async def _store_prod_browser_records(
+    provider: Any, thread_id: str, state: dict[str, Any], e2e: dict[str, Any],
+    got: dict[str, tuple[str, dict[str, Any] | None]], *, primary: dict[str, Any], route_states: dict[str, Any],
+    touched: set[str], routes: list[str], anonymous: list[str], signed_in: bool, local_ui: dict[str, Any] | None,
+    scope: Any, runner: str, stamp: tuple[Any, Any], sessions: Any,
+) -> None:
+    """On a UI stack, stores the production boot's Lighthouse record (with its boot) and failures, and the UI
+    probe's record (_store_ui_probe; `local_ui` when appscan was not asked for it)."""
+    record = got.get("lighthouse", ("failed", None))[1]
+    e2e["lighthouse"] = {**record, "boot": primary["boot"]} if record else None
+    # appscan names each scored page by its concrete path (/notes/1 for /notes/{id}, no query), and marks
+    # touched the concrete paths of the routes marked touched: compare on that same form, and find each
+    # page's session the way appscan does (the first route that names the page).
+    page_states: dict[str, tuple[str | None, dict[str, Any] | None]] = {}
+    for path, seat in route_states.items():
+        for page in appscan_routes.concrete_paths(path):
+            page_states.setdefault(page, seat)
+    _record_lighthouse_failures(e2e, page_states, {p for r in touched for p in appscan_routes.concrete_paths(r)})
+    over_cap = max(0, len(appscan_lighthouse.lighthouse_routes(
+        routes, anonymous, "saved" if signed_in else None, e2e.get("idp_url") or "")) - workflow_config.E2E_ROUTES_MAX)
+    ui_status, ui_record = got.get("ui") or ("local", local_ui)
+    await _store_ui_probe(
+        provider, thread_id, state, e2e, status=ui_status, record=ui_record, scope=scope,
+        port=primary["port"], runner=runner, over_cap=over_cap, stamp=stamp, sessions=sessions,
+    )
 
 
 # The checks that read the document's identity.ca_pem: appscan hands it only to curl (--cacert), in the signed-out
@@ -3014,47 +3051,67 @@ async def _prod_scan_results(
         return {c: ("failed", app_scan.not_measured(c, unready)) for c in checks}
     got: dict[str, tuple[str, dict[str, Any] | None]] = {}
 
-    async def shared(wanted: list[str], read: Any, why: str, empty: Any) -> Any:
-        """`read()`'s value for `wanted`; `empty`, with each of `wanted` not measured (`why`, then the error),
-        when it raises. Nothing is read when no check wants it."""
-        if not wanted:
-            return empty
-        try:
-            return await read()
-        except run_activity.SandboxInUseElsewhere:
-            raise  # another process owns this sandbox: not this scan's failure
-        except Exception as exc:  # noqa: BLE001 -- a read that fails is a measurement gap of its own checks only
-            logger.warning("production-boot checks: %s for thread_id=%s", why, thread_id, exc_info=True)
-            got.update({c: ("failed", app_scan.not_measured(c, f"{why}: {_masked(thread_id, str(exc))}")) for c in wanted})
-            return empty
+    def shared(keys: frozenset[str], read: Any, why: str, empty: Any) -> Any:
+        """_shared_read for this scan's checks among `keys`."""
+        return _shared_read(thread_id, got, [c for c in checks if c in keys], read, why, empty)
 
-    ca_pem = await shared([c for c in checks if c in _CA_CHECKS], lambda: app_scan.read_ca(
+    ca_pem = await shared(_CA_CHECKS, lambda: app_scan.read_ca(
         provider, thread_id, idp_overrides.get("SSL_CERT_FILE")), "the route check could not run", "")
-    design = await shared([c for c in checks if c == "ui"], lambda: _ui_probe_design(
+    design = await shared(frozenset({"ui"}), lambda: _ui_probe_design(
         provider, thread_id, state.get("design")), "the UI probe could not run", None)
-    filters = await shared([c for c in checks if c == "zap"], lambda: repo_auth_settings.get_zap_filters(
-        (sess_row or {}).get("owner", ""), (sess_row or {}).get("repo", "")), "the ZAP scan errored", [])
+    row = sess_row or {}
+    filters = await shared(frozenset({"zap"}), lambda: repo_auth_settings.get_zap_filters(
+        row.get("owner", ""), row.get("repo", "")), "the ZAP scan errored", [])
+    safe_only = bool(getattr(app_env, "secrets", None))
     for targets, group in groups:
         asked = tuple(c for c in group if c not in got)
-        if not asked:
-            continue  # every check of this run could not be prepared: no scan
-        api = any(t["tier"] == "api" for t in targets)
-        try:
-            doc = app_scan.build_input(
-                targets=targets, routes=routes, anonymous=anonymous, idp_origin=e2e.get("idp_url"), ca_pem=ca_pem,
-                credentials=[c for c in credentials if c["tier"] == "ui" or api], design=design, checks=asked,
-                # A set config secret may key a real external service: ZAP then sends only safe methods.
-                settings=app_scan.input_settings(filters=filters, safe_methods_only=bool(getattr(app_env, "secrets", None))),
-            )
-        except Exception as exc:  # noqa: BLE001 -- a document that cannot be built is a measurement gap, never a crash
-            logger.warning("production-boot checks: the app scan could not be prepared for thread_id=%s", thread_id, exc_info=True)
-            why = f"the app scan could not be prepared: {_masked(thread_id, str(exc))}"
-            got.update({check: ("failed", app_scan.not_measured(check, why)) for check in asked})
-            continue
-        _log_scan_sessions(thread_id, doc)
-        result, why = await app_scan.run(provider, thread_id, doc)
-        got.update({check: _check_record(check, result, why) for check in asked})
+        if asked:  # else every check of this run could not be prepared: no scan
+            got.update(await _prod_scan_group(
+                provider, thread_id, e2e, targets, asked, routes=routes, anonymous=anonymous, ca_pem=ca_pem,
+                credentials=credentials, design=design, filters=filters, safe_only=safe_only))
     return got
+
+
+async def _shared_read(
+    thread_id: str, got: dict[str, tuple[str, dict[str, Any] | None]], wanted: list[str], read: Any, why: str,
+    empty: Any,
+) -> Any:
+    """`read()`'s value for `wanted`; `empty`, with each of `wanted` not measured in `got` (`why`, then the error),
+    when it raises. Nothing is read when no check wants it."""
+    if not wanted:
+        return empty
+    try:
+        return await read()
+    except run_activity.SandboxInUseElsewhere:
+        raise  # another process owns this sandbox: not this scan's failure
+    except Exception as exc:  # noqa: BLE001 -- a read that fails is a measurement gap of its own checks only
+        logger.warning("production-boot checks: %s for thread_id=%s", why, thread_id, exc_info=True)
+        got.update({c: ("failed", app_scan.not_measured(c, f"{why}: {_masked(thread_id, str(exc))}")) for c in wanted})
+        return empty
+
+
+async def _prod_scan_group(
+    provider: Any, thread_id: str, e2e: dict[str, Any], targets: list[dict[str, Any]], asked: tuple[str, ...], *,
+    routes: list[dict[str, Any]], anonymous: list[str], ca_pem: str, credentials: list[dict[str, Any]],
+    design: Any, filters: list[dict[str, Any]], safe_only: bool,
+) -> dict[str, tuple[str, dict[str, Any] | None]]:
+    """{check: (status, record)} of one app_scan.run over `targets` for the `asked` checks; the api credential goes
+    only to a run with an api target. A document that cannot be built leaves them not measured."""
+    api = any(t["tier"] == "api" for t in targets)
+    try:
+        doc = app_scan.build_input(
+            targets=targets, routes=routes, anonymous=anonymous, idp_origin=e2e.get("idp_url"), ca_pem=ca_pem,
+            credentials=[c for c in credentials if c["tier"] == "ui" or api], design=design, checks=asked,
+            # A set config secret may key a real external service: ZAP then sends only safe methods.
+            settings=app_scan.input_settings(filters=filters, safe_methods_only=safe_only),
+        )
+    except Exception as exc:  # noqa: BLE001 -- a document that cannot be built is a measurement gap, never a crash
+        logger.warning("production-boot checks: the app scan could not be prepared for thread_id=%s", thread_id, exc_info=True)
+        why = f"the app scan could not be prepared: {_masked(thread_id, str(exc))}"
+        return {check: ("failed", app_scan.not_measured(check, why)) for check in asked}
+    _log_scan_sessions(thread_id, doc)
+    result, why = await app_scan.run(provider, thread_id, doc)
+    return {check: _check_record(check, result, why) for check in asked}
 
 
 async def _store_prod_routes(
@@ -3657,22 +3714,8 @@ async def _store_ui_probe(
         record = app_scan.not_measured("ui", "no route could be opened: none is public, and no test persona signed in")
     probe: dict[str, Any] = dict(record or {})
     if status == "ok":  # appscan measured it: passed or failed
-        try:
-            blocking, advisory = await _ui_probe_findings(provider, thread_id, [*probe["blocking"], *probe["advisory"]], scope)
-            verdict, reason = appscan_ui.probe_status({"routesChecked": probe["routes_checked"], "errors": probe["errors"]}, blocking)
-            measured = {str(v.get("viewport")): int(v.get("measured") or 0) for v in probe["viewports"]}
-            viewports = [{"width": w, "height": h, "mobile": m} for w, h, m in appscan_ui.VIEWPORTS]
-            probe.update(status=verdict, reason=reason, blocking=blocking, advisory=advisory,
-                         viewports=appscan_ui.probe_viewports(viewports, measured, blocking, advisory))
-            probe["screenshots"] = await _ui_probe_screenshots(
-                provider, thread_id, state, blocking=blocking, port=port, runner=runner,
-                sessions=sessions(list(dict.fromkeys(str(f.get("route")) for f in blocking))),
-            )
-        except run_activity.SandboxInUseElsewhere:
-            raise  # another process owns this sandbox: not this probe's failure, as at the boot's own sweep
-        except Exception as exc:  # noqa: BLE001 -- a probe fault is a measurement gap, never a crash or a fix item
-            logger.warning("ui probe could not be recorded for thread_id=%s", thread_id, exc_info=True)
-            probe = dict(app_scan.not_measured("ui", f"the UI probe could not run: {_masked(thread_id, str(exc))}") or {})
+        probe = await _ui_probe_measured(provider, thread_id, state, probe, scope=scope, port=port, runner=runner,
+                                         sessions=sessions)
     if probe["status"] in ("not_measured", "skipped") and not probe["routes_checked"]:
         probe["over_cap"] = probe["over_cap"] or over_cap
     probe["notices"] = [_masked(thread_id, n) for n in repo_design_settings.design_notices(state.get("design"))]
@@ -3684,6 +3727,33 @@ async def _store_ui_probe(
         if probe["screenshots"]:
             entry["screenshot"] = probe["screenshots"][0]["path"]  # e2e_fix.md: the fixer views this one first
         e2e["failed_tests"], e2e["status"] = [*(e2e.get("failed_tests") or []), entry], "failed"
+
+
+
+async def _ui_probe_measured(
+    provider: Any, thread_id: str, state: dict[str, Any], probe: dict[str, Any], *, scope: _RunScope, port: int,
+    runner: str, sessions: Any,
+) -> dict[str, Any]:
+    """_store_ui_probe's record of a probe appscan measured: its findings reclassified (_ui_probe_findings), status
+    and viewports recomputed, and a screenshot of each blocking route and viewport; a fault here leaves the probe
+    not measured."""
+    try:
+        blocking, advisory = await _ui_probe_findings(provider, thread_id, [*probe["blocking"], *probe["advisory"]], scope)
+        verdict, reason = appscan_ui.probe_status({"routesChecked": probe["routes_checked"], "errors": probe["errors"]}, blocking)
+        measured = {str(v.get("viewport")): int(v.get("measured") or 0) for v in probe["viewports"]}
+        viewports = [{"width": w, "height": h, "mobile": m} for w, h, m in appscan_ui.VIEWPORTS]
+        probe.update(status=verdict, reason=reason, blocking=blocking, advisory=advisory,
+                     viewports=appscan_ui.probe_viewports(viewports, measured, blocking, advisory))
+        probe["screenshots"] = await _ui_probe_screenshots(
+            provider, thread_id, state, blocking=blocking, port=port, runner=runner,
+            sessions=sessions(list(dict.fromkeys(str(f.get("route")) for f in blocking))),
+        )
+        return probe
+    except run_activity.SandboxInUseElsewhere:
+        raise  # another process owns this sandbox: not this probe's failure, as at the boot's own sweep
+    except Exception as exc:  # noqa: BLE001 -- a probe fault is a measurement gap, never a crash or a fix item
+        logger.warning("ui probe could not be recorded for thread_id=%s", thread_id, exc_info=True)
+        return dict(app_scan.not_measured("ui", f"the UI probe could not run: {_masked(thread_id, str(exc))}") or {})
 
 
 # Where the production builds publish: under the repo's gitignored out/ (git_ops.BUILD_OUTPUT_DIRS),
@@ -5383,8 +5453,9 @@ def _demo_production_boot_wiring() -> None:
     assert 'e2e["ui_probe"] = None' in run_src and 'e2e["prod_routes"] = None' in run_src, "this lap's records or none"
     scans_src = inspect.getsource(_production_scans)
     assert scans_src.index("ui_app = tech_stack_has_ui_framework(state)") < scans_src.index("if ui_app:") \
-        < scans_src.index("_record_lighthouse_failures(") < scans_src.index("await _store_ui_probe(") \
-        < scans_src.index("await _store_prod_routes("), scans_src
+        < scans_src.index("await _store_prod_browser_records(") < scans_src.index("await _store_prod_routes("), scans_src
+    browser_src = inspect.getsource(_store_prod_browser_records)
+    assert browser_src.index("_record_lighthouse_failures(") < browser_src.index("await _store_ui_probe("), browser_src
     assert 'e2e["failed_tests"] =' not in run_src[at:] and "e2e.update(" not in run_src[at:], "no later step of this attempt resets it"
     assert at < run_src.rindex("return await _hold_for_config(provider, thread_id, state, e2e, app_slot, hold)") \
         < run_src.index("PRODUCTION-BOOT CHECKS") < run_src.index("await _prod_scan_results(") \
@@ -5613,6 +5684,12 @@ class _DemoUiProbeBox:
         if command.startswith("cat "):
             path = shlex.split(command)[1]
             return ExecResult(0, self.reads[path], "") if path in self.reads else ExecResult(1, "", f"cat: {path}: No such file or directory")
+        return self._answer_tool(command)
+
+    def _answer_tool(self, command: str) -> Any:
+        """The answer to a mint, size or screenshot-dir command, or None for any other."""
+        from .sandbox.provider import ExecResult
+
         if "python3 -I -c" in command:  # fake_idp.mint_secret reads the IdP config
             return ExecResult(0, "MINT-SECRET", "")
         if "aidw/mint" in command:
@@ -5786,6 +5863,11 @@ def _demo_ui_probe_whole_step() -> None:
     assert [(r["viewport"], r["status"], r["measured"]) for r in probe["viewports"]] == [
         ("320x640", "failed", 3), ("768x1024", "passed", 2), ("1280x800", "passed", 3)], probe
     assert probe["notices"] and probe["notices"][0].startswith("Brand asset 'favicon'"), probe["notices"]
+    _demo_ui_probe_whole_step_input(sbx, e2e)
+
+
+def _demo_ui_probe_whole_step_input(sbx: Any, e2e: dict[str, Any]) -> None:
+    """Case 7, continued: the input appscan's probe got, and the development boot's Lighthouse record."""
     # What appscan's probe got: the changed spec's route first and touched, `/` under its landing, the public one signed out.
     assert [(r["path"], bool(r["storageState"]), r["touched"]) for r in sbx.payload["routes"]] == [
         ("/polls/1", True, True), ("/dashboard", True, False), ("/about", False, False)], sbx.payload["routes"]
@@ -6042,24 +6124,7 @@ def _demo_app_scan_development() -> None:
     is with run and lap; a route answering signed out fails; a scan that could not run, or a CA bundle that
     cannot be read, is probe_error and adds nothing; no route that needs sign-in fails authentication
     enforcement, outside YOLO only."""
-    import asyncio as _aio
-    from types import SimpleNamespace
-
-    from .sandbox.provider import AppScanRun
-
-    def gate(sbx: _DemoUiProbeBox, *, routes: Any = ("/", "/notes"), api_routes: Any = ("POST /api/notes",),
-             mode: str = "mission-critical", ca: str = _DEMO_CA) -> dict[str, Any]:
-        """_run_auth_gate on `sbx` (port 3000, one service, / public); returns the lap's e2e."""
-        e2e: dict[str, Any] = {**default_e2e_state(), "status": "passed", "failed_tests": [],
-                               "service_urls": ["http://127.0.0.1:5000"], "idp_url": "https://localhost:3120/t/v2.0"}
-        try:
-            _aio.run(_run_auth_gate(sbx, _DEMO_TID, {"run_id": "r1", "code_gen_mode": mode}, e2e, port=3000,
-                                    routes=list(routes), launch=SimpleNamespace(routes=["/"], api_routes=list(api_routes)),
-                                    anonymous=["/"], idp_overrides={"SSL_CERT_FILE": ca}))
-        finally:
-            redaction.forget_secrets(_DEMO_TID)
-        return e2e
-
+    gate = _demo_auth_gate
     box = _DemoUiProbeBox()
     e2e = gate(box)
     (doc,) = box.docs
@@ -6074,7 +6139,29 @@ def _demo_app_scan_development() -> None:
     (entry,) = violated["failed_tests"]
     assert entry["title"] == "authentication enforcement" and "/about" in entry["error"], entry
 
-    from .sandbox.provider import ExecResult  # noqa: F401 -- the box's own answers
+
+def _demo_auth_gate(sbx: Any, *, routes: Any = ("/", "/notes"), api_routes: Any = ("POST /api/notes",),
+                    mode: str = "mission-critical", ca: str = _DEMO_CA) -> dict[str, Any]:
+    """_run_auth_gate on `sbx` (port 3000, one service, / public); returns the lap's e2e."""
+    from types import SimpleNamespace
+
+    e2e: dict[str, Any] = {**default_e2e_state(), "status": "passed", "failed_tests": [],
+                           "service_urls": ["http://127.0.0.1:5000"], "idp_url": "https://localhost:3120/t/v2.0"}
+    try:
+        asyncio.run(_run_auth_gate(sbx, _DEMO_TID, {"run_id": "r1", "code_gen_mode": mode}, e2e, port=3000,
+                                   routes=list(routes), launch=SimpleNamespace(routes=["/"], api_routes=list(api_routes)),
+                                   anonymous=["/"], idp_overrides={"SSL_CERT_FILE": ca}))
+    finally:
+        redaction.forget_secrets(_DEMO_TID)
+    return e2e
+
+
+def _demo_app_scan_development_faults() -> None:
+    """Case 5 on the development boot: a scan that could not run, a CA bundle that cannot be read, or a document
+    that cannot be built is probe_error and adds nothing."""
+    from .sandbox.provider import AppScanRun
+
+    gate = _demo_auth_gate
     for outcome in (AppScanRun(None, (), "app scan: exit 2 and no result: boom"), RuntimeError("docker exec timed out")):
         dead = gate(_DemoUiProbeBox(outcome=outcome))
         check = dead["auth_check"]
@@ -6091,6 +6178,11 @@ def _demo_app_scan_development() -> None:
     assert unbuilt["auth_check"]["probe_error"] and "'targets'" in unbuilt["auth_check"]["feedback"], unbuilt["auth_check"]
     assert not unbuilt_box.docs and not unbuilt["failed_tests"], unbuilt
 
+
+def _demo_app_scan_development_exempt() -> None:
+    """Case 6 on the development boot: a protected page exempts its capture whatever form its route was written in;
+    no route that needs sign-in fails authentication enforcement, outside YOLO only."""
+    gate = _demo_auth_gate
     # appscan names a probed page by its concrete path: a route written with a parameter or a query is still exempt.
     written = ["/notes/{id}", "/search?q=x", "/open"]
     names = [f"s/{i:03d}-{_route_slug(r)}.png" for i, r in enumerate(written, start=1)]
@@ -6136,6 +6228,11 @@ def _demo_app_scan_production() -> None:
     assert seats == {("/", "launch"): "wide", ("/notes", "spec"): "wide", ("/api/notes", "api"): "default",
                      ("/about", "rule"): None, ("/admin", "rule"): "wide", ("/api/orders", "rule_write"): "default"}, seats
     assert doc["settings"]["zap"] == {"safe_methods_only": False, "filters": []}, doc["settings"]["zap"]
+    _demo_app_scan_production_records(box, e2e, result)
+
+
+def _demo_app_scan_production_records(box: Any, e2e: dict[str, Any], result: dict[str, Any]) -> None:
+    """Cases 1 and 2 on the production boot, continued: every record appscan's, stamped, and no credential in one."""
     stamp = {"run_id": "r1", "lap": 0}
     assert e2e["prod_routes"] == {**result["prod_routes"], **stamp} and e2e["prod_routes"]["passed"], e2e["prod_routes"]
     assert e2e["zap"] == {**result["zap"], **stamp} and e2e["zap"]["status"] == "complete", e2e["zap"]
@@ -6146,6 +6243,10 @@ def _demo_app_scan_production() -> None:
     blob = json.dumps(e2e)
     assert _DEMO_COOKIE not in blob and _DEMO_TOKEN not in blob and "planted-session-bbbb" not in blob, "no credential in a record"
     assert make_e2e_route_after_run()({"e2e": e2e}) == "pass"
+
+
+def _demo_app_scan_production_unread() -> None:
+    """The production boot with a widest session that cannot be read."""
     # As before appscan, a widest session that cannot be read sends no ui session at all -- never a narrower one as
     # the default: the route check and ZAP request the web tier signed out (the API keeps its bearer), where a page
     # that needs sign-in answering 401 is no failure, and the browser checks open only the public pages.
@@ -6255,12 +6356,7 @@ def _demo_app_scan_not_measured() -> None:
     appscan: the CA bundle the route check (_CA_CHECKS), the design input the UI probe, the ZAP filters ZAP; the
     rest still reach the scan, and a scan left with no check never starts. No production boot: nothing is
     scanned and only the route check and ZAP say why. SandboxInUseElsewhere propagates."""
-    import sys
-    from unittest.mock import AsyncMock
-
     from appscan import scan as appscan_scan
-
-    from .sandbox.provider import AppScanRun
 
     # A failed check's record: a partial scan keeps its alerts for the fixer; a record mask_result failed (a gate
     # field outside its vocabulary) that still reads complete is not measured, never a met criterion 13.
@@ -6271,6 +6367,14 @@ def _demo_app_scan_not_measured() -> None:
     status, record = _check_record("zap", odd, "")
     assert status == "failed" and record == app_scan.not_measured("zap", odd["checks"]["zap"]["reason"]), record
     assert _check_record("lighthouse", {"checks": {"lighthouse": {"status": "failed"}}, "lighthouse": {"per_route": {}}}, "")[1] is None
+    _demo_app_scan_not_measured_runs()
+    _demo_app_scan_voided_inputs()
+    _demo_app_scan_voided_runs()
+
+
+def _demo_app_scan_not_measured_runs() -> None:
+    """Case 5, the scans: see _demo_app_scan_not_measured."""
+    from .sandbox.provider import AppScanRun
 
     reads = {"test-results/.auth/wide.json": _demo_session()}
     for box, why in ((_DemoUiProbeBox(outcome=AppScanRun(None, (), "app scan: exit 2 and no result: boom"), reads=reads), "exit 2 and no result"),
@@ -6283,13 +6387,21 @@ def _demo_app_scan_not_measured() -> None:
         assert not e2e["failed_tests"] and e2e["status"] == "passed", e2e["failed_tests"]
         assert make_e2e_route_after_run()({"e2e": e2e}) == "pass", "not measured: no fix lap"
 
-    def prepared(box: _DemoUiProbeBox, **kw: Any) -> dict[str, Any]:
-        """The production scans on `box`; checks that a voided input added no failed_tests entry."""
-        e2e = _demo_prod_e2e()
-        _demo_prod_run(box, e2e, **kw)
-        assert not e2e["failed_tests"] and e2e["status"] == "passed", e2e["failed_tests"]
-        return e2e
 
+def _demo_prepared(box: Any, **kw: Any) -> dict[str, Any]:
+    """The production scans on `box`; checks that a voided input added no failed_tests entry."""
+    e2e = _demo_prod_e2e()
+    _demo_prod_run(box, e2e, **kw)
+    assert not e2e["failed_tests"] and e2e["status"] == "passed", e2e["failed_tests"]
+    return e2e
+
+
+def _demo_app_scan_voided_inputs() -> None:
+    """Case 5, a shared input that cannot be read: see _demo_app_scan_not_measured."""
+    import sys
+    from unittest.mock import AsyncMock
+
+    prepared, reads = _demo_prepared, {"test-results/.auth/wide.json": _demo_session()}
     no_ca = _DemoUiProbeBox(reads={**reads, _DEMO_CA: ""})
     blind = prepared(no_ca)
     assert [d["checks"] for d in no_ca.docs] == [["lighthouse", "ui", "zap"]] and "ca_pem" not in no_ca.docs[0]["identity"], no_ca.docs
@@ -6316,6 +6428,14 @@ def _demo_app_scan_not_measured() -> None:
     assert (unfiltered["zap"]["status"], unfiltered["zap"]["reason"]) == ("failed", "the ZAP scan errored: the database is down"), unfiltered["zap"]
     assert unfiltered["prod_routes"]["passed"] and unfiltered["ui_probe"]["status"] == "passed" and unfiltered["lighthouse"], unfiltered
     assert make_e2e_route_after_run()({"e2e": unfiltered}) == "pass", "a ZAP scan that could not run is no fix lap"
+
+
+def _demo_app_scan_voided_runs() -> None:
+    """Case 5, a scan that never starts: see _demo_app_scan_not_measured."""
+    from unittest.mock import AsyncMock
+
+    prepared, reads = _demo_prepared, {"test-results/.auth/wide.json": _demo_session()}
+    db_down = AsyncMock(side_effect=RuntimeError("the database is down"))
 
     async def _reads_fail(*_a: Any) -> Any:
         """Stub for the saved-session reads: the provider faults."""
@@ -6446,7 +6566,10 @@ def _demo_app_scan() -> None:
     the production boot's checks -- their documents, the records kept as appscan wrote them, the failed_tests
     entries and routes they lead to, a scan that could not run, and cancellation."""
     _demo_app_scan_development()
+    _demo_app_scan_development_faults()
+    _demo_app_scan_development_exempt()
     _demo_app_scan_production()
+    _demo_app_scan_production_unread()
     _demo_app_scan_pages()
     _demo_app_scan_development_primary()
     _demo_app_scan_blocking()
