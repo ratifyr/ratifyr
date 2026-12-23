@@ -1736,12 +1736,14 @@ def _line_roles(lines: list[str]) -> list[str]:
 
 
 def _semgrep_command(files: list[str]) -> str:
-    """The scan box's semgrep, by absolute path, with the bypass pack alone (the agent's own copy, which every
-    box carries), under a fresh HOME of its own (semgrep writes ~/.semgrep)."""
+    """The scan box's semgrep, by absolute path (codescan's tool facts), with the bypass pack alone (the scan
+    image's own copy, at repo_scan.BYPASS_RULES_FILE), under a fresh HOME of its own (semgrep writes ~/.semgrep)."""
+    from codescan import settings as codescan_settings
+
     from .. import repo_scan
 
     return (
-        f'h=$(mktemp -d) && HOME="$h" SEMGREP_ENABLE_VERSION_CHECK=0 {repo_scan._BIN["semgrep"]} scan '
+        f'h=$(mktemp -d) && HOME="$h" SEMGREP_ENABLE_VERSION_CHECK=0 {codescan_settings.TOOL_BINARIES["semgrep"]} scan '
         f"--config {shlex.quote(repo_scan.BYPASS_RULES_FILE)} --metrics=off --disable-nosem "
         "--x-ignore-semgrepignore-files --max-target-bytes 0 --timeout 0 --json --quiet -- "
         + " ".join(shlex.quote(f) for f in files) + '; s=$?; rm -rf "$h"; exit $s'
@@ -3527,9 +3529,9 @@ def _demo_auth_static() -> None:  # pragma: no cover
                     1: first, 2: "p.ValidateIssuer = false;", 3: 'u.RequireRole("Ghost");'}}, (sep, added_lines(probe))
     _s_added_lines()
 
-    from .. import repo_scan as _repo_scan
+    from codescan import settings as _codescan_settings
 
-    _SEMGREP = _repo_scan._BIN["semgrep"]  # the image fact the commands below name
+    _SEMGREP = _codescan_settings.TOOL_BINARIES["semgrep"]  # the image fact the commands below name
     msg = "Token validation is switched\n  off."
     flat = "Token validation is switched off."
 

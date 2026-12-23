@@ -1,7 +1,7 @@
 # SHA-256 of GUIDs known to be public or synthetic (scripts/check-public-tree.mjs): Azure built-in role
 # definitions, CLI session/message ids recorded in self-check fixtures, demo ids. A new GUID is flagged
 # until someone decides it is public and adds it here (node scripts/check-public-tree.mjs --hash <guid>).
-666ff6ccaa5b3c07feaa3a95d3a4bd2c46ac9e9abdb09ca9133528d3dc1e8952  # fixture or demo id (agent/sandbox-image/semgrep/aidw-platform/auth-bypass.bicep)
+666ff6ccaa5b3c07feaa3a95d3a4bd2c46ac9e9abdb09ca9133528d3dc1e8952  # fixture or demo id (agent/src/config_inventory.py)
 e03e73a38a9bf923626fc3cce064eb7f075d553bf5f4b5f6d65b3361334d7395  # fixture or demo id (agent/src/claude_chat_model.py)
 6bfd0f5b88827607d1bdd8610f6592641c7a1973f6f0aab69f99bcf3f7f87a7b  # fixture or demo id (agent/src/claude_chat_model.py)
 e2f3f10c8b71287d2bb12c3a2fc6bc24056d520659b677999f670540a141923a  # fixture or demo id (agent/src/claude_chat_model.py)

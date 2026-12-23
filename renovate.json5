@@ -98,8 +98,8 @@
       "labels": ["dependencies", "needs-human"]
     },
     {
-      "description": "ratifyr-codescan and ratifyr-report (agent/pyproject.toml [tool.uv.sources], one ratifyr/images commit): both packages must be byte-identical to the ones inside the pinned codescan image (.github/codescan.digest; ci.yml's codescan-pin check). A person moves them together when the image's code moves.",
-      "matchPackageNames": ["ratifyr-codescan", "ratifyr-report"],
+      "description": "ratifyr-appscan, ratifyr-codescan and ratifyr-report (agent/pyproject.toml [tool.uv.sources], one ratifyr/images commit): the packages must be byte-identical to the ones inside the pinned codescan and appscan images (.github/codescan.digest, .github/appscan.digest; ci.yml's codescan-pin check). A person moves them together when an image's code moves.",
+      "matchPackageNames": ["ratifyr-appscan", "ratifyr-codescan", "ratifyr-report"],
       "enabled": false
     },
     {
@@ -183,9 +183,9 @@
       "labels": ["dependencies", "needs-human"]
     },
     {
-      "description": "ratifyr/images digests (.github/base-images.lock, .github/codescan.digest and the scan box's DEFAULT_SCAN_IMAGE, following :latest): rebuilt daily with Ubuntu security fixes and fresh vulnerability data. One PR moves them all (codescan's three entries must stay equal, and each change rebuilds the sandbox); merges on green checks. No cool-off here: ratifyr/images' own lock bump already holds every upstream tool for 7 days, and a daily digest would never age past it.",
+      "description": "ratifyr/images digests (.github/base-images.lock, .github/codescan.digest, .github/appscan.digest and scan_box.py's DEFAULT_SCAN_IMAGE and DEFAULT_APP_SCAN_IMAGE, following :latest): rebuilt daily with Ubuntu security fixes and fresh vulnerability data. One PR moves them all (each scan image's entries must stay equal, both scan images must come from one images commit, and each change rebuilds the sandbox); merges on green checks. No cool-off here: ratifyr/images' own lock bump already holds every upstream tool for 7 days, and a daily digest would never age past it.",
       "matchManagers": ["custom.regex"],
-      "matchFileNames": [".github/base-images.lock", ".github/codescan.digest", "agent/src/sandbox/scan_box.py"],
+      "matchFileNames": [".github/base-images.lock", ".github/codescan.digest", ".github/appscan.digest", "agent/src/sandbox/scan_box.py"],
       "groupName": "ratifyr/images digests",
       "minimumReleaseAge": null,
       "automerge": true
@@ -258,6 +258,23 @@
       "description": "The scan image the agent's scan boxes run (agent/src/sandbox/scan_box.py DEFAULT_SCAN_IMAGE, following :latest); scan_box's self-check holds it equal to .github/codescan.digest.",
       "managerFilePatterns": ["/^agent/src/sandbox/scan_box\\.py$/"],
       "matchStrings": ["DEFAULT_SCAN_IMAGE = \"(?<depName>ghcr\\.io/ratifyr/codescan)@(?<currentDigest>sha256:[a-f0-9]{64})\""],
+      "datasourceTemplate": "docker",
+      "currentValueTemplate": "latest"
+    },
+    {
+      "customType": "regex",
+      "description": "The appscan image digest CI's pin check reads (ghcr.io/ratifyr/appscan, following :latest).",
+      "managerFilePatterns": ["/^\\.github/appscan\\.digest$/"],
+      "matchStrings": ["^(?<currentDigest>sha256:[a-f0-9]{64})"],
+      "datasourceTemplate": "docker",
+      "depNameTemplate": "ghcr.io/ratifyr/appscan",
+      "currentValueTemplate": "latest"
+    },
+    {
+      "customType": "regex",
+      "description": "The app scan image the agent runs beside each sandbox (agent/src/sandbox/scan_box.py DEFAULT_APP_SCAN_IMAGE, following :latest); scan_box's self-check holds it equal to .github/appscan.digest.",
+      "managerFilePatterns": ["/^agent/src/sandbox/scan_box\\.py$/"],
+      "matchStrings": ["DEFAULT_APP_SCAN_IMAGE = \"(?<depName>ghcr\\.io/ratifyr/appscan)@(?<currentDigest>sha256:[a-f0-9]{64})\""],
       "datasourceTemplate": "docker",
       "currentValueTemplate": "latest"
     },

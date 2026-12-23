@@ -119,6 +119,7 @@ services:
       SANDBOX_PROVIDER: local
       AIDW_SANDBOX_IMAGE: ${AIDW_SANDBOX_IMAGE:-}
       AIDW_SCAN_IMAGE: ${AIDW_SCAN_IMAGE:-}
+      AIDW_APP_SCAN_IMAGE: ${AIDW_APP_SCAN_IMAGE:-}
       # Tracing (agent/src/telemetry.py): an OTLP endpoint sends spans and logs there; with none set the
       # agent prints every span to its log unless OTEL_TRACES_EXPORTER=none (.env.selfhost.example's default).
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}

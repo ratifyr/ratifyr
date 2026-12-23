@@ -1,10 +1,11 @@
 """The scan box: the full check runs in a short-lived container of its own, never in the workspace.
 
-The scanners (repo_scan.BOX_TOOLS: the static tools that neither run repository code nor need an
-install) come from ratifyr/images' codescan image, pinned by digest (DEFAULT_SCAN_IMAGE, or
-AIDW_SCAN_IMAGE). Moving that digest updates every scanner and its baked data; the session sandbox is
-not rebuilt. The workspace keeps only what runs while code is being written (the Stop hooks' quick
-checks) and the tools that need its toolchain or a build (repo_scan's other ToolSpecs).
+The scanners (repo_scan.BOX_TOOLS: codescan's ratifyr profile, the static tools that neither run
+repository code nor need an install) come from ratifyr/images' codescan image, pinned by digest
+(DEFAULT_SCAN_IMAGE, or AIDW_SCAN_IMAGE); repo_scan runs them as one `codescan scan` in the box. Moving
+that digest updates every scanner, its rule packs and its baked data; the session sandbox is not
+rebuilt. The workspace keeps only what runs while code is being written (the Stop hooks' quick checks)
+and the tools that need its toolchain or a build (repo_scan.TOOLS).
 
 One box per scan (open_box):
 
@@ -14,17 +15,19 @@ One box per scan (open_box):
    agent plants can never make the platform read its own secrets.
 2. Copy-out: `docker cp <sandbox>:<tar> -` (which never follows a link) piped into a filler container
    that unpacks it into a fresh volume, aidw-scansrc-<tag>, keeping only its tree/ and tree.full/ (the
-   live tar is agent-writable until copied: whatever else it holds is dropped, _FILL), next to the
-   platform rule pack the agent ships itself (agent/sandbox-image/semgrep/aidw-platform). The bytes stream; the agent never holds
-   the tree in memory. A marker file names the snapshot, and the box checks it before it scans.
+   live tar is agent-writable until copied: whatever else it holds is dropped, _FILL). The bytes
+   stream; the agent never holds the tree in memory. A marker file names the snapshot, and the box
+   checks it before it scans.
 3. The box: no network, read-only root filesystem, no capabilities, no-new-privileges, the sandbox's
    seccomp profile, codescan's own uid 10001, no credentials and no Docker socket. The volume is
-   mounted read-only at MOUNT, so the platform pack sits at its fixed path
-   (/opt/aidw/semgrep-rules/aidw-platform: rule ids stay `opt.aidw.semgrep-rules.aidw-platform.*`)
-   and the tree at TREE; scanners write only to a tmpfs at TREE/agent-work. The session's scan-data
-   volume (sandbox/scan_data.py) is mounted read-only at /opt/aidw/scandata.
-4. ScanBox.exec_in_sandbox has the provider's signature, so repo_scan runs its tools against the box
-   exactly as it ran them against the sandbox (`runs_as` means nothing here: the box has one user).
+   mounted read-only at MOUNT (/scan): the tree at TREE, its unfiltered twin at TREE_FULL; scanners
+   write only to a tmpfs at TREE/agent-work. The session's scan-data volume (sandbox/scan_data.py) is
+   mounted read-only at /opt/aidw/scandata. Nothing covers the image's own rule packs: the general
+   semgrep pass reads them at the path repo_scan.box_env names (/opt/ratifyr/codescan/semgrep-rules,
+   ids `opt.ratifyr.codescan.semgrep-rules.*`), the platform pass at its fixed one (ids
+   `opt.aidw.semgrep-rules.aidw-platform.*`).
+4. ScanBox.exec_in_sandbox has the provider's signature plus `env` (`runs_as` means nothing here: the
+   box has one user).
 5. Teardown: the snapshot tar goes once copied, the box and the volume in `finally`. A box outlives a
    crashed agent by at most `lifetime_seconds` (it is `sleep`, run with --rm); a crash's volume is
    removed by a later open once it is a day old (its name carries its creation time; one still mounted
@@ -45,15 +48,13 @@ Ubuntu release (ratifyr/images builds them on one).
 from __future__ import annotations
 
 import asyncio
-import io
 import logging
 import posixpath
 import secrets
 import shlex
 import sys
-import tarfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,30 +68,34 @@ logger = logging.getLogger(__name__)
 
 # ghcr.io/ratifyr/codescan, pinned by digest: equal to .github/codescan.digest (release.yml checks it;
 # Renovate moves both in its ratifyr/images digest group).
-DEFAULT_SCAN_IMAGE = "ghcr.io/ratifyr/codescan@sha256:bfb1986e405a54c2a5b423c12cd690cef0b22bc5a78d88d81a475c6c60c99006"
+DEFAULT_SCAN_IMAGE = "ghcr.io/ratifyr/codescan@sha256:13fbdd110d1ae64d2f0e852758f51c28276b81decd8f577853485c5661cf6930"
+# ghcr.io/ratifyr/appscan, the running-app checks' image (provider.run_app_scan), pinned by digest: equal to
+# .github/appscan.digest, built from the same images commit as the codescan image (ci.yml's codescan-pin check).
+DEFAULT_APP_SCAN_IMAGE = "ghcr.io/ratifyr/appscan@sha256:844dfc2650c1654bf1bf0b5c5cddb78ba49eafd5472fda212cbfd4dd11229823"
+APP_SCAN_LABEL = "org.ratifyr.app-scan"
 LABEL = "org.ratifyr.scan-box"
 VOLUME_PREFIX = "aidw-scansrc-"
-MOUNT = "/opt/aidw"
+MOUNT = "/scan"
 TREE = f"{MOUNT}/tree"
+TREE_FULL = f"{MOUNT}/tree.full"
 _MARKER = ".aidw-snapshot"
 _SCAN_UID = "10001"  # codescan's own USER
 _LEFTOVER_AGE_SECONDS = 86400  # a scan volume this old is a crashed agent's: no scan runs a day
-_PLATFORM_RULES = Path(__file__).resolve().parents[2] / "sandbox-image" / "semgrep" / "aidw-platform"
 _ISOLATION = (
     "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
     "--security-opt", f"seccomp={local_docker.SECCOMP_PROFILE}",
 )
 # Unpacks the snapshot ($1, the one member of docker cp's archive) into a staging dir and keeps only its
 # tree/ and tree.full/, each a real directory: a live snapshot sits in the agent-writable agent-work/
-# until it is copied, so nothing in it may reach the volume's other paths (the rule pack, the marker,
-# the scan-data mountpoint), and tree/agent-work -- the box's tmpfs mountpoint -- is always a fresh real
-# directory, never a link the repo committed (a mount follows one: it could cover the rule pack). GNU
+# until it is copied, so nothing in it may reach the volume's other paths (the marker), and
+# tree/agent-work -- the box's tmpfs mountpoint -- is always a fresh real directory, never a link the
+# repo committed (a mount follows one: it could cover any path of the box). GNU
 # tar keeps every member inside the staging dir (no `..`, no absolute names, unsafe links made last).
 # Then the volume is readable by the box's user and writable by nobody but root.
 _FILL = (
     'set -eu; mkdir /v/.in; tar -xOf - "$1" | tar -x -C /v/.in --no-same-owner --no-same-permissions; '
     'for t in tree tree.full; do if [ -d "/v/.in/$t" ] && [ ! -L "/v/.in/$t" ]; then mv "/v/.in/$t" "/v/$t"; fi; done; '
-    "rm -rf /v/.in; mkdir -p /v/tree; rm -rf /v/tree/agent-work; mkdir /v/tree/agent-work /v/scandata /v/semgrep-rules; "
+    "rm -rf /v/.in; mkdir -p /v/tree; rm -rf /v/tree/agent-work; mkdir /v/tree/agent-work; "
     'printf %s "$2" > /v/' + _MARKER + "; chmod -R a+rX,go-w /v"
 )
 # The quick checks' tools, at the path codescan keeps them (the venv's scripts name it).
@@ -107,6 +112,11 @@ _QUICK_FILL = (
 def scan_image() -> str:
     """The image every scan box runs: AIDW_SCAN_IMAGE if set, else DEFAULT_SCAN_IMAGE. Read at each open."""
     return (workflow_config.SCAN_IMAGE or "").strip() or DEFAULT_SCAN_IMAGE
+
+
+def app_scan_image() -> str:
+    """The image every app scan runs: AIDW_APP_SCAN_IMAGE if set, else DEFAULT_APP_SCAN_IMAGE. Read at each call."""
+    return (workflow_config.APP_SCAN_IMAGE or "").strip() or DEFAULT_APP_SCAN_IMAGE
 
 
 async def quick_tools_args(image: str) -> list[str]:
@@ -135,31 +145,17 @@ class ScanBox:
 
     async def exec_in_sandbox(
         self, session_id: str, command: str, *, runs_as: str = "", timeout_seconds: float | None = None,
-        stdin: bytes | None = None,
+        stdin: bytes | None = None, env: Mapping[str, str] | None = None,
     ) -> ExecResult:
         """Runs `command` with /bin/sh in the box (the provider's exec signature; `runs_as` and
-        `session_id` mean nothing here). None as the timeout is the docker admin default, as for a
-        sandbox exec."""
+        `session_id` mean nothing here), with `env` set for it. None as the timeout is the docker admin
+        default, as for a sandbox exec."""
+        env_args = [arg for key, value in (env or {}).items() for arg in ("-e", f"{key}={value}")]
         returncode, stdout, stderr = await local_docker._run_docker(
-            "exec", *(("-i",) if stdin is not None else ()), "-w", self.workdir, self.container_id,
+            "exec", *(("-i",) if stdin is not None else ()), "-w", self.workdir, *env_args, self.container_id,
             "/bin/sh", "-c", command, input_bytes=stdin, timeout_seconds=timeout_seconds,
         )
         return ExecResult(returncode=returncode, stdout=stdout, stderr=stderr)
-
-
-def _rules_tar() -> bytes:
-    """The platform rule pack as a tar (aidw-platform/<file>.yaml, 0644), from the agent's own copy."""
-    files = sorted(_PLATFORM_RULES.glob("*.yaml"))
-    if not files:
-        raise RuntimeError(f"scan box: no platform rule pack at {_PLATFORM_RULES}")
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
-        for path in files:
-            data = path.read_bytes()
-            info = tarfile.TarInfo(f"aidw-platform/{path.name}")
-            info.size, info.mode = len(data), 0o644
-            tar.addfile(info, io.BytesIO(data))
-    return buf.getvalue()
 
 
 async def _snapshot(provider: Any, thread_id: str, commit_root: str | None, tag: str) -> str:
@@ -236,7 +232,7 @@ async def _docker(*args: str, what: str, input_bytes: bytes | None = None, long:
 
 
 async def _fill(thread_id: str, snapshot: str, volume: str, image: str, pull: str, tag: str) -> None:
-    """Fills `volume`: the snapshot streamed out of the sandbox, then the platform rule pack."""
+    """Fills `volume` with the snapshot streamed out of the sandbox."""
     filler = ("run", "-i", "--rm", "--pull", pull, *_ISOLATION, "--read-only", "--user", "0", "-v", f"{volume}:/v")
     container = f"{local_docker._CONTAINER_NAME_PREFIX}{thread_id}"
     error = await _pipe(
@@ -246,11 +242,6 @@ async def _fill(thread_id: str, snapshot: str, volume: str, image: str, pull: st
     )
     if error is not None:
         raise RuntimeError(f"scan box: copying the snapshot out failed: {error}")
-    await _docker(
-        *filler, "--entrypoint", "/bin/sh", image, "-c",
-        "set -eu; tar -x -C /v/semgrep-rules --no-same-owner; chmod -R a+rX,go-w /v/semgrep-rules",
-        what="installing the platform rule pack", input_bytes=_rules_tar(), long=True,
-    )
 
 
 async def _start(image: str, pull: str, tag: str, volume: str | None, lifetime_seconds: int) -> ScanBox:
@@ -267,7 +258,7 @@ async def _start(image: str, pull: str, tag: str, volume: str | None, lifetime_s
     )
     box = ScanBox(container_id=out.strip(), workdir=TREE if volume is not None else "/")
     if volume is not None:
-        check = await box.exec_in_sandbox("", f"cat {MOUNT}/{_MARKER} && mkdir -p agent-work/jscpd", runs_as="box")
+        check = await box.exec_in_sandbox("", f"cat {MOUNT}/{_MARKER}", runs_as="box")
         if not check.ok or check.stdout.strip().splitlines()[:1] != [tag]:
             await _quietly("removing the box", lambda: _docker("rm", "-f", box.container_id, what="removing the box"))
             raise RuntimeError(f"scan box: the volume does not hold this scan's snapshot: {check.stdout or check.stderr}")
@@ -352,10 +343,9 @@ def _demo_harness(marker: str | None = None) -> tuple[Any, list[tuple[str, ...]]
             execs.append((runs_as, command))
             return SimpleNamespace(ok=True, returncode=0, stdout="", stderr="")
 
-    async def _run_docker(*args: str, **kw: Any) -> tuple[int, str, str]:
+    async def _run_docker(*args: str, **_kw: Any) -> tuple[int, str, str]:
         """Stub for local_docker._run_docker: answers the volume listing, the box start and the marker read."""
         sent.append(args)
-        state["rules"] = state.get("rules") or (kw.get("input_bytes") or b"").hex()
         if args[:2] == ("volume", "ls"):
             return 0, f"{VOLUME_PREFIX}1000-aaaa\n{VOLUME_PREFIX}{int(time.time())}-bbbb\n", ""
         if args[:2] == ("run", "-d"):
@@ -449,20 +439,22 @@ def _demo_live() -> None:
     calls = {a[0]: a for a in sent if a[0] in ("pipe-src", "pipe-dst")}
     src, dst = calls["pipe-src"], calls["pipe-dst"]
     assert src[1:] == ("cp", f"{local_docker._CONTAINER_NAME_PREFIX}t1:{snap.rsplit(' ', 1)[1]}", "-"), src
-    rules = [a for a in sent if a[:2] == ("run", "-i")]
-    for side in (dst, *rules):
-        assert _isolated(side) and side[side.index("--user") + 1] == "0", side
+    assert _isolated(dst) and dst[dst.index("--user") + 1] == "0", dst
+    # One filler only: the snapshot. The rule packs are the image's own; nothing is copied in beside it.
+    assert [a for a in sent if a[:2] == ("run", "-i")] == [], sent
     _demo_live_box(sent, box, exec_args)
 
 
 def _demo_live_box(sent: list[tuple[str, ...]], box: ScanBox, exec_args: tuple[str, ...]) -> None:
-    """The live run's box: isolated, read-only, its own uid, the tree read-only at MOUNT, a tmpfs for output,
-    scan data; then teardown, and only a day-old leftover volume pruned."""
+    """The live run's box: isolated, read-only, its own uid, the volume read-only at /scan, a tmpfs for
+    output, scan data, nothing over the image's rule packs; then teardown, and only a day-old leftover
+    volume pruned."""
     start = next(a for a in sent if a[:2] == ("run", "-d"))
     volume = next(a for a in sent if a[:2] == ("volume", "create"))[-1]
     assert _isolated(start) and LABEL in start, start
-    assert start[start.index("--user") + 1] == _SCAN_UID and f"{volume}:{MOUNT}:ro" in start, start
-    assert f"{TREE}/agent-work:uid={_SCAN_UID},gid={_SCAN_UID},mode=0700" in start, start
+    assert start[start.index("--user") + 1] == _SCAN_UID and f"{volume}:/scan:ro" in start, start
+    assert "/scan/tree/agent-work:uid=10001,gid=10001,mode=0700" in start, start
+    assert not [a for a in start if "/opt/aidw/semgrep-rules" in a], start
     assert f"{scan_data.VOLUME_PREFIX}x:{scan_data.MOUNT}:ro" in start, start
     assert start[start.index("--entrypoint") + 1:] == ("/bin/sleep", DEFAULT_SCAN_IMAGE, "60"), start
     assert box == ScanBox("cid", TREE), box
@@ -473,19 +465,28 @@ def _demo_live_box(sent: list[tuple[str, ...]], box: ScanBox, exec_args: tuple[s
     assert not [name for name in removed if "bbbb" in name], removed
 
 
-def _demo_fill_and_rules() -> None:
+def _demo_fill() -> None:
     """The snapshot reaches only tree/ and tree.full/ (each a real directory), agent-work is always fresh,
-    and the rule pack rides into the volume as a tar of the agent's own copy."""
+    and the volume holds nothing else but the marker; a box exec carries its env."""
     staged = _FILL.split("; ")
     assert "tar -x -C /v/.in" in _FILL, _FILL
     assert staged.index("rm -rf /v/.in") < staged.index(f"printf %s \"$2\" > /v/{_MARKER}"), _FILL
     assert '[ ! -L "/v/.in/$t" ]' in _FILL, _FILL
-    assert "rm -rf /v/tree/agent-work" in _FILL, _FILL
-    assert "tar -x -C /v " not in _FILL, _FILL
-    with tarfile.open(fileobj=io.BytesIO(_rules_tar())) as tar:
-        names = tar.getnames()
-    assert names, names
-    assert [n for n in names if n.startswith("aidw-platform/") and n.endswith(".yaml")] == names, names
+    assert "rm -rf /v/tree/agent-work" in _FILL and "mkdir /v/tree/agent-work" in staged, _FILL
+    assert "tar -x -C /v " not in _FILL and "scandata" not in _FILL and "semgrep" not in _FILL, _FILL
+    assert (TREE, TREE_FULL) == ("/scan/tree", "/scan/tree.full"), (TREE, TREE_FULL)
+    from unittest.mock import patch
+
+    sent: list[tuple[str, ...]] = []
+
+    async def _run_docker(*args: str, **_kw: Any) -> tuple[int, str, str]:
+        """Stub for local_docker._run_docker: records the exec."""
+        sent.append(args)
+        return 0, "", ""
+
+    with patch.object(local_docker, "_run_docker", _run_docker):
+        asyncio.run(ScanBox("cid", TREE).exec_in_sandbox("", "true", runs_as="box", env={"A": "1", "B": "x y"}))
+    assert sent == [("exec", "-w", TREE, "-e", "A=1", "-e", "B=x y", "cid", "/bin/sh", "-c", "true")], sent
 
 
 def _demo_other_sources() -> None:
@@ -518,7 +519,7 @@ def _demo() -> None:
     from unittest.mock import patch
 
     _demo_live()
-    _demo_fill_and_rules()
+    _demo_fill()
     _demo_other_sources()
     _demo_quick_tools()
 
@@ -528,6 +529,11 @@ def _demo() -> None:
     assert scan_image() == DEFAULT_SCAN_IMAGE == f"ghcr.io/ratifyr/codescan@{pinned}", (DEFAULT_SCAN_IMAGE, pinned)
     with patch.object(workflow_config, "SCAN_IMAGE", " ratifyr-codescan:dev "):
         assert scan_image() == "ratifyr-codescan:dev"
+    # The app scan image the same way, held to .github/appscan.digest.
+    pinned = (Path(__file__).resolve().parents[3] / ".github" / "appscan.digest").read_text(encoding="utf-8").strip()
+    assert app_scan_image() == DEFAULT_APP_SCAN_IMAGE == f"ghcr.io/ratifyr/appscan@{pinned}", (DEFAULT_APP_SCAN_IMAGE, pinned)
+    with patch.object(workflow_config, "APP_SCAN_IMAGE", " ratifyr-appscan:dev "):
+        assert app_scan_image() == "ratifyr-appscan:dev"
     print("scan_box self-check passed")
 
 

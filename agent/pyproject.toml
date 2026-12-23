@@ -32,9 +32,11 @@ dependencies = [
     "pyjwt[crypto]>=2.10",
     "python-dotenv>=1.2.2",
     "pyyaml>=6.0.2",
-    # codescan's scan core, Code Health scorer and report, and ratifyr-report's page, badges, SARIF, redaction and
-    # scoring helpers (ratifyr/images, MIT): ratifyr imports them, never copies. [tool.uv.sources] pins both to one
-    # images commit; it moves only together with .github/codescan.digest.
+    # appscan's running-app checks and App Scan report, codescan's scan core, Code Health scorer and report, and
+    # ratifyr-report's page, badges, SARIF, redaction and scoring helpers (ratifyr/images, MIT): ratifyr imports them,
+    # never copies. [tool.uv.sources] pins all three to one images commit; it moves only together with
+    # .github/codescan.digest and .github/appscan.digest.
+    "ratifyr-appscan",
     "ratifyr-codescan",
     "ratifyr-report",
     # Plain uvicorn: [standard] added uvloop, httptools and watchfiles, which nothing imports (the
@@ -73,17 +75,18 @@ build-constraint-dependencies = [
 ]
 
 [tool.uv.sources]
-# An images commit whose codescan package is byte-identical to the one inside the pinned codescan image
-# (.github/codescan.digest; ci.yml's codescan-pin check), so the parsers run against the scanner versions
-# codescan's smoke tested them with. Renovate leaves it alone (renovate.json5): a daily image with unchanged
-# codescan code still passes, and when the image's codescan code moves a person moves this commit (usually to
-# the image's org.opencontainers.image.revision label) and the sandbox Dockerfile's codescan-src commit with it.
-# ratifyr-report (codescan's own dependency) sits at the same commit: uv needs this project to name the git source
-# of a git dependency's path dependency, and the codescan image carries both packages from one commit.
+# An images commit whose codescan and appscan packages are byte-identical to the ones inside the pinned codescan
+# and appscan images (.github/codescan.digest, .github/appscan.digest; ci.yml's codescan-pin check), so the parsers
+# run against the scanner versions each image's smoke tested them with. Renovate leaves it alone (renovate.json5): a
+# daily image with unchanged code still passes, and when an image's code moves a person moves this commit (usually to
+# the images' org.opencontainers.image.revision label) and the sandbox Dockerfile's codescan-src commit with it.
+# ratifyr-report (codescan's and appscan's own dependency) sits at the same commit: uv needs this project to name the
+# git source of a git dependency's path dependency, and each image carries its packages from one commit.
 # Local development against an images checkout:
 # `uv pip install -e ../../images/report -e ../../images/codescan` (AGENTS.md).
-ratifyr-codescan = { git = "https://github.com/ratifyr/images.git", subdirectory = "codescan", rev = "ad5c6e28d8a67fbecdbf43bf256c784bf41e440f" }
-ratifyr-report = { git = "https://github.com/ratifyr/images.git", subdirectory = "report", rev = "ad5c6e28d8a67fbecdbf43bf256c784bf41e440f" }
+ratifyr-appscan = { git = "https://github.com/ratifyr/images.git", subdirectory = "appscan", rev = "5d9d13c5376bf0f5ffc1e6077d2b83ecf9e7a071" }
+ratifyr-codescan = { git = "https://github.com/ratifyr/images.git", subdirectory = "codescan", rev = "5d9d13c5376bf0f5ffc1e6077d2b83ecf9e7a071" }
+ratifyr-report = { git = "https://github.com/ratifyr/images.git", subdirectory = "report", rev = "5d9d13c5376bf0f5ffc1e6077d2b83ecf9e7a071" }
 
 [tool.pytest.ini_options]
 # Only tests/: the agent root also holds production modules named test_*.py (live-run harnesses).
@@ -102,7 +105,7 @@ patch = ["subprocess"]
 [tool.ruff]
 target-version = "py312"
 # Intentionally broken semgrep test fixtures, the fetched ratifyr/stacks checkout (agent/templates), local run data.
-extend-exclude = ["sandbox-image/semgrep/aidw-platform", "templates", "agent-work"]
+extend-exclude = ["templates", "agent-work"]
 
 [tool.ruff.lint]
 # The subset that passes today: pyflakes plus pycodestyle's error classes. It grows; the per-file list
@@ -262,6 +265,7 @@ known_first_party = [
 
 [tool.deptry.package_module_name_map]
 azure-identity = "azure"
+ratifyr-appscan = "appscan"
 ratifyr-codescan = "codescan"
 ratifyr-report = "ratifyr_report"
 

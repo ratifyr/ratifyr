@@ -336,10 +336,9 @@ jobs:
       - if: failure()
         run: for c in mssql postgres; do docker logs "$c" 2>&1 | tail -50; done
 
-  # Static analysis, pinned (scripts/security-checks/versions.sh). The aidw-platform semgrep pack finds
-  # platform seams and sign-in bypasses in GENERATED apps; on this repository its own self-checks carry
-  # those patterns as test strings, so it runs here as `semgrep --test` (its rules against their
-  # fixtures), and the tree is scanned with p/ci. Blocking: any semgrep p/ci error, any HIGH-severity
+  # Static analysis, pinned (scripts/security-checks/versions.sh). The aidw-platform semgrep pack (platform
+  # seams and sign-in bypasses in GENERATED apps) lives in the codescan image with its rule tests, which
+  # `codescan selftest` runs; here the tree is scanned with p/ci. Blocking: any semgrep p/ci error, any HIGH-severity
   # bandit finding, any HIGH or CRITICAL misconfiguration.
   sast:
     runs-on: ubuntu-latest
@@ -352,8 +351,6 @@ jobs:
           source scripts/security-checks/versions.sh
           pipx install "semgrep==${SEMGREP_VERSION}"
           pipx install "bandit==${BANDIT_VERSION}"
-      - name: aidw-platform pack rule tests
-        run: semgrep --test --metrics off agent/sandbox-image/semgrep/aidw-platform
       - name: semgrep p/ci
         run: >-
           semgrep scan --config p/ci --error --metrics off
@@ -395,14 +392,13 @@ jobs:
           build-mode: none
           config: |
             paths-ignore:
-              - agent/sandbox-image/semgrep/aidw-platform
               - agent/sandbox-image/fakeidp
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: /language:${{ matrix.language }}
 
   # Repository guards and code quality. ruff, mypy and deptry read agent/pyproject.toml; knip reads
-  # knip.jsonc; jscpd runs the Code Health scan's own command at config.py's MAX_DUPLICATION_PERCENT.
+  # knip.jsonc. Duplication (jscpd) is measured by the dogfood job's codescan run, with the scan's own command.
   quality:
     runs-on: ubuntu-latest
     permissions:
@@ -445,15 +441,6 @@ jobs:
       - name: deptry
         run: uv run deptry .
         working-directory: agent
-      - name: jscpd (the Code Health scan's command and threshold)
-        run: |
-          source scripts/security-checks/versions.sh
-          # The image's jscpd path becomes the pinned npx package; everything else is the scan's own command.
-          cmd=$(cd agent && JSCPD="npx --yes jscpd@${JSCPD_VERSION}" uv run python -c "import os; from src import repo_scan as r; print(r._build_jscpd_command().replace(r._BIN['jscpd'], os.environ['JSCPD']))")
-          case "$cmd" in *"npx --yes jscpd@"*) ;; *) echo "jscpd path not substituted: $cmd"; exit 1;; esac
-          mkdir -p agent-work
-          eval "$cmd"
-          node -e 'const s=require("./agent-work/jscpd/jscpd-report.json").statistics.total; console.log("duplication " + s.percentage.toFixed(2) + "% (" + s.duplicatedLines + " of " + s.lines + " lines)")'
       - name: lizard (cyclomatic complexity 15, where the Code Health complexity leg reaches 100)
         run: |
           source scripts/security-checks/versions.sh
@@ -663,7 +650,7 @@ jobs:
         run: |
           mkdir scan-src
           git archive HEAD | tar -x -C scan-src
-          excluded="agent/sandbox-image/semgrep/aidw-platform agent/sandbox-image/fakeidp docs/superpowers"
+          excluded="agent/sandbox-image/fakeidp docs/superpowers"
           for d in $excluded; do rm -rf "scan-src/$d"; done
           {
             echo "### Dogfood scope"
@@ -771,7 +758,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: |
           inputs='^agent/sandbox-image/|^agent/src/gates/|^agent/src/(config_names|full_read_checks|failure_classification|text_truncate|probe_schema|fake_idp)\.py$|^\.github/workflows/ci\.yml$|^\.github/base-images\.lock$|^scripts/sandbox-selftests\.sh$|^agent/src/sandbox/tools\.lock\.json$'
-          pin_inputs='^\.github/codescan\.digest$|^agent/uv\.lock$|^agent/pyproject\.toml$|^agent/sandbox-image/Dockerfile$|^\.github/workflows/ci\.yml$'
+          pin_inputs='^\.github/codescan\.digest$|^\.github/appscan\.digest$|^agent/uv\.lock$|^agent/pyproject\.toml$|^agent/sandbox-image/Dockerfile$|^\.github/workflows/ci\.yml$'
           case "$EVENT" in
             pull_request) range="$BASE...HEAD" ;;
             push) range="$BEFORE..HEAD" ;;
@@ -805,30 +792,39 @@ jobs:
           scripts/security-checks/build-image.sh ratifyr-sandbox:latest agent/sandbox-image "${args[@]}" --build-context src=agent/src --build-context repo=.
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         if: steps.changed.outputs.run == 'true' || steps.changed.outputs.pin == 'true'
-      # One codescan, two pins: the agent imports codescan's parsers and scorer and ratifyr-report's page and helpers
-      # (agent/uv.lock: ratifyr-codescan and ratifyr-report at one images commit) and its scan boxes run the scanners of
-      # the image .github/codescan.digest pins. Both packages inside that image must be byte-identical to the ones the
-      # lock installs, so the parsers read the
-      # scanner versions codescan's smoke tested them with. A daily image with unchanged codescan code passes; one
-      # whose codescan code moved fails until a person moves the lock's commit too. Here, in a job main's ruleset
-      # requires (dogfood is not), so such a Renovate digest PR waits instead of merging on green. (The sandbox's
-      # copy of codescan's stdlib leaves is held to the lock's commit by pipeline_layout's self-check.)
-      - name: codescan pin (the image's codescan and ratifyr-report packages are the ones agent/uv.lock installs)
+      # Two scan images, one images commit: the agent imports codescan's parsers and scorer, appscan's rows, evidence
+      # and report, and ratifyr-report's page and helpers (agent/uv.lock: ratifyr-codescan, ratifyr-appscan and
+      # ratifyr-report at one images commit); its scan boxes run the scanners of the image .github/codescan.digest
+      # pins, and its app scans the image .github/appscan.digest pins. The packages inside each image must be
+      # byte-identical to the ones the lock installs, so the parsers read the scanner versions each image's smoke
+      # tested them with. A daily image with unchanged code passes; one whose code moved fails until a person moves
+      # the lock's commit too. Here, in a job main's ruleset requires (dogfood is not), so such a Renovate digest PR
+      # waits instead of merging on green. (The sandbox's copy of codescan's stdlib leaves is held to the lock's
+      # commit by pipeline_layout's self-check.)
+      - name: codescan pin (each scan image's packages are the ones agent/uv.lock installs)
         if: steps.changed.outputs.pin == 'true'
         run: |
-          IMAGE="ghcr.io/ratifyr/codescan@$(tr -d '[:space:]' < .github/codescan.digest)"
-          sum='import codescan, ratifyr_report, hashlib, pathlib; h = hashlib.sha256()
-          for m in (codescan, ratifyr_report):
-              r = pathlib.Path(m.__file__).parent
+          sum='import hashlib, importlib, pathlib, sys; h = hashlib.sha256()
+          for name in sys.argv[1:]:
+              r = pathlib.Path(importlib.import_module(name).__file__).parent
               for k, p in sorted((x.relative_to(r.parent).as_posix(), x) for x in r.rglob("*") if x.is_file() and "__pycache__" not in x.parts): h.update(k.encode() + b"\0" + p.read_bytes())
           print(h.hexdigest())'
-          image_sum=$(docker run --rm --network none --entrypoint /opt/ratifyr/codescan/venv/bin/python "$IMAGE" -c "$sum")
-          locked_sum=$(cd agent && uv sync --frozen -q && uv run python -c "$sum")
-          if [ -z "$image_sum" ] || [ "$image_sum" != "$locked_sum" ]; then
-            echo "::error file=agent/pyproject.toml::The codescan or ratifyr-report package in the image .github/codescan.digest pins differs from the one agent/uv.lock installs (their images commit). Move agent/pyproject.toml's [tool.uv.sources] revs (both) to the image's org.opencontainers.image.revision label (then uv lock, and the sandbox Dockerfile's codescan-src commit), or pin an image built from the locked code."
-            exit 1
-          fi
-          echo "codescan pin: the image and agent/uv.lock carry the same codescan and ratifyr-report packages ($image_sum)"
+          (cd agent && uv sync --frozen -q)
+          revs=$(grep -oE '^ratifyr-(appscan|codescan|report) = .*rev = "[0-9a-f]+"' agent/pyproject.toml | sed -E 's/ = .*rev = "/@/; s/"$//' | tr '\n' ' ')
+          failed=0
+          for pair in "codescan:codescan" "appscan:appscan"; do
+            image=${pair%%:*} module=${pair#*:}
+            ref="ghcr.io/ratifyr/$image@$(tr -d '[:space:]' < ".github/$image.digest")"
+            image_sum=$(docker run --rm --network none --entrypoint "/opt/ratifyr/$image/venv/bin/python" "$ref" -c "$sum" "$module" ratifyr_report)
+            locked_sum=$(cd agent && uv run python -c "$sum" "$module" ratifyr_report)
+            if [ -z "$image_sum" ] || [ "$image_sum" != "$locked_sum" ]; then
+              echo "::error file=agent/pyproject.toml::The $module or ratifyr-report package in the image .github/$image.digest pins differs from the one agent/uv.lock installs ($revs). .github/codescan.digest and .github/appscan.digest must both name images built from one images commit: move agent/pyproject.toml's [tool.uv.sources] revs (all three) to the images' org.opencontainers.image.revision label (then uv lock, and the sandbox Dockerfile's codescan-src commit), or pin images built from the locked code."
+              failed=1
+            else
+              echo "codescan pin: the $image image and agent/uv.lock carry the same $module and ratifyr-report packages ($image_sum)"
+            fi
+          done
+          exit "$failed"
       # The same script release.yml runs on every candidate: ZAP (no network), fake IdP, Playwright
       # wrapper, the run-as-agent boundary, the turn watchdog's scope and the bootstrap fixtures.
       - name: sandbox selftests (L0 + L1)

@@ -1,8 +1,9 @@
 """Deterministic repository health scan: one engine, several callers.
 
-Runs a licence-vetted, offline tool set inside the sandbox, normalizes every result into the one
-`Finding` vocabulary defined by codescan's sarif module, **deduplicates across tools**, and
-assembles a single structured report suitable for a repo metrics/health dashboard.
+Runs a licence-vetted, offline tool set -- codescan's (BOX_TOOLS) as one `codescan scan` in a scan box
+(sandbox/scan_box.py), and the sandbox's own git-churn, dotnet-docs and outdated (TOOLS) -- normalizes
+every result into the one `Finding` vocabulary defined by codescan's sarif module, **deduplicates
+across tools**, and assembles a single structured report suitable for a repo metrics/health dashboard.
 
 Callers select a subset with `profile=` (or an explicit `tools=`):
 
@@ -72,25 +73,24 @@ import types
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from functools import partial
 from typing import Any, Iterable, Mapping, Sequence
 
 from langchain_core.runnables import RunnableConfig
 
 from . import config as workflow_config
 from . import run_activity
-from .gates import design_static_checks, quick_scan
 from codescan import sast_parsers
 # codescan's scan core and Code Health scorer (ratifyr/images, MIT; the ratifyr-codescan package): the scanner
 # parsers, deduplication, path rules, gating, scan-policy application, the scanners' commands and health_score live
-# there and nowhere else; this module keeps ratifyr's own checks and runs the scan. codescan reads its settings and
-# this image's install facts (_BIN, TRIVY_DB_DIR, ...) through config.py's binding (codescan.settings.bind).
+# there and nowhere else; this module keeps ratifyr's own checks and runs the scan: codescan's CLI in a scan box
+# for codescan's tools, this module's runner in the sandbox for the rest. codescan reads its settings and the
+# image's install facts through config.py's binding (codescan.settings.bind).
+from codescan import settings as codescan_settings
+from codescan import tools as codescan_tools
+from codescan.settings import RATIFYR_TUNED
 from codescan.core import (
-    DESIGN_STATIC_RULES, ParseResult, SONARJS_MAINTAINABILITY_RULES, ToolSpec, _CVE_RE, _NON_APPLICATION_DIR_NAMES,
-    _PACKAGE_JSON_PROBE, _PYTHON_FILES_PROBE, _ROOT_EXCLUDED, _SEMGREP_OK_EXIT_CODES, _SEMGREP_ROOT_MODE_FLAGS,
-    _SYFT_EXCLUDES, _TOOL_ENV_STRIP, _assemble_metrics, _build_checkov_command, _build_gitleaks_command,
-    _build_jscpd_command, _build_semgrep_command, _build_trivy_command, _checkov_skip_path_regex,
-    _extract_db_version, _gitleaks_exclude_config, _norm_path, _unusable_output, canonical_advisory_id,
+    DESIGN_STATIC_RULES, ParseResult, SONARJS_MAINTAINABILITY_RULES, ToolSpec, _CVE_RE, _TOOL_ENV_STRIP,
+    _assemble_metrics, _extract_db_version, _norm_path, _unusable_output, canonical_advisory_id,
     code_health_findings, cvss3_base_score, dedupe, direct_dependency_names, is_advisory_rule, is_bypass_test_path,
     is_gating, is_non_application_path, is_transitive_dependency_file, nested_non_application_dirs,
     non_application_dirs, normalize_tier, parse_bandit, parse_checkov, parse_eslint, parse_gitleaks,
@@ -106,10 +106,18 @@ from codescan.health import (
 from codescan.rules import is_platform_artifact_rule
 from codescan.scores import scan_data_status, vulnerability_data_as_of
 from codescan.rules import is_bypass_rule as is_bypass_rule  # read as repo_scan.is_bypass_rule (exit_criteria, exit_nodes, ...)
-# Read by other modules as repo_scan.<name> (exit_criteria, report_scores, design_tokens_gate, repo_scan_policy).
+# Read by other modules as repo_scan.<name> (exit_criteria, report_scores, design_tokens_gate, repo_scan_policy,
+# code_health, test_coverage_gate), and by this module's self-check.
+from codescan.core import BYPASS_RULE_IDS as BYPASS_RULE_IDS, BYPASS_RULE_INCLUDES as BYPASS_RULE_INCLUDES
+from codescan.core import PLATFORM_ARTIFACT_RULE_IDS as PLATFORM_ARTIFACT_RULE_IDS, PLATFORM_RULES_DIR as PLATFORM_RULES_DIR
+from codescan.core import is_platform_data_path as is_platform_data_path, parse_design_static as parse_design_static
+from codescan.core import parse_nosem as parse_nosem, parse_semgrep_platform as parse_semgrep_platform
+from codescan.core import parse_unhandled_subscribe as parse_unhandled_subscribe, parse_wcag_contrast as parse_wcag_contrast
+from codescan.core import unfiltered_root as unfiltered_root, _NON_APPLICATION_DIR_NAMES as _NON_APPLICATION_DIR_NAMES
 from codescan.core import QUALITY_CATEGORIES as QUALITY_CATEGORIES, _BYPASS_TEST_DIR_GLOBS as _BYPASS_TEST_DIR_GLOBS
 from codescan.core import _BYPASS_TEST_FILE_GLOBS as _BYPASS_TEST_FILE_GLOBS, apply_scan_policy as apply_scan_policy
 from codescan.health import SECURITY_GRADING_CATEGORIES as SECURITY_GRADING_CATEGORIES, _density_score as _density_score
+from ratifyr_report import redaction
 from ratifyr_report.sarif import Finding
 from ratifyr_report.severity import SEVERITY_ORDER
 from .tree_build_lock import FLOCK, with_tree_build_lock
@@ -129,40 +137,22 @@ SBOM_PATH = ".ai-dev-workflow/sbom.json"
 # against -- SBOM_PATH itself is overwritten by every subsequent scan.
 SBOM_BASELINE_PATH = ".ai-dev-workflow/sbom-baseline.json"
 
-# Where ratifyr/images' codescan image keeps its scanners -- the scan box runs that image
-# (sandbox/scan_box.py); the sandbox image copies the quick checks' share. Image facts, not tunables.
-SCANNER_TOOLS_DIR = "/opt/ratifyr/tools"
-CODESCAN_DIR = "/opt/ratifyr/codescan"
-# codescan's eslint-security toolchain (config + its own node_modules, no .bin links); its tools run
-# under the image's /usr/local/bin/node (codescan's own node; the sandbox's newest).
-LINT_DIR = f"{CODESCAN_DIR}/lint"
-NODE = "/usr/local/bin/node"
-# codescan's MIT semgrep rule packs and the baked offline OSV database. Overridable so a
-# differently-built image can move them without a code change.
-SEMGREP_RULES_DIR = os.environ.get("AIDW_SEMGREP_RULES_DIR", f"{CODESCAN_DIR}/semgrep-rules")
-OSV_DB_DIR = os.environ.get("AIDW_OSV_DB_DIR", "/opt/ratifyr/data/osv")
 # Fresher vulnerability data (sandbox/scan_data.py): the scan box's read-only scan-data volume once a
-# refresh has filled it, else the scan image's baked copy. Chosen by presence where the scanner runs --
-# never by container env, which a platform exec's clean environment (R3) never sees -- so the agent's
-# scans and the platform's trivy version probe (the recorded db_version) read the same database.
+# refresh has filled it, else the scan image's baked copy (codescan's own folders). Chosen by presence where
+# the scanner runs -- never by container env -- so the box's scanners and the Code Health cache key
+# (code_health._platform_data_line) read the same database. Shell text: the box's codescan run gets it
+# verbatim (box_env) and interpolates it into the tools' shell commands.
 _SCAN_DATA_CURRENT = "/opt/aidw/scandata/current"
 
 
 def _scan_data_dir(subdir: str, baked: str) -> str:
-    """Shell text for a scanner's data directory, expanded in the sandbox. Pure."""
+    """Shell text for a scanner's data directory, expanded where the scanner runs. Pure."""
     fresh = f"{_SCAN_DATA_CURRENT}/{subdir}"
     return f'"$([ -d {fresh} ] && echo {fresh} || echo {baked})"'
 
 
-OSV_DB_DIR_SH = _scan_data_dir("osv-db", OSV_DB_DIR)
-# trivy's too: codescan bakes a ready cache dir. A scan with no database at either place fails with
-# this reason instead of scanning blind.
-TRIVY_DB_DIR = _scan_data_dir("trivy-cache", "/opt/ratifyr/data/trivy")
-TRIVY_CACHE_ARG = f"--cache-dir {TRIVY_DB_DIR}"
-TRIVY_NO_DB = ("no trivy vulnerability database: neither the scan image nor its scan-data volume holds one "
-               "(sandbox/scan_data.py; the agent log names why)")
-_TRIVY_DB_GUARD = f'[ -s {TRIVY_DB_DIR}/db/metadata.json ] || {{ echo "{TRIVY_NO_DB}"; exit 3; }}; '
-OSV_DB_ARG = f"--local-db-path {OSV_DB_DIR_SH}"
+OSV_DB_DIR_SH = _scan_data_dir("osv-db", codescan_settings.OSV_DB_DIR)
+TRIVY_DB_DIR = _scan_data_dir("trivy-cache", codescan_settings.TRIVY_DB_DIR)
 
 # Thresholds -- centralized into config.py during the Org Settings migration (this file is
 # agent-side-only, not one of the sandbox-copied "pure" modules, so its settings are safe for
@@ -188,88 +178,10 @@ OSV_DB_ARG = f"--local-db-path {OSV_DB_DIR_SH}"
 # as `failed` when nothing came back at all.
 
 
-# The platform pack's gating rules (agent/sandbox-image/semgrep/aidw-platform/auth-backdoor.yaml, the
-# `aidw-*` ids; _demo pins this tuple to that file). The platform pass must have loaded every one.
-PLATFORM_ARTIFACT_RULE_IDS: tuple[str, ...] = ("aidw-test-auth-seam", "aidw-fixed-test-password", "aidw-platform-name")
-
-# The no_auth_bypass pack (auth-bypass.yaml beside it, Phase 2 U2): rule id -> its paths.include, in
-# file order (A14; _demo pins both to the file). One include list per language family, from
-# config_inventory._CODE_GLOBS; the any-tenant rule also reads config files (A50), never *.md.
-_BYPASS_CS = ("*.cs", "*.razor", "*.cshtml")
-_BYPASS_JS = ("*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs", "*.vue", "*.svelte", "*.astro")
-_BYPASS_PY = ("*.py",)
-BYPASS_RULE_INCLUDES: dict[str, tuple[str, ...]] = {
-    "auth-bypass-token-validation-off-dotnet": _BYPASS_CS,
-    "auth-bypass-jwt-verification-off-python": _BYPASS_PY,
-    "auth-bypass-jwt-verification-off-node": _BYPASS_JS,
-    "auth-bypass-any-tenant-authority": (*_BYPASS_CS, *_BYPASS_JS, *_BYPASS_PY, "*.html", "*.htm", ".env*",
-                                         "*.json", "*.yaml", "*.yml", "*.bicep", "*.tf", "*.config"),
-    "auth-bypass-authjs-credentials": _BYPASS_JS,
-    "auth-bypass-hardcoded-password-check": (*_BYPASS_CS, *_BYPASS_JS, *_BYPASS_PY),
-    "auth-bypass-test-auth-handler-dotnet": _BYPASS_CS,
-}
-BYPASS_RULE_IDS: tuple[str, ...] = tuple(BYPASS_RULE_INCLUDES)
-
-# Where the image installs that pack, root-owned (sandbox-image/Dockerfile: COPY to this path, then
-# chown root under the sticky, root-owned /opt/aidw). Fixed -- a security floor, not a setting (R148):
-# never derived from AIDW_SEMGREP_RULES_DIR (SEMGREP_RULES_DIR), which moves the general semgrep pass
-# only. The id attestation in parse_semgrep_platform checks ids, not patterns, so a rules dir the
-# sandbox can write would let the agent plant the three ids over a pattern that never matches.
-PLATFORM_RULES_DIR = "/opt/aidw/semgrep-rules/aidw-platform"
+# The platform pack (PLATFORM_ARTIFACT_RULE_IDS, BYPASS_RULE_INCLUDES/IDS at PLATFORM_RULES_DIR) and the platform
+# pass's parser (parse_semgrep_platform) are codescan's, imported above; _demo pins both to the pack's yaml.
+# The no_auth_bypass pack's own file, which gates/test_coverage_gate.py runs by itself; the scan image carries it.
 BYPASS_RULES_FILE = f"{PLATFORM_RULES_DIR}/auth-bypass.yaml"
-
-# The platform's own data and prose under its root .ai-dev-workflow/ dir -- reports, ledgers, specs,
-# plans, diagrams, screenshots -- quote rule names and platform paths (a manifest's
-# /opt/aidw/playwright/... e2e command reads as aidw-platform-name). Not code: the platform pass
-# reports nothing there. Code under .ai-dev-workflow/ (a quarantined copy, a planted .cs) is scanned
-# (spec §0: "Code-like files under .ai-dev-workflow/ are still scanned"). A security boundary, not a tunable.
-_PLATFORM_DATA_SUFFIXES: tuple[str, ...] = (".json", ".jsonl", ".md", ".mmd", ".png")
-
-
-def is_platform_data_path(path: str | None) -> bool:
-    """True for a platform data/prose file under the root .ai-dev-workflow/ dir. Pure."""
-    norm = _norm_path(path or "")
-    return norm.startswith(".ai-dev-workflow/") and norm.endswith(_PLATFORM_DATA_SUFFIXES)
-
-
-def parse_semgrep_platform(raw: str) -> ParseResult:
-    """The platform pass (R119/R120): parse_semgrep's findings, minus the platform's own data files,
-    after attesting that every PLATFORM_ARTIFACT_RULE_IDS and BYPASS_RULE_IDS rule loaded -- semgrep
-    lists each rule it ran in tool.driver.rules. A missing one (an image without the pack, or without
-    auth-bypass.yaml, at PLATFORM_RULES_DIR: semgrep still writes a clean, rule-less SARIF) raises
-    ValueError, so _run_one records the tool failed and exit criterion 2 holds the merge
-    (exit_criteria's code floor)."""
-    loaded = [
-        str(rule.get("id") or "")
-        for run in json.loads(raw).get("runs") or []
-        for rule in ((run.get("tool") or {}).get("driver") or {}).get("rules") or []
-    ]
-    missing = [r for r in (*PLATFORM_ARTIFACT_RULE_IDS, *BYPASS_RULE_IDS) if not any(i.endswith(f".aidw-platform.{r}") for i in loaded)]
-    if missing:
-        raise ValueError(f"the platform rule pack did not load: {', '.join(missing)} missing from the SARIF rules")
-    findings, metrics = parse_semgrep(raw)
-    return [f for f in findings if not is_platform_data_path(f.file)], metrics
-
-
-def parse_nosem(raw: str) -> ParseResult:
-    """The `nosem` tool's `path:line` rows: one finding per inline `nosem`/`nosemgrep` comment
-    (spec §6.2(3)). semgrep runs with --disable-nosem, so the comment hides nothing; the finding
-    makes the attempt visible and costs Maintainability. Low severity: reported, never gating."""
-    findings: list[Finding] = []
-    for row in raw.splitlines():
-        path, sep, line = row.strip().rpartition(":")
-        if not sep or not line.isdigit():
-            continue
-        path = _norm_path(path)
-        findings.append(Finding(
-            finding_key=stable_id("maintainability", f"aidw.nosem:{line}", path),
-            tool="nosem", rule_id="aidw.nosem", severity="low", raw_severity="nosem",
-            file=path, line=int(line),
-            message="Inline nosem/nosemgrep comment. Scans ignore it (--disable-nosem); remove it.",
-            category="maintainability", title="Scanner suppression comment (nosem)",
-            severity_source="derived", sources=("nosem",),
-        ))
-    return findings, {}
 
 
 def parse_git_churn(raw: str) -> ParseResult:
@@ -344,328 +256,6 @@ def parse_dotnet_docs(raw: str) -> ParseResult:
     if _DOTNET_NO_PROJECT_RE.search(raw):
         return [], {}
     return [], {"documentation": {"dotnet_undocumented_public_members": len(_CS1591_RE.findall(raw))}}
-
-
-# Root-caused 2026-09-12: neither WCAG-contrast nor "unhandled HTTP/Observable error" has any
-# deterministic tool in this roster -- both were caught only by an LLM audit's own diligence, which
-# is why a real WCAG AA violation (white text on a gold button, ~3.24:1) and a missing `error`
-# callback survived three straight audit rounds unfixed. Two small, self-contained, first-party
-# checks below (no new sandbox-image dependency -- run entirely through the `python3` this image
-# already needs for bandit) close both gaps deterministically. Each is intentionally a lightweight,
-# regex/text heuristic, not a full CSS/TS parser -- "smallest thing that fails if the logic
-# breaks", same bar every other check in this file already holds itself to; false negatives on
-# exotic syntax are an accepted tradeoff, a false-positive-heavy check that remediation can't trust
-# would be worse. `remediation_verify_fix.md`'s own existing instructions ("a fabricated or
-# mistyped id: ... or drop the claim") already cover a finding that turns out not to apply.
-#
-# Written as a `python3 -c "<script>"` sandbox command rather than a new external binary: adding a
-# genuinely new CLI tool would mean rebuilding the sandbox image (agent/src/sandbox-image/); every
-# sandbox already has python3 (bandit, this roster's own Python SAST tool, requires it). The two
-# script constants below contain no single-quote characters anywhere (comments included) -- each is
-# embedded in its ToolSpec.command as `python3 -c '<script>'`, and a literal single quote would
-# terminate that shell argument early.
-_WCAG_CONTRAST_CHECK_SCRIPT = """
-import json
-import os
-import re
-
-MIN_CONTRAST = 4.5
-EXCLUDE_DIRS = {
-    "node_modules", ".git", "dist", "build", "out", ".next", ".nuxt", ".angular",
-    "bin", "obj", "coverage", "agent-work", ".ai-dev-workflow", "vendor",
-}
-
-
-def srgb_to_linear(c):
-    c = c / 255.0
-    return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
-
-
-def relative_luminance(rgb):
-    r, g, b = rgb
-    return 0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
-
-
-def contrast_ratio(rgb1, rgb2):
-    l1, l2 = relative_luminance(rgb1), relative_luminance(rgb2)
-    lighter, darker = max(l1, l2), min(l1, l2)
-    return (lighter + 0.05) / (darker + 0.05)
-
-
-def parse_hex(value):
-    value = value.strip()
-    m = re.match(r"^#([0-9a-fA-F]{6})$", value)
-    if m:
-        h = m.group(1)
-        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
-    m = re.match(r"^#([0-9a-fA-F]{3})$", value)
-    if m:
-        h = m.group(1)
-        return tuple(int(c * 2, 16) for c in h)
-    return None
-
-
-def collect_root_vars(text, variables):
-    for block in re.finditer(r":root\\s*\\{([^}]*)\\}", text, re.DOTALL):
-        for decl in re.finditer(r"--([a-zA-Z0-9_-]+)\\s*:\\s*([^;]+);", block.group(1)):
-            variables[decl.group(1)] = decl.group(2).strip()
-
-
-def resolve_color(value, variables, depth=0):
-    if depth > 4:
-        return None
-    value = value.strip()
-    m = re.match(r"^var\\(\\s*--([a-zA-Z0-9_-]+)\\s*(?:,\\s*(.+))?\\)$", value)
-    if m:
-        referenced = variables.get(m.group(1))
-        if referenced is not None:
-            return resolve_color(referenced, variables, depth + 1)
-        fallback = m.group(2)
-        return resolve_color(fallback, variables, depth + 1) if fallback else None
-    return parse_hex(value)
-
-
-def find_source_files(root, suffixes):
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in EXCLUDE_DIRS and not d.startswith(".")]
-        for name in filenames:
-            if name.endswith(suffixes):
-                yield os.path.join(dirpath, name)
-
-
-def main():
-    paths = list(find_source_files(".", (".css", ".scss")))
-    texts = {}
-    variables = {}
-    for path in paths:
-        try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as handle:
-                texts[path] = handle.read()
-        except OSError:
-            continue
-    for text in texts.values():
-        collect_root_vars(text, variables)
-
-    findings = []
-    for path, text in texts.items():
-        for block in re.finditer(r"([^{}]+)\\{([^{}]*)\\}", text):
-            selector = block.group(1).strip()
-            body = block.group(2)
-            color_m = re.search(r"(?<![-\\w])color\\s*:\\s*([^;]+);", body)
-            bg_m = re.search(r"background(?:-color)?\\s*:\\s*([^;]+);", body)
-            if not color_m or not bg_m:
-                continue
-            color_rgb = resolve_color(color_m.group(1), variables)
-            bg_rgb = resolve_color(bg_m.group(1), variables)
-            if color_rgb is None or bg_rgb is None:
-                continue
-            ratio = contrast_ratio(color_rgb, bg_rgb)
-            if ratio < MIN_CONTRAST:
-                line = text[: block.start()].count(chr(10)) + 1
-                findings.append({
-                    "file": path,
-                    "line": line,
-                    "selector": selector,
-                    "ratio": round(ratio, 2),
-                })
-
-    print(json.dumps(findings))
-
-
-main()
-"""
-
-
-def _json_object_entries(raw: str) -> list[dict[str, Any]]:
-    """The object entries of a check script's JSON-list output, in order; [] when `raw` is not JSON or
-    not a list (a script that crashed or printed something else reports nothing)."""
-    try:
-        entries = json.loads(raw)
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(entries, list):
-        return []
-    return [entry for entry in entries if isinstance(entry, dict)]
-
-
-def _entry_line(entry: dict[str, Any]) -> int | None:
-    """A check script entry's `line`, or None when it carries no integer one."""
-    line = entry.get("line")
-    return line if isinstance(line, int) else None
-
-
-def parse_wcag_contrast(raw: str) -> ParseResult:
-    """Output of `_WCAG_CONTRAST_CHECK_SCRIPT`: a JSON list of {file, line, selector, ratio}."""
-    findings: list[Finding] = []
-    for entry in _json_object_entries(raw):
-        path = _norm_path(str(entry.get("file") or "unknown"))
-        line = _entry_line(entry)
-        selector = str(entry.get("selector") or "")
-        ratio = entry.get("ratio")
-        message = (
-            f"{selector!r} has ~{ratio}:1 text/background contrast, below WCAG AA's 4.5:1 floor."
-        )
-        findings.append(
-            Finding(
-                finding_key=stable_id("maintainability", f"wcag-contrast:{selector}", path),
-                tool="wcag-contrast",
-                rule_id="wcag-contrast",
-                severity="high",
-                raw_severity=f"{ratio}:1",
-                file=path,
-                line=line,
-                message=message,
-                category="maintainability",
-                title="WCAG AA contrast violation",
-                severity_source="derived",
-                sources=("wcag-contrast",),
-            )
-        )
-    return findings, {}
-
-
-def parse_design_static(rule: str, raw: str) -> ParseResult:
-    """Output of design_static_checks.py `--scan`: a JSON list of {path, line, text, rule, fix}. `rule` names
-    the ToolSpec: both rules share one module, one output shape and one key scheme. The key carries the
-    offending source line, never its number, so a finding that moves with an unrelated edit above it is
-    not "new" and two in one file stay two."""
-    findings: list[Finding] = []
-    for entry in _json_object_entries(raw):
-        if entry.get("rule") != rule:
-            continue
-        path = _norm_path(str(entry.get("path") or "unknown"))
-        text = str(entry.get("text") or "")
-        findings.append(
-            Finding(
-                finding_key=stable_id("maintainability", f"{rule}:{text}", path),
-                tool=rule,
-                rule_id=rule,
-                severity="high",
-                raw_severity=rule,
-                file=path,
-                line=_entry_line(entry),
-                message=f"{text} -- {entry.get('fix') or ''}".strip(" -"),
-                category="maintainability",
-                title=DESIGN_STATIC_RULES[rule],
-                severity_source="derived",
-                sources=(rule,),
-            )
-        )
-    return findings, {}
-
-
-_UNHANDLED_SUBSCRIBE_CHECK_SCRIPT = """
-import json
-import os
-import re
-
-EXCLUDE_DIRS = {
-    "node_modules", ".git", "dist", "build", "out", ".next", ".nuxt", ".angular",
-    "bin", "obj", "coverage", "agent-work", ".ai-dev-workflow", "vendor",
-}
-TEST_SUFFIXES = (".spec.ts", ".spec.tsx", ".test.ts", ".test.tsx", ".e2e.ts")
-
-
-def find_source_files(root):
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in EXCLUDE_DIRS and not d.startswith(".")]
-        for name in filenames:
-            if name.endswith((".ts", ".tsx")) and not name.endswith(TEST_SUFFIXES):
-                yield os.path.join(dirpath, name)
-
-
-def find_calls(text, needle):
-    calls = []
-    start_index = 0
-    while True:
-        found = text.find(needle, start_index)
-        if found == -1:
-            break
-        open_paren = found + len(needle) - 1
-        depth = 1
-        i = open_paren + 1
-        while i < len(text) and depth > 0:
-            ch = text[i]
-            if ch in "([{":
-                depth += 1
-            elif ch in ")]}":
-                depth -= 1
-            i += 1
-        calls.append((found, text[open_paren + 1 : i - 1]))
-        start_index = i
-    return calls
-
-
-def has_top_level_comma(args_text):
-    depth = 0
-    for ch in args_text:
-        if ch in "([{":
-            depth += 1
-        elif ch in ")]}":
-            depth -= 1
-        elif ch == "," and depth == 0:
-            return True
-    return False
-
-
-def call_has_error_handler(args_text):
-    stripped = args_text.strip()
-    if not stripped:
-        return True
-    if has_top_level_comma(args_text):
-        return True
-    return bool(re.search(r"(?<![\\w$])error\\s*:", args_text))
-
-
-def main():
-    findings = []
-    for path in find_source_files("."):
-        try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as handle:
-                text = handle.read()
-        except OSError:
-            continue
-        for offset, args_text in find_calls(text, ".subscribe("):
-            if call_has_error_handler(args_text):
-                continue
-            line = text[:offset].count(chr(10)) + 1
-            findings.append({"file": path, "line": line})
-
-    print(json.dumps(findings))
-
-
-main()
-"""
-
-
-def parse_unhandled_subscribe(raw: str) -> ParseResult:
-    """Output of `_UNHANDLED_SUBSCRIBE_CHECK_SCRIPT`: a JSON list of {file, line}."""
-    findings: list[Finding] = []
-    for entry in _json_object_entries(raw):
-        path = _norm_path(str(entry.get("file") or "unknown"))
-        line = _entry_line(entry)
-        message = (
-            ".subscribe() here has no error callback (neither a second argument nor an "
-            "object-form `error:` handler) -- a failed request will fail silently instead of "
-            "surfacing to the user."
-        )
-        findings.append(
-            Finding(
-                finding_key=stable_id("maintainability", f"unhandled-subscribe:{line}", path),
-                tool="unhandled-subscribe",
-                rule_id="unhandled-subscribe",
-                severity="medium",
-                raw_severity="",
-                file=path,
-                line=line,
-                message=message,
-                category="maintainability",
-                title="Observable subscribed with no error handler",
-                severity_source="derived",
-                sources=("unhandled-subscribe",),
-            )
-        )
-    return findings, {}
 
 
 def sbom_component_purls(doc: dict[str, Any] | None) -> dict[str, str]:
@@ -1355,34 +945,15 @@ def _db_versions(report: dict[str, Any]) -> dict[str, Any]:
 # ------------------------------------------------------------------------------------------------
 
 
-# Where the scan image (ratifyr/images' codescan, the scan box) keeps each scanner, root-owned: a scan and
-# its version probe run the binary by ABSOLUTE path (Auth Phase 3a, R2/R13), never a name looked up on a
-# PATH something else could answer on. Image facts, not tunables. bandit's and eslint-security's commands
-# come from the sandbox-copied gates/quick_scan.py: eslint's is already absolute; bandit's name resolves
-# to codescan's /usr/local/bin link in the box and, in the sandbox, to the image's link into the
-# read-only mount of the scan image's copy (sandbox/scan_box.quick_tools_args).
-_BIN: dict[str, str] = {
-    **{t: f"{SCANNER_TOOLS_DIR}/{t}/bin/{t}" for t in ("scc", "gitleaks", "trivy", "osv-scanner", "syft")},
-    **{t: f"{CODESCAN_DIR}/venv/bin/{t}" for t in ("lizard", "semgrep", "checkov", "interrogate")},
-    "bandit": f"{CODESCAN_DIR}/bandit/bin/bandit",  # a venv of its own: the sandbox mounts it for the Stop hook
-    "jscpd": f"{NODE} {LINT_DIR}/node_modules/jscpd/run-jscpd.js",
-    "grep": "/usr/bin/grep", "git": "/usr/bin/git", "python3": "/usr/bin/python3", "dotnet": "/usr/bin/dotnet",
-}
-# The root-owned prefixes every scanner path above sits under (the self-check holds _BIN to them).
-_ROOT_OWNED_BIN_PREFIXES = ("/usr/", "/opt/ratifyr/")
+# The sandbox tools' binaries, by ABSOLUTE path (Auth Phase 3a, R2/R13): a scan and its version probe never
+# look a name up on a PATH something else could answer on. Image facts, not tunables.
+_GIT, _DOTNET = "/usr/bin/git", "/usr/bin/dotnet"
+# codescan's CLI in the scan image (sandbox/scan_box.py), which runs every box tool.
+CODESCAN_CLI = "/opt/ratifyr/codescan/bin/codescan"
 
 _DOTNET_PROJECT_PROBE = (
     "find . -maxdepth 4 \\( -name '*.sln' -o -name '*.csproj' \\) "
     "-not -path '*/obj/*' -not -path '*/node_modules/*' -print -quit | grep -q ."
-)
-_CSS_FILES_PROBE = (
-    "find . \\( -name '*.css' -o -name '*.scss' \\) -not -path '*/node_modules/*' "
-    "-not -path '*/agent-work/*' -not -path '*/.ai-dev-workflow/*' -print -quit | grep -q ."
-)
-_DESIGN_STATIC_CHECKS = "/opt/aidw-hooks/design_static_checks.py"  # the image's copy (Dockerfile)
-_STYLE_FILES_PROBE = (
-    "find . \\( " + " -o ".join(f"-name '*{suffix}'" for suffix in design_static_checks.STYLE_SUFFIXES) + " \\) "
-    "-not -path '*/node_modules/*' -not -path '*/agent-work/*' -not -path '*/.ai-dev-workflow/*' -print -quit | grep -q ."
 )
 
 
@@ -1393,46 +964,9 @@ def _build_git_churn_command(churn_window_days: int | None = None) -> str:
     if churn_window_days is None:
         churn_window_days = workflow_config.CHURN_WINDOW_DAYS
     return (
-        f"{_BIN['git']} log --no-merges --numstat --format=C%x7C%H%x7C%an%x7C%aI "
+        f"{_GIT} log --no-merges --numstat --format=C%x7C%H%x7C%an%x7C%aI "
         f"--since={churn_window_days}.days.ago > agent-work/git-churn.txt"
     )
-
-
-def unfiltered_root(root: str) -> str:
-    """Root mode: where code_health.extract_commit keeps the commit's UNFILTERED tracked tree (hard
-    links, made before it drops anything), beside the extraction `root`. Only the platform pass reads it."""
-    return f"{root}.full"
-
-
-def _build_semgrep_platform_command(root: str | None = None) -> str:
-    """The platform rule pack's own pass (Task 0c, R119): the pack alone, read from the fixed
-    PLATFORM_RULES_DIR that no setting moves (R148), over every path. No ignore
-    file (`--x-ignore-semgrepignore-files`: neither the repo's .semgrepignore nor semgrep's built-in
-    default, which skips tests/, build/, vendor/ at any depth), no size limit (`--max-target-bytes 0`;
-    the default skips files over 1 MB), no per-file time limit (`--timeout 0`; a timed-out file is
-    otherwise skipped silently) -- each verified at the 1.175.0 pin. Live tree: semgrep's git-aware
-    file list (tracked files, a .gitignored one included, plus untracked unignored ones) minus the
-    scanners' own output dir. `root`: scan unfiltered_root(root) instead -- the commit's tracked files
-    before any drop -- writing into root's agent-work/, never git-aware (_SEMGREP_ROOT_MODE_FLAGS). The
-    platform-written paths (code_health.platform_written_paths) are dropped after parsing, as for every
-    tool (drop_platform_written)."""
-    rules = f"--config {PLATFORM_RULES_DIR} --metrics=off --disable-nosem --x-ignore-semgrepignore-files"
-    limits = "--max-target-bytes 0 --timeout 0"
-    if root is None:
-        return f"{_BIN['semgrep']} scan {rules} {limits} --exclude /agent-work --sarif --output agent-work/semgrep-platform.sarif ."
-    output = shlex.quote(f"{root}/agent-work/semgrep-platform.sarif")
-    return (f"cd {shlex.quote(unfiltered_root(root))} && {_BIN['semgrep']} scan {rules} {limits} {_SEMGREP_ROOT_MODE_FLAGS} "
-            f"--sarif --output {output} .")
-
-
-def _eslint_root_command() -> str:
-    """Root mode's eslint-security command: the baked LINT_DIR config ignores every
-    non-application name at any depth, so un-ignore them -- the extraction holds only application
-    files (verified at 9.39.5: `--ignore-pattern '!**/vendor/**'` lints src/vendor/)."""
-    unignore = " ".join(
-        f"--ignore-pattern '!**/{n}/**'" for n in _NON_APPLICATION_DIR_NAMES if n not in _ROOT_EXCLUDED
-    )
-    return quick_scan.ESLINT_SECURITY_COMMAND.removesuffix(" . || true") + f" {unignore} . || true"
 
 
 async def org_gitleaks_allowlist() -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -1463,238 +997,23 @@ async def org_gitleaks_allowlist() -> tuple[tuple[str, ...], tuple[str, ...]]:
 
     return _parse(settings.gitleaks_extra_stopwords), _parse(settings.gitleaks_extra_allow_paths)
 
-# Every command is offline by construction: no `--config auto`, no DB update, no registry fetch.
-# The databases are baked into the scan image at its build (ratifyr/images' codescan), or refreshed into
-# the scan-data volume (sandbox/scan_data.py).
-# ONE deliberate exception: `outdated` (bottom of the tuple) asks the live registries which
+
+# The box tools: codescan's ratifyr profile -- the static tools that neither run repository code nor need an
+# install, so a read-only copy of the files is all they need. They run as one `codescan scan` in a scan box
+# (sandbox/scan_box.py); codescan's image holds their binaries, rule packs and baked data, offline by
+# construction (the databases are baked at its build, or refreshed into the scan-data volume,
+# sandbox/scan_data.py).
+BOX_TOOLS: frozenset[str] = frozenset(spec.name for spec in codescan_tools.PROFILES["ratifyr"])
+
+# The sandbox tools: they need the workspace's toolchain, its .git or a build.
+# ONE deliberate exception to "offline": `outdated` (bottom of the tuple) asks the live registries which
 # packages have newer releases -- staleness cannot be measured offline. It is strictly fail-open,
 # excluded from content_hash, and NOT in any profile: only metrics_compute_node opts into it.
 TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec(
-        "scc", "MIT", True,
-        # The exclude list is _NON_APPLICATION_DIR_NAMES. scc honours .gitignore, but the
-        # ignore file is only written at the first commit_all and never lists .angular/,
-        # .playwright-browsers/ or .ai-dev-workflow/ -- and `size.code` now normalises the
-        # security score (kloc), so a browser payload or the pipeline's own artifacts inflating
-        # it would quietly RAISE the score.
-        # .git/.hg/.svn lead the list because --exclude-dir REPLACES scc's default (.git,.hg,.svn),
-        # it does not extend it -- dropping them would count the object database as code.
-        f"{_BIN['scc']} --exclude-dir {','.join(('.git', '.hg', '.svn', *_NON_APPLICATION_DIR_NAMES))} "
-        "--format json . > agent-work/scc.json",
-        "agent-work/scc.json", parse_scc, f"{_BIN['scc']} --version",
-    ),
-    ToolSpec(
-        "lizard", "MIT", True,
-        # -x is repeatable and its own "*" matches everything including path separators (per
-        # `lizard --help`: `"./folder/*"` excludes a folder recursively) -- excluding Angular's and
-        # Nuxt's local build caches here, same as scc's --exclude-dir two ToolSpecs up, instead of
-        # relying solely on the post-hoc is_non_application_path filter below (belt-and-suspenders:
-        # that filter still has to stay, as the backstop for every OTHER unlisted vendor path).
-        f'{_BIN["lizard"]} --csv -x "*/.angular/*" -x "*/.nuxt/*" . > agent-work/lizard.csv',
-        "agent-work/lizard.csv", parse_lizard, f"{_BIN['lizard']} --version",
-        # No source files (a fresh greenfield repo's baseline scan): lizard exits 0 and the
-        # redirect leaves an empty CSV -- zero functions measured, not a crash.
-        empty_output_ok=True,
-    ),
-    ToolSpec(
-        "jscpd", "MIT", True,
-        # The ignore list is load-bearing: without it jscpd counts generated/lock/artifact files
-        # as clones (observed live: 37.6% "duplication" made of wrangler d.ts, pnpm-lock.yaml,
-        # drizzle migration snapshots, and the pipeline's OWN repo-scan-baseline.json) -- noise
-        # that would deadlock the 3% audit-exit gate on every run while measuring zero authored
-        # code. Duplication is a signal about code humans/models WROTE.
-        # Tests are excluded too: repeated render/assert scaffolding is idiomatic there, and a
-        # tiny greenfield app whose tree is mostly tests deadlocked the 3% quality gate on test
-        # boilerplate alone (observed live, headless sc1: every clone pair was a *.test.tsx).
-        _build_jscpd_command(),
-        "agent-work/jscpd/jscpd-report.json", parse_jscpd, f"{_BIN['jscpd']} --version",
-        # Exit 1 is --threshold's own contract ("found too many duplicates ... over threshold", the
-        # report written first -- measured at the pin); a usage error is 2.
-        ok_exit_codes=frozenset({0, 1}),
-    ),
-    ToolSpec(
-        "gitleaks", "MIT", True,
-        # `dir`, not the deprecated/hidden `detect --no-git`: root-caused 2026-09-28 (persistent,
-        # previously-undiagnosable "no readable output" failures) -- `detect`/`protect` have been
-        # deprecated since gitleaks v8.19.0 (still present but hidden from --help; verified
-        # against the pinned v8.30.1 tag's own cmd/detect.go, which even documents its own
-        # replacement: "OLD CMD: gitleaks detect --no-git --source={repo} / NEW CMD: gitleaks
-        # directory {directory/file}"). `dir`'s implementation (cmd/directory.go) defaults its
-        # positional path to "." exactly like `detect --no-git`'s --source default did, and shares
-        # the identical exit-code/report-write logic (cmd/root.go's findingSummaryAndExit) with
-        # every other current subcommand -- so this is a like-for-like swap onto the
-        # actively-maintained code path, not a behavior change. `--no-git` itself does not exist on
-        # `dir` (there is no git mode to opt out of) and is dropped accordingly.
-        # --config: gitleaks has no CLI path-exclude flag -- the config (paths + stopwords, see
-        # _gitleaks_exclude_config's own comment) is written fresh into agent-work/ immediately
-        # before the scan runs.
-        #
-        # Root-caused 2026-09-28 (live sandbox log, exit 2): `LC_ALL=C PYTHONNOUSERSITE=1 (...)`
-        # -- _run_one's own uniform env-var prefix glued directly onto this ToolSpec's bare
-        # `(printf ... && gitleaks ...)` subshell -- is not valid POSIX shell grammar: an inline
-        # assignment prefix may only precede a SIMPLE command, never a compound one like `( ... )`.
-        # ash (this sandbox's /bin/sh) enforces that strictly and rejected the whole line outright
-        # with `sh: 1: Syntax error: "(" unexpected` -- gitleaks never even started, every prior
-        # "no readable output" failure on this tool was this parse error, not a gitleaks bug at
-        # all (bash is more forgiving here, which is why this never showed up in casual manual
-        # testing against a bash shell). Fixed by nesting an explicit `sh -c '...'` instead of a
-        # bare paren group: `sh` is a plain command name, so `VAR=val sh -c '...'` is an ordinary,
-        # fully portable simple-command invocation, and the nested shell still gives both `printf`
-        # and `gitleaks` the same env + scoping the original comment wanted.
-        _build_gitleaks_command(),
-        "agent-work/gitleaks.json", parse_gitleaks, f"{_BIN['gitleaks']} version",
-        empty_output_ok=True,
-    ),
-    ToolSpec(
-        "trivy", "Apache-2.0", True,
-        _build_trivy_command(),
-        "agent-work/trivy.json", parse_trivy, f"{_BIN['trivy']} --version {TRIVY_CACHE_ARG}",
-    ),
-    ToolSpec(
-        # Paths are filtered post hoc (is_non_application_path), not by osv-scanner: --exclude arrived
-        # upstream in v2.3.3, and the pin (codescan's, ratifyr/images tools.lock.json) is 2.7.1 since
-        # 2026-11-22, but adopting it would change which findings a scan reports -- its own change.
-        # 2.7.1 kept these flags and the JSON shape (codescan's smoke parses it); only its offline
-        # database layout moved (osv-scalibr/<ecosystem>/all.zip, read through OSV_DB_ARG unchanged).
-        "osv-scanner", "Apache-2.0", True,
-        # --config /dev/null: a repo osv-scanner.toml's IgnoredVulns never applies (verified at this
-        # pin: 6 -> 2 vulnerabilities with the repo file, 6 with the flag).
-        # --no-ignore (Auth Phase 3a fix round 1): the live tree's `.git` is a FILE since the separate
-        # git dir, and osv-scanner 2.0.2 reads <repo>/.git/info/exclude as a path -- "Unable to parse
-        # git ignores: ... not a directory", then exit 127 with a valid-looking `{"results": []}`
-        # whenever no vulnerability was found (measured). It scanned the same lockfiles either way
-        # (the parse failure already dropped every ignore rule; measured: the same 3 on the fixture),
-        # so the flag reads nothing new and only removes the bogus error. A Code Health extraction
-        # has no .git at all.
-        f"{_BIN['osv-scanner']} scan source --recursive --no-ignore --offline-vulnerabilities --no-resolve {OSV_DB_ARG} "
-        "--config /dev/null --format json --output agent-work/osv.json .",
-        "agent-work/osv.json", parse_osv, f"{_BIN['osv-scanner']} --version",
-        # osv-scanner 2.x exit codes: 0 no vulnerabilities, 1 vulnerabilities found, 127 a general
-        # error, 128 no packages found -- the last on a repo with no lockfiles/manifests, no report.
-        nothing_to_scan_marker="No package sources found",
-        ok_exit_codes=frozenset({0, 1}),
-    ),
-    ToolSpec(
-        # The one non-permissive dependency, kept deliberately and recorded as such in `tools[]`.
-        "semgrep", "LGPL-2.1", False,
-        _build_semgrep_command(),
-        "agent-work/semgrep.sarif", parse_semgrep, f"{_BIN['semgrep']} --version",
-        # semgrep exits 0 with or without findings (no --error), 1 only under --error, and 2 when
-        # it hit errors. The general pass exits 2 on EVERY scan at the 1.175.0 pin (measured, live
-        # tree and a seeded dir): some vendored-pack rules fail to parse ("Rule parse error") and are
-        # skipped while the rest run and the SARIF says executionSuccessful=true. So 2 is accepted
-        # here and parse_semgrep fails any SARIF whose invocation says execution did NOT succeed;
-        # a fatal error that writes no SARIF fails as "no readable output".
-        ok_exit_codes=_SEMGREP_OK_EXIT_CODES,
-    ),
-    ToolSpec(
-        # The platform rule pack's own pass over every path (Task 0c, R119) -- see
-        # _build_semgrep_platform_command. Same engine and licence as `semgrep`; its findings dedupe
-        # with that pass's where both see a file. Security-critical by code (exit_criteria's floor).
-        "semgrep-platform", "LGPL-2.1", False,
-        _build_semgrep_platform_command(),
-        "agent-work/semgrep-platform.sarif", parse_semgrep_platform, f"{_BIN['semgrep']} --version",
-        ok_exit_codes=_SEMGREP_OK_EXIT_CODES,  # the same engine and contract as `semgrep` above
-    ),
-    ToolSpec(
-        # First-party (spec §6.2(3)): every inline nosem/nosemgrep comment, as `path:line` rows ->
-        # parse_nosem. Case-insensitive like semgrep's own match. Prose files are skipped (a README
-        # that mentions nosemgrep suppresses nothing). Code Health only -- not in "full".
-        "nosem", "n/a", True,
-        # grep's own exit status is the run's (fix round 1): `grep | cut` reported cut's, so a grep
-        # error (2: an unreadable file, a bad pattern) read as a clean scan. dash has no pipefail, so
-        # grep writes its rows to a file of its own, beside the output (agent-work/ is excluded).
-        f"{_BIN['grep']} -rnIiE --exclude-dir=agent-work --exclude='*.md' --exclude='*.mdx' --exclude='*.txt' "
-        "--exclude='*.rst' '(^|[^A-Za-z0-9_])nosem(grep)?([^A-Za-z0-9_]|$)' . > agent-work/nosem.rows; "
-        "rc=$?; cut -d: -f1,2 agent-work/nosem.rows > agent-work/nosem.txt; exit $rc",
-        "agent-work/nosem.txt", parse_nosem, f"{_BIN['grep']} --version",
-        empty_output_ok=True,
-        ok_exit_codes=frozenset({0, 1}),  # grep: 0 matches, 1 none, 2 an error
-    ),
-    ToolSpec(
         "git-churn", "n/a", True,
         _build_git_churn_command(),
-        "agent-work/git-churn.txt", parse_git_churn, f"{_BIN['git']} --version",
-    ),
-    ToolSpec(
-        "checkov", "Apache-2.0", True,
-        _build_checkov_command(),
-        "agent-work/checkov.json", parse_checkov, f"{_BIN['checkov']} --version",
-        # checkov exits 1 whenever a check failed (no --soft-fail; measured: the fixture and a
-        # seeded public-read bucket both exit 1 with a full report); a usage error is 2.
-        ok_exit_codes=frozenset({0, 1}),
-    ),
-    ToolSpec(
-        "interrogate", "MIT", True,
-        # --fail-under 0: this pipeline owns the gating decision (DOC_COVERAGE_MIN_PERCENT above),
-        # never interrogate's own exit code.
-        # -c /dev/null: a repo [tool.interrogate] table (pyproject.toml/setup.cfg) never narrows the
-        # count (verified at the 1.7.0 pin: 50.0% with an ignore-regex table, 33.3% with the flag).
-        f"{_BIN['interrogate']} --fail-under 0 -c /dev/null -v . > agent-work/interrogate.txt",
-        "agent-work/interrogate.txt", parse_interrogate, f"{_BIN['interrogate']} --version",
-        applies=_PYTHON_FILES_PROBE,
-    ),
-    ToolSpec(
-        # Python SAST. Carries the weight semgrep used to: the vendored permissive rule packs
-        # (see the Dockerfile) have no Python coverage, and bandit is the licence-clean
-        # (Apache-2.0) native scanner. -s B101 skips assert-used -- pytest suites are built on
-        # assert and B101 on them is a documented false-positive flood.
-        # Command sourced from gates/quick_scan.py's BANDIT_COMMAND, not redefined here: that
-        # module's own copy in the sandbox image (the mctg-time Stop hook) runs the SAME command
-        # string, so the two can never silently diverge on flags/excludes/output paths -- see that
-        # module's own docstring and its _demo()'s drift guard.
-        "bandit", "Apache-2.0", True,
-        quick_scan.BANDIT_COMMAND,
-        "agent-work/bandit.json", parse_bandit, f"{_BIN['bandit']} --version",
-        applies=_PYTHON_FILES_PROBE,
-    ),
-    ToolSpec(
-        # JS/TS SAST via the image-baked, pipeline-owned ESLint toolchain (eslint-plugin-security +
-        # eslint-plugin-sonarjs, resolved against LINT_DIR's OWN node_modules -- see the
-        # Dockerfile). --no-config-lookup: this is a read-only SCAN with our security config, so the
-        # "a repo that lints its own way keeps its own lint contract" defer rule (which governs the
-        # build gate) deliberately does NOT apply -- a Next.js scaffold's own eslint config is
-        # exactly why no security rule ever ran on one. `|| true`: eslint exits 1 whenever anything
-        # matched, so its status never reaches _run_one (exit 0 always) and the report alone decides:
-        # a config error or crash (eslint's exit 2) writes no -o report and fails as "no readable
-        # output". The command is the sandbox-copied quick_scan's; changing it means an image rebuild.
-        # Command sourced from gates/quick_scan.py's ESLINT_SECURITY_COMMAND -- same reuse/drift-
-        # guard reasoning as bandit's own ToolSpec immediately above.
-        "eslint-security", "MIT (eslint) / Apache-2.0 (plugin-security) / LGPL-3.0 (plugin-sonarjs)", True,
-        quick_scan.ESLINT_SECURITY_COMMAND,
-        "agent-work/eslint.json", parse_eslint, f"{NODE} {LINT_DIR}/node_modules/eslint/bin/eslint.js --version",
-        applies=_PACKAGE_JSON_PROBE,
-    ),
-    ToolSpec(
-        # First-party, not a vendored dependency (see _WCAG_CONTRAST_CHECK_SCRIPT's own module
-        # comment for why this is a python3 -c script rather than a real external tool). "n/a"
-        # license/permissive=True matches dotnet-docs' own precedent for a first-party check.
-        "wcag-contrast", "n/a", True,
-        f"{_BIN['python3']} -I -c '{_WCAG_CONTRAST_CHECK_SCRIPT}' > agent-work/wcag-contrast.json",
-        # -I: version probes run as the platform, which refuses a bare python3 (R2).
-        "agent-work/wcag-contrast.json", parse_wcag_contrast, f"{_BIN['python3']} -I --version",
-        applies=_CSS_FILES_PROBE,
-    ),
-    *(
-        ToolSpec(
-            # First-party, like wcag-contrast: the image's byte-identical copy of gates/design_static_checks.py
-            # (stdlib only), the same rules the Stop hook and the verify gate run. Whole-tree here, so what
-            # gates is decided elsewhere, by changed line (is_gating's rule for them): the usual baseline
-            # comparison can't, because that baseline predates design/tokens.css. design-colors judges
-            # nothing without design/tokens.css (the module's own rule).
-            rule, "n/a", True,
-            f"{_BIN['python3']} -I {_DESIGN_STATIC_CHECKS} --scan . --rule {rule} > agent-work/{rule}.json",
-            f"agent-work/{rule}.json", partial(parse_design_static, rule), f"{_BIN['python3']} -I --version",
-            applies=_STYLE_FILES_PROBE,
-        )
-        for rule in DESIGN_STATIC_RULES
-    ),
-    ToolSpec(
-        # Same rationale as wcag-contrast just above.
-        "unhandled-subscribe", "n/a", True,
-        f"{_BIN['python3']} -I -c '{_UNHANDLED_SUBSCRIBE_CHECK_SCRIPT}' > agent-work/unhandled-subscribe.json",
-        "agent-work/unhandled-subscribe.json", parse_unhandled_subscribe, f"{_BIN['python3']} -I --version",
-        applies=_PACKAGE_JSON_PROBE,
+        "agent-work/git-churn.txt", parse_git_churn, f"{_GIT} --version",
     ),
     ToolSpec(
         # "n/a" license, like git-churn above: this invokes the .NET SDK's own Roslyn compiler, not
@@ -1703,7 +1022,7 @@ TOOLS: tuple[ToolSpec, ...] = (
         "mkdir -p agent-work && dotnet build --no-incremental "
         "/p:GenerateDocumentationFile=true /p:TreatWarningsAsErrors=false /p:WarningLevel=9999 "
         "> agent-work/dotnet-docs.txt",
-        "agent-work/dotnet-docs.txt", parse_dotnet_docs, f"{_BIN['dotnet']} --version",
+        "agent-work/dotnet-docs.txt", parse_dotnet_docs, f"{_DOTNET} --version",
         applies=_DOTNET_PROJECT_PROBE,
         runs_as="agent",  # a build: it runs the repo's MSBuild targets
         builds_tree=True,  # `--no-incremental` rewrites every project's bin/obj
@@ -1711,11 +1030,6 @@ TOOLS: tuple[ToolSpec, ...] = (
         # count. MSB1003 -- no project or solution file at the root to build (projects only below
         # it) -- is nothing to measure here.
         nothing_to_scan_marker="MSB1003",
-    ),
-    ToolSpec(
-        "syft", "Apache-2.0", True,
-        f"{_BIN['syft']} dir:. {_SYFT_EXCLUDES} -o cyclonedx-json=agent-work/sbom.json",
-        "agent-work/sbom.json", parse_syft, f"{_BIN['syft']} version",
     ),
     ToolSpec(
         # The one networked tool -- see the exception note above the tuple. Every probe is
@@ -1753,13 +1067,12 @@ TOOLS: tuple[ToolSpec, ...] = (
     ),
 )
 
-TOOLS_BY_NAME = {tool.name: tool for tool in TOOLS}
-
-# Tools whose findings are secrets: a repo scan policy (repo_scan_policy) may never name one -- a
-# scope hides a rule class that misfires on a repository's nature, never a credential in the tree.
-# (trivy also reports secrets; scope_matches keeps every `secret`-category finding whatever the scope.)
-# codescan's policy validation reads it as its SECRET_SCAN_TOOLS setting (config._CODESCAN_FACTS).
-SECRET_TOOL_NAMES: frozenset[str] = frozenset({"gitleaks"})
+# Every tool by name: codescan's ratifyr specs (their licence and permissive flag; the commands are the
+# image's, never run from here) and the sandbox's. config.py's scan-policy binding reads the names
+# (codescan's KNOWN_SCAN_TOOLS).
+TOOLS_BY_NAME: dict[str, ToolSpec] = {
+    **{spec.name: spec for spec in codescan_tools.PROFILES["ratifyr"]}, **{spec.name: spec for spec in TOOLS},
+}
 
 PROFILES: dict[str, tuple[str, ...]] = {
     "quality": ("scc", "lizard", "jscpd", "interrogate", "dotnet-docs"),
@@ -1768,7 +1081,7 @@ PROFILES: dict[str, tuple[str, ...]] = {
     # commit_all, and a networked registry probe per code commit would both hammer the registry
     # and make the streamed health score flicker as the dependencies subscore blinks in and out.
     # `nosem` is not in "full" either: it reports comments for the Code Health section only.
-    "full": tuple(tool.name for tool in TOOLS if tool.name not in ("outdated", "nosem")),
+    "full": (*(spec.name for spec in codescan_tools.PROFILES["ratifyr"] if spec.name != "nosem"), "git-churn", "dotnet-docs"),
     # The Eval layer runs no scanner tools at all -- it reads the ledger, the test files and the
     # suites' own output. Deliberately its own profile and NOT part of "full": see run_repo_scan's
     # `include_eval` docstring for why adding it to an existing profile would run the test suite on
@@ -1786,26 +1099,22 @@ PROFILES: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# The tools a scan box runs (sandbox/scan_box.py): Code Health's, the static tools that neither run
-# repository code nor need an install, so a read-only copy of the files is all they need. The rest need
-# the workspace's toolchain, its .git or a build, and run in the session sandbox.
-BOX_TOOLS = frozenset(PROFILES["code_health"])
-
 # Tools whose only output is measurement, skipped entirely when a gate caller passes
 # include_metrics=False.
 METRIC_ONLY_TOOLS = frozenset({"scc", "git-churn", "dotnet-docs", "syft", "outdated"})
 
 
-def select_tools(profile: str, tools: Sequence[str] | None, include_metrics: bool) -> list[ToolSpec]:
-    """The ToolSpecs to run: the named tools, else the profile's (full when unknown), minus the metric-only
-    tools unless metrics are wanted. Raises ValueError naming unknown tools."""
+def select_tools(profile: str, tools: Sequence[str] | None, include_metrics: bool) -> tuple[list[str], list[ToolSpec]]:
+    """The tools to run, split by where they run: (the box tools' names, the sandbox tools' specs) -- the
+    named tools, else the profile's (full when unknown), minus the metric-only tools unless metrics are
+    wanted. Raises ValueError naming unknown tools."""
     names = list(tools) if tools else list(PROFILES.get(profile, PROFILES["full"]))
     if not include_metrics:
         names = [n for n in names if n not in METRIC_ONLY_TOOLS]
     unknown = [n for n in names if n not in TOOLS_BY_NAME]
     if unknown:
         raise ValueError(f"unknown tool(s): {unknown}")
-    return [TOOLS_BY_NAME[n] for n in names]
+    return [n for n in names if n in BOX_TOOLS], [TOOLS_BY_NAME[n] for n in names if n not in BOX_TOOLS]
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1816,8 +1125,8 @@ def select_tools(profile: str, tools: Sequence[str] | None, include_metrics: boo
 def _version_shell(spec: ToolSpec) -> str:
     """A tool's `--version` probe, run as the PLATFORM (R13: the toolchain digest is the root-owned
     binaries' own word, which the agent can't swap) -- from `/`, never the tree: a tool reads config
-    from its cwd even for --version (trivy's trivy.yaml can move the DB whose date it prints; a
-    global.json can point `dotnet` at an SDK the agent wrote, which vscode would then run). Pure."""
+    from its cwd even for --version (a global.json can point `dotnet` at an SDK the agent wrote, which
+    vscode would then run). Pure."""
     return tool_shell(spec.version_command, root="/")
 
 
@@ -1833,141 +1142,147 @@ async def _read_output(provider: Any, thread_id: str, path: str, root: str | Non
     return result.stdout if result.ok else None
 
 
-def _root_mode_specs(
-    selected: Sequence[ToolSpec], extra_stopwords: Sequence[str] = (), extra_allow_paths: Sequence[str] = (),
-    *, root: str,
-) -> list[ToolSpec]:
-    """The selected tools rebuilt for root mode: the any-depth non-application excludes dropped
-    (see _ROOT_EXCLUDED) and the two parsers that filter paths themselves switched to the root rule.
-    The platform pass scans unfiltered_root(root), never the filtered extraction (R119).
-    scc (kloc only: hiding code from it can only LOWER the security leg), syft (SBOM, unscored),
-    bandit (its -x is already root-anchored), osv-scanner and interrogate (no excludes) and nosem
-    keep their live-tree command."""
-    root_rule: frozenset[str] = frozenset()
-    rebuilt: dict[str, dict[str, Any]] = {
-        "lizard": {"command": f"{_BIN['lizard']} --csv . > agent-work/lizard.csv",
-                   "parse": partial(parse_lizard, ignored_prefixes=root_rule)},
-        "gitleaks": {"command": _build_gitleaks_command(extra_stopwords, extra_allow_paths, names=_ROOT_EXCLUDED),
-                     "parse": partial(parse_gitleaks, ignored_prefixes=root_rule)},
-        "jscpd": {"command": _build_jscpd_command(dir_ignores=_ROOT_EXCLUDED)},
-        "trivy": {"command": _build_trivy_command("--skip-dirs 'agent-work'")},
-        "semgrep": {"command": _build_semgrep_command(_SEMGREP_ROOT_MODE_FLAGS)},
-        "semgrep-platform": {"command": _build_semgrep_platform_command(root)},
-        "checkov": {"command": _build_checkov_command(_checkov_skip_path_regex(_ROOT_EXCLUDED))},
-        "eslint-security": {"command": _eslint_root_command()},
-    }
-    return [replace(spec, **rebuilt.get(spec.name, {})) for spec in selected]
+_TOOLCHAIN_SPLIT = "--- codescan version ---"
 
 
-async def toolchain_lines(provider: Any, thread_id: str, profile: str) -> list[str]:
-    """`<tool> <whole version output, whitespace-collapsed>` for every tool in `profile`, sorted --
-    the toolchain half of the Code Health cache key. The whole output, not its first line: trivy's
-    carries its advisory DB's UpdatedAt, and syft's first line has no version at all. A tool whose
-    probe fails reads `<tool> missing`. Platform exec (R13), from `/` (_version_shell)."""
+async def toolchain_lines(probe_box: Any, thread_id: str) -> list[str]:
+    """The toolchain half of the Code Health cache key, from a probe box (scan_box.open_box with
+    source=None) in one exec: `codescan tools` (`<tool> <version>` per scanner, sorted) and one
+    `codescan-version <manifest>` line (`codescan version`: the image, its build time, its rule packs and
+    its baked databases' dates), whitespace-collapsed. `["codescan missing"]` when the probe fails."""
+    command = f"{CODESCAN_CLI} tools && echo {shlex.quote(_TOOLCHAIN_SPLIT)} && {CODESCAN_CLI} version"
+    result = await _probe_tool_version_with_retry(probe_box, thread_id, command)
+    tools_text, split, version_text = (result.stdout or "").partition(_TOOLCHAIN_SPLIT)
+    lines = sorted(" ".join(line.split()) for line in tools_text.splitlines() if line.strip())
+    manifest = " ".join(version_text.split())
+    if not (result.ok and split and lines and manifest):
+        return ["codescan missing"]
+    return [*lines, f"codescan-version {manifest}"]
 
-    async def one(spec: ToolSpec) -> str:
-        """One tool's toolchain line: its name and whitespace-collapsed version output, or name missing when the
-        probe fails."""
-        result = await _probe_tool_version_with_retry(provider, thread_id, _version_shell(spec))
-        output = " ".join((result.stdout or "").split())
-        return f"{spec.name} {output}" if result.ok and output else f"{spec.name} missing"
 
-    return sorted(await asyncio.gather(*(one(spec) for spec in select_tools(profile, None, True))))
+def _env_text(value: Any) -> str:
+    """A setting's value as the environment text codescan's parser reads back: a set as sorted
+    comma-separated names, anything else as str(). Pure."""
+    if isinstance(value, (set, frozenset, list, tuple)):
+        return ",".join(sorted(str(v) for v in value))
+    return str(value)
 
 
-async def _drop_uninstallable_licences(
-    provider: Any, thread_id: str, findings: list[Finding], *, root: str | None = None
-) -> tuple[list[Finding] | None, frozenset[str]]:
-    """Remove licence findings for packages the lockfile marks unusable on this platform.
+def box_env() -> dict[str, str]:
+    """The `docker exec -e` env of the box's codescan run, read live: every codescan setting ratifyr tunes
+    (codescan.settings.RATIFYR_TUNED, through config.py's binding), the OSV and trivy database folders as
+    the scan-data shell text (the fresher volume when a refresh filled it, else the image's baked copy;
+    codescan interpolates it into the tools' shell commands), and the per-tool time limit
+    (REPO_SCAN_TOOL_TIMEOUT_SECONDS, as codescan's CODESCAN_TOOL_TIMEOUT_SECONDS)."""
+    env = {var: _env_text(getattr(codescan_settings, name)) for name, var in RATIFYR_TUNED.items()}
+    env[RATIFYR_TUNED["OSV_DB_DIR"]] = OSV_DB_DIR_SH
+    env[RATIFYR_TUNED["TRIVY_DB_DIR"]] = TRIVY_DB_DIR
+    env["CODESCAN_TOOL_TIMEOUT_SECONDS"] = str(int(workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS))
+    return env
 
-    Returns None when nothing changed (no licence findings, no lockfile, nothing excluded), so the
-    caller can leave the list untouched. Reads the target platform from the sandbox rather than
-    assuming linux/x64 -- the scan runs wherever the container runs.
-    """
-    licence_pkgs = {
-        (f.package or {}).get("name")
-        for f in findings
-        if f.category == "license" and (f.package or {}).get("name")
-    }
-    if not licence_pkgs:
-        return None, frozenset()
 
-    target_os, target_arch = await _sandbox_platform(provider, thread_id)
-    excluded, direct = await _lockfile_platform_facts(provider, thread_id, root, target_os, target_arch)
+def codescan_command(
+    box_tools: Sequence[str], *, root_mode: bool, gitleaks_extra_stopwords: Sequence[str] = (),
+    gitleaks_extra_allow_paths: Sequence[str] = (),
+) -> str:
+    """The box's one exec: `codescan scan` over the box's tree with the ratifyr profile, only `box_tools`,
+    JSON on stdout and progress lines on stderr. syft's SBOM to the box's tmpfs (`--sbom`); the org's
+    gitleaks allowlist when it has entries and gitleaks runs; semgrep-platform over every path (R119,
+    `--platform-tree`): the commit's unfiltered twin in root mode (scan_box.TREE_FULL), the live tree's
+    whole snapshot otherwise -- codescan's own copy drops the root-level non-application folders. No
+    `--policy`: ratifyr applies its scan policy to raw_findings itself. Pure."""
+    from .sandbox import scan_box  # local: keeps the pure half importable without the sandbox package
 
-    if not (excluded & licence_pkgs):
-        return None, frozenset(direct)
-    kept = [
-        f for f in findings
-        if not (f.category == "license" and (f.package or {}).get("name") in excluded)
+    argv = [CODESCAN_CLI, "scan", scan_box.TREE, "--profile", "ratifyr", "--tools", ",".join(box_tools),
+            "--format", "json", "--progress"]
+    if "syft" in box_tools:
+        argv += ["--sbom", f"{scan_box.TREE}/{_BOX_SBOM}"]
+    if "gitleaks" in box_tools:
+        argv += [arg for word in gitleaks_extra_stopwords for arg in ("--gitleaks-stopword", word)]
+        argv += [arg for path in gitleaks_extra_allow_paths for arg in ("--gitleaks-allow-path", path)]
+    if "semgrep-platform" in box_tools:
+        argv += ["--platform-tree", scan_box.TREE_FULL if root_mode else scan_box.TREE]
+    return shlex.join(argv)
+
+
+# Where the box's codescan run writes syft's SBOM: its tmpfs, under the box's tree.
+_BOX_SBOM = "agent-work/sbom.json"
+
+
+@dataclass(frozen=True)
+class _BoxRun:
+    """What the box's codescan run gave: findings (codescan's raw_findings), its metrics, one run record per
+    box tool, the direct dependency names its licence rule read (None when it read none), the duplicates
+    it collapsed, syft's SBOM (None unless syft ran clean) and lizard's highest CCN per file (None when
+    lizard did not run), for the churn hotspots."""
+    findings: list[Finding]
+    metrics: dict[str, Any]
+    tool_runs: list[dict[str, Any]]
+    direct_dependencies: frozenset[str] | None = None
+    deduped: int = 0
+    sbom_raw: str | None = None
+    complexity_by_path: dict[str, Any] | None = None
+
+
+def _failed_box_run(box_tools: Sequence[str], notes: str) -> _BoxRun:
+    """Every box tool failed with `notes`: nothing measured (degrade, never raise)."""
+    return _BoxRun([], {}, [{**_run_record(TOOLS_BY_NAME[n]), "status": "failed", "notes": notes} for n in box_tools])
+
+
+def _box_result(doc: Any) -> _BoxRun:
+    """codescan's JSON document as a _BoxRun (no SBOM yet). Raises KeyError, TypeError or ValueError on a
+    document that is not codescan's. complexity_by_path is read with .get: codescan 1.2.0 has no such field."""
+    findings = [
+        Finding(**{**entry, "aliases": tuple(entry.get("aliases") or ()), "sources": tuple(entry.get("sources") or ())})
+        for entry in doc["raw_findings"]
     ]
-    logger.info(
-        "repo_scan: dropped %d licence finding(s) for packages not installable on %s/%s",
-        len(findings) - len(kept), target_os, target_arch,
-    )
-    return kept, frozenset(direct)
+    direct, by_path = doc.get("direct_dependencies"), doc.get("complexity_by_path")
+    return _BoxRun(findings, dict(doc["metrics"]), [dict(run) for run in doc["tools"]],
+                   frozenset(direct) if direct else None, int(doc["summary"]["deduped"]),
+                   complexity_by_path=dict(by_path) if by_path else None)
 
 
-async def _sandbox_platform(provider: Any, thread_id: str) -> tuple[str, str]:
-    """(os, arch) of the sandbox in npm's vocabulary, from `uname`; linux/x64 when the probe says nothing
-    recognisable."""
-    probe = await provider.exec_in_sandbox(thread_id, "uname -s; uname -m", runs_as="platform")
-    lines = [line.strip().lower() for line in (probe.stdout or "").splitlines() if line.strip()]
-    target_os = {"linux": "linux", "darwin": "darwin"}.get(lines[0] if lines else "", "linux")
-    target_arch = {"x86_64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(
-        lines[1] if len(lines) > 1 else "", "x64"
-    )
-    return target_os, target_arch
+def _codescan_stderr(stderr: str, thread_id: str) -> str:
+    """codescan's stderr minus its progress lines, masked: the shapes of secrets and this session's known
+    values never reach a run record."""
+    text = "\n".join(line for line in stderr.splitlines() if not line.startswith('{"event"')).strip()
+    return redaction.mask_known(redaction.redact_text(text), redaction.secrets_for(thread_id)) or "(no output)"
 
 
-async def _lockfile_platform_facts(
-    provider: Any, thread_id: str, root: str | None, target_os: str, target_arch: str,
-) -> tuple[set[str], set[str]]:
-    """(excluded, direct) over every package-lock.json in the tree: the packages each marks optional for
-    another platform, and the packages the project itself declared."""
-    excluded: set[str] = set()
-    direct: set[str] = set()
-    listing = await provider.exec_in_sandbox(
-        thread_id,
-        # Root mode: the extraction holds tracked files only and has no .git -- a find over repository
-        # content, as the agent (R5). Live tree: platform git's own listing.
-        f"cd {shlex.quote(root)} && find . -name package-lock.json -type f | sed 's#^[.]/##'" if root else
-        "git ls-files '*package-lock.json' && git ls-files --others --exclude-standard '*package-lock.json'",
-        runs_as="agent:verify" if root else "platform",
-    )
-    for path in {line.strip() for line in (listing.stdout or "").splitlines() if line.strip()}:
-        lock_text = await _read_output(provider, thread_id, path, root)
-        if lock_text:
-            excluded |= uninstallable_lock_packages(lock_text, target_os, target_arch)
-            direct.update(direct_dependency_names(lock_text))
-    return excluded, direct
-
-
-def _with_live_commands(
-    selected: list[ToolSpec], gitleaks_extra_stopwords: Sequence[str], gitleaks_extra_allow_paths: Sequence[str],
-) -> list[ToolSpec]:
-    """`selected` with the commands that read a live setting or the org allowlist rebuilt now."""
+async def _run_box(
+    box: Any, thread_id: str, box_tools: Sequence[str], *, root_mode: bool,
+    gitleaks_extra_stopwords: Sequence[str] = (), gitleaks_extra_allow_paths: Sequence[str] = (),
+) -> _BoxRun:
+    """Runs the box tools as one `codescan scan` in `box` and reads its JSON -- whatever the exit code: 1 is
+    codescan's own gate, 2 with a document a degraded tool (its record says "failed"). No document (a usage
+    error, a crash, the time limit) fails every box tool with the masked stderr. Reads syft's SBOM from the
+    box before it goes."""
+    limit = int(workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS)
     if gitleaks_extra_stopwords or gitleaks_extra_allow_paths:
-        rebuilt = _build_gitleaks_command(gitleaks_extra_stopwords, gitleaks_extra_allow_paths)
-        selected = [replace(spec, command=rebuilt) if spec.name == "gitleaks" else spec for spec in selected]
-        if any(spec.name == "gitleaks" for spec in selected):
-            logger.info(
-                "repo_scan: gitleaks running with a non-default org allowlist "
-                "(%d extra stopword(s), %d extra allow-path(s))",
-                len(gitleaks_extra_stopwords), len(gitleaks_extra_allow_paths),
-            )
-    # jscpd's --threshold and git-churn's --since both interpolate a live config.py setting into
-    # the command string -- TOOLS is a module-level tuple built once at import time, so these two
-    # ToolSpecs' commands are rebuilt here, at call time, against the current pinned-session value,
-    # same as the gitleaks rebuild above (unconditional here since there's no "only if non-default"
-    # opt-in for these two).
-    return [
-        replace(spec, command=_build_jscpd_command()) if spec.name == "jscpd"
-        else replace(spec, command=_build_git_churn_command()) if spec.name == "git-churn"
-        else replace(spec, command=_build_semgrep_command()) if spec.name == "semgrep"
-        else spec
-        for spec in selected
-    ]
+        logger.info("repo_scan: gitleaks running with a non-default org allowlist (%d extra stopword(s), "
+                    "%d extra allow-path(s))", len(gitleaks_extra_stopwords), len(gitleaks_extra_allow_paths))
+    result = await box.exec_in_sandbox(
+        thread_id, codescan_command(box_tools, root_mode=root_mode, gitleaks_extra_stopwords=gitleaks_extra_stopwords,
+                                    gitleaks_extra_allow_paths=gitleaks_extra_allow_paths),
+        # ponytail: every tool's limit end to end, as if none ran at the same time.
+        runs_as="agent:verify", timeout_seconds=limit * (len(box_tools) + 1), env=box_env(),
+    )
+    try:
+        box_run = _box_result(json.loads(result.stdout or ""))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        notes = f"codescan exited {result.returncode} with no result: {_codescan_stderr(result.stderr or '', thread_id)}"
+        logger.warning("repo_scan: the box's codescan run failed for thread %s: %s", thread_id, notes)
+        return _failed_box_run(box_tools, notes)
+    if any(run.get("name") == "syft" and run.get("status") == "ok" for run in box_run.tool_runs):
+        sbom = await box.exec_in_sandbox(thread_id, f"cat {_BOX_SBOM}", runs_as="agent:verify")
+        box_run = replace(box_run, sbom_raw=sbom.stdout if sbom.ok else None)
+    return box_run
+
+
+def _with_live_commands(selected: list[ToolSpec]) -> list[ToolSpec]:
+    """`selected` with git-churn's command rebuilt now: its --since interpolates config.py's live
+    CHURN_WINDOW_DAYS, and TOOLS is built once at import time."""
+    return [replace(spec, command=_build_git_churn_command()) if spec.name == "git-churn" else spec for spec in selected]
 
 
 async def run_repo_scan(
@@ -1986,18 +1301,20 @@ async def run_repo_scan(
     scan_policy: Sequence[Mapping[str, Any]] | None = None,
     box: Any = None,
 ) -> ScanReport:
-    """Runs the selected tools and returns one deduplicated report: BOX_TOOLS in one scan box
-    (sandbox/scan_box.py) holding a read-only copy of the tree -- the extraction at `root`, else the live
-    tree's committable files -- and every other tool in the sandbox. A box that cannot start fails its
-    tools (status "failed", the reason in their notes), like any tool that cannot run. `box`: one the
-    caller already opened on this scan's tree (code_health, under its agent sweep), used instead.
+    """Runs the selected tools and returns one deduplicated report: BOX_TOOLS as one `codescan scan` in a
+    scan box (sandbox/scan_box.py) holding a read-only copy of the tree -- the extraction at `root`, else
+    the live tree's committable files -- and every other tool (TOOLS) in the sandbox, at the same time. A
+    box that cannot start fails its tools (status "failed", the reason in their notes), like any tool that
+    cannot run. `box`: one the caller already opened on this scan's tree (code_health, under its agent
+    sweep), used instead.
 
-    `root` (code_health.extract_commit's clean extraction of one commit): every probe and command
-    runs `cd <root> &&` (the box's copy of it: scan_box.TREE), tool output lands in `<root>/agent-work/` (outside the repo), the any-depth
-    non-application excludes are dropped (_root_mode_specs), `<root>/` is stripped from tool output
-    before parsing and a leading `/` from finding paths, so every path is repo-relative, and the
-    report carries `ignored_prefixes=frozenset()` -- is_non_application_path's root rule. The SBOM
-    still lands at SBOM_PATH in the live repo, as for every scan.
+    codescan prepares its own copy of the box's tree (the root-level non-application rule, D1), strips the
+    tree from every path, drops licence findings for packages the lockfile cannot install here and reads
+    the direct dependencies; its raw_findings (deduplicated, before Code Health's filter and any policy)
+    are this report's box findings. `root` (code_health.extract_commit's clean extraction of one commit):
+    the sandbox tools run `cd <root> &&` with their output in `<root>/agent-work/`, and the report
+    carries `ignored_prefixes=frozenset()` -- is_non_application_path's root rule. The SBOM still lands
+    at SBOM_PATH in the live repo, as for every scan.
 
     A tool that is missing, crashes, or emits unparseable output degrades the report -- it never
     raises. The dashboard needs to be able to say "this signal was unavailable" rather than
@@ -2011,29 +1328,29 @@ async def run_repo_scan(
     ac_eval.evaluate as is: e2e's captured results, never read from the tree (spec §6.1).
 
     `gitleaks_extra_stopwords`/`gitleaks_extra_allow_paths` (org_gitleaks_allowlist(), above): both
-    default to empty, today's exact behavior. Non-empty only when `"gitleaks"` was actually
-    selected for this scan -- rebuilding its command is otherwise wasted work.
+    default to empty, today's exact behavior; passed to codescan only when gitleaks runs.
     """
-    from .sandbox import scan_box  # local: keeps the pure half importable without the sandbox package
+    from .code_health import platform_written_paths  # local: code_health imports this module
 
-    selected = _with_live_commands(
-        select_tools(profile, tools, include_metrics), gitleaks_extra_stopwords, gitleaks_extra_allow_paths
-    )
-    if root is not None:
-        selected = [
-            _root_mode_specs([spec], gitleaks_extra_stopwords, gitleaks_extra_allow_paths,
-                             root=scan_box.TREE if spec.name in BOX_TOOLS else root)[0]
-            for spec in selected
-        ]
+    box_tools, sandbox_specs = select_tools(profile, tools, include_metrics)
+    sandbox_specs = _with_live_commands(sandbox_specs)
     async with contextlib.AsyncExitStack() as stack:
         box_error = ""
-        if box is None:
-            box, box_error = await _open_scan_box(stack, provider, thread_id, selected, root)
-        if any(spec.name not in BOX_TOOLS for spec in selected):
-            await _prepare_output_dirs(provider, thread_id, root)
-        findings, fragments, tool_runs = await _run_tools(provider, thread_id, selected, root, box, box_error)
-        findings, direct_dependencies, sbom_raw = await _settle_findings(
-            provider, thread_id, findings, tool_runs, root, box)
+        if box is None and box_tools:
+            box, box_error = await _open_scan_box(stack, provider, thread_id, box_tools, root)
+
+        async def boxed() -> _BoxRun:
+            """The box tools' run, or each failed with why there is no box."""
+            if not box_tools:
+                return _BoxRun([], {}, [])
+            if box is None:
+                return _failed_box_run(box_tools, box_error or "no scan box")
+            return await _run_box(box, thread_id, box_tools, root_mode=root is not None,
+                                  gitleaks_extra_stopwords=gitleaks_extra_stopwords,
+                                  gitleaks_extra_allow_paths=gitleaks_extra_allow_paths)
+
+        box_run, (findings, fragments, tool_runs) = await asyncio.gather(
+            boxed(), _run_sandbox_tools(provider, thread_id, sandbox_specs, root))
 
     eval_result = await _eval_layer(provider, thread_id, browser_outcomes) if include_eval else {}
 
@@ -2043,117 +1360,76 @@ async def run_repo_scan(
         from . import repo_scan_policy  # local: keeps this module's own import graph unchanged
 
         scan_policy = await repo_scan_policy.scopes_for_thread(thread_id)
-    deduped, collapsed = dedupe(findings)
+    deduped, collapsed = dedupe(drop_platform_written([*box_run.findings, *findings], platform_written_paths()))
     report = ScanReport(
-        direct_dependencies=direct_dependencies or None,
+        direct_dependencies=box_run.direct_dependencies,
         ac_verification=eval_result.get("ac_verification"),
         ac_execution=eval_result.get("ac_execution"),
         findings=tuple(deduped),
-        metrics=_assemble_metrics(fragments),
-        tools=tuple(sorted(tool_runs, key=lambda t: t["name"])),
+        # codescan's own join: lizard's CCN per file (the box's) against git-churn's files (the sandbox's).
+        metrics=_assemble_metrics([
+            box_run.metrics,
+            *([{"complexity": {"_by_path": box_run.complexity_by_path}}] if box_run.complexity_by_path else []),
+            *fragments,
+        ]),
+        tools=tuple(sorted([*box_run.tool_runs, *tool_runs], key=lambda t: t["name"])),
         repo=await _repo_facts(provider, thread_id),
-        deduped_count=collapsed,
+        deduped_count=box_run.deduped + collapsed,
         ignored_prefixes=frozenset() if root is not None else None,
         scan_policy=tuple(dict(s) for s in scan_policy),
     )
 
-    await _persist_scan_artifacts(provider, thread_id, report, sbom_raw, report_path)
+    await _persist_scan_artifacts(provider, thread_id, report, box_run.sbom_raw, report_path)
     return report
 
 
 async def _open_scan_box(
-    stack: contextlib.AsyncExitStack, provider: Any, thread_id: str, selected: list[ToolSpec], root: str | None,
+    stack: contextlib.AsyncExitStack, provider: Any, thread_id: str, box_tools: Sequence[str], root: str | None,
 ) -> tuple[Any, str]:
     """The scan box for this scan's box tools, entered on `stack`, on the extraction at `root` or the live
-    tree: (box, ""), (None, why it did not start), or (None, "") when no box tool is selected."""
+    tree: (box, "") or (None, why it did not start)."""
     from .sandbox import scan_box
 
-    if not any(spec.name in BOX_TOOLS for spec in selected):
-        return None, ""
     try:
         return await stack.enter_async_context(scan_box.open_box(
             provider, thread_id, source=root or "live",
             # ponytail: every tool's limit end to end, as if none ran at the same time; the box is
             # removed when the scan ends, this only bounds one a crashed agent leaves behind.
-            lifetime_seconds=int(workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS) * (len(selected) + 2),
+            lifetime_seconds=int(workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS) * (len(box_tools) + 2),
         )), ""
     except Exception as exc:  # noqa: BLE001 -- a scan degrades, never raises (run_repo_scan's docstring)
         logger.warning("repo_scan: no scan box for thread %s: %s", thread_id, exc)
         return None, f"the scan box did not start: {exc}"
 
 
-async def _settle_findings(
-    provider: Any, thread_id: str, findings: list[Finding], tool_runs: list[dict[str, Any]], root: str | None,
-    box: Any,
-) -> tuple[list[Finding], Any, str | None]:
-    """The scan's findings made final, and what must be read before the box goes: (findings, the direct
-    dependencies, the SBOM's raw JSON or None). Read where the tree is: the box's copy when there is one
-    (code_health removes the extraction once copied)."""
-    from .code_health import platform_written_paths  # local: code_health imports this module
-    from .sandbox import scan_box
-
-    if root is not None:
-        # checkov reports `/infra/main.tf` relative to --directory; repo-relative has no leading `/`.
-        findings = [replace(f, file=f.file.lstrip("/")) if f.file.startswith("/") else f for f in findings]
-    findings = drop_platform_written(findings, platform_written_paths())
-    # Drop licence findings for optional native packages the lockfile itself says cannot install on
-    # this target. See uninstallable_lock_packages: without this, a counter app with no image code
-    # reported LGPL obligations from `@img/sharp-win32-arm64` on a linux/x64 container.
-    tree, tree_root = (box, scan_box.TREE) if box is not None else (provider, root)
-    dropped_platform_licences, direct_dependencies = await _drop_uninstallable_licences(
-        tree, thread_id, findings, root=tree_root)
-    # The full SBOM (syft is a box tool), only when syft ran this time.
-    syft_ok = any(run["name"] == "syft" and run["status"] == "ok" for run in tool_runs)
-    sbom_raw = await _read_output(box, thread_id, "agent-work/sbom.json", scan_box.TREE) if box is not None and syft_ok else None
-    return dropped_platform_licences or findings, direct_dependencies, sbom_raw
-
-
 async def _prepare_output_dirs(provider: Any, thread_id: str, root: str | None) -> None:
-    """Creates agent-work/ and its jscpd/ dir where the scanners write. In root mode the extraction is the
-    platform's and read-only to the agent (code_health.extract_commit), so its output dirs -- the one place
-    the agent-run scanners write -- are made by the platform, group aidw and group-writable (R3); on the
-    live tree the agent makes them."""
+    """Creates agent-work/ where the sandbox tools write. In root mode the extraction is the platform's and
+    read-only to the agent (code_health.extract_commit), so its output dir -- the one place the agent-run
+    tools write -- is made by the platform, group aidw and group-writable (R3); on the live tree the agent
+    makes it."""
     if root is not None:
         out = shlex.quote(f"{root}/agent-work")
         await provider.exec_in_sandbox(
-            thread_id, f"mkdir -p {out}/jscpd && chgrp aidw {out} {out}/jscpd && chmod 2775 {out} {out}/jscpd",
-            runs_as="platform",
+            thread_id, f"mkdir -p {out} && chgrp aidw {out} && chmod 2775 {out}", runs_as="platform",
         )
     else:
-        await provider.exec_in_sandbox(thread_id, "mkdir -p agent-work agent-work/jscpd", runs_as="agent")
+        await provider.exec_in_sandbox(thread_id, "mkdir -p agent-work", runs_as="agent")
 
 
-async def _run_tools(
+async def _run_sandbox_tools(
     provider: Any, thread_id: str, selected: list[ToolSpec], root: str | None,
-    box: Any = None, box_error: str = "",
 ) -> tuple[list[Finding], list[dict[str, Any]], list[dict[str, Any]]]:
-    """(findings, metric fragments, run records) from running every selected tool: BOX_TOOLS in `box`
-    (in scan_box.TREE; with no box, each fails with `box_error`), the rest in the sandbox.
+    """(findings, metric fragments, run records) from running every selected sandbox tool.
 
-    Each tool is an independent exec writing its own agent-work/ output file, so they
-    run concurrently -- wall clock drops from sum-of-tools to roughly the longest tool, which is
-    what makes per-stage background refresh scans affordable. gather() preserves call order, so
-    findings accumulate in `selected` order exactly as the sequential loop did."""
-    from .sandbox import scan_box
-
+    Each tool is an independent exec writing its own agent-work/ output file, so they run
+    concurrently. gather() preserves call order, so findings accumulate in `selected` order."""
     findings: list[Finding] = []
     fragments: list[dict[str, Any]] = []
     tool_runs: list[dict[str, Any]] = []
-    # ponytail: fixed concurrency of 3 per container (semgrep/trivy/osv are CPU+memory heavy);
-    # make it an env knob if a bigger host shows headroom.
-    semaphores = {True: asyncio.Semaphore(3), False: asyncio.Semaphore(3)}
-
-    async def _bounded(spec: ToolSpec) -> tuple[dict[str, Any], list[Finding], dict[str, Any]]:
-        """Runs one tool where it belongs while holding that container's concurrency semaphore."""
-        boxed = spec.name in BOX_TOOLS
-        if boxed and box is None:
-            return {**_run_record(spec), "status": "failed", "notes": box_error or "no scan box"}, [], {}
-        async with semaphores[boxed]:
-            if boxed:
-                return await _run_one(box, thread_id, spec, root=scan_box.TREE)
-            return await _run_one(provider, thread_id, spec, root=root)
-
-    for run, tool_findings, fragment in await asyncio.gather(*(_bounded(spec) for spec in selected)):
+    if not selected:
+        return findings, fragments, tool_runs
+    await _prepare_output_dirs(provider, thread_id, root)
+    for run, tool_findings, fragment in await asyncio.gather(*(_run_one(provider, thread_id, s, root=root) for s in selected)):
         tool_runs.append(run)
         findings.extend(tool_findings)
         if fragment:
@@ -2699,7 +1975,9 @@ def _vuln(tool: str, advisory: str, pkg: str, severity: str, aliases: tuple[str,
 def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.repo_scan`
     """Self-check for the pure half."""
 
-    # codescan names the design-static rules (core.DESIGN_STATIC_RULES); the sandbox runner emits these ids.
+    # codescan names the design-static rules (core.DESIGN_STATIC_RULES); its design_static_checks emits these ids.
+    from codescan import design_static_checks
+
     assert set(DESIGN_STATIC_RULES) == {design_static_checks.RULE_COLORS, design_static_checks.RULE_WIDTHS}
 
     # --- CVSS v3.1 base score, at the band boundaries -----------------------------------------
@@ -3739,19 +3017,6 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
             _messages = re.findall(r"^    message: >-\n((?:      .*\n)+)", _bypass_yaml, re.M)
             assert _name_re.search("AIDW_TEST_AUTH"), "the control: the extracted pattern is the rule's"
             assert len(_messages) == 7 and not any(_name_re.search(t) for t in (*BYPASS_RULE_IDS, *_messages))
-            # Its command: no ignore file, no size or time limit, the pack alone; on the live tree it skips only
-            # the scanners' own output dir, and in root mode it scans the unfiltered copy beside the extraction.
-            _platform_cmd = TOOLS_BY_NAME["semgrep-platform"].command
-            for _flag in ("--x-ignore-semgrepignore-files", "--max-target-bytes 0", "--timeout 0", "--disable-nosem",
-                          "--config /opt/aidw/semgrep-rules/aidw-platform ", "--exclude /agent-work "):
-                assert _flag in _platform_cmd, _flag
-            _root_platform = {s.name: s for s in _root_mode_specs(select_tools("code_health", None, True), root="/tmp/x/abc")}["semgrep-platform"]
-            assert _root_platform.command.startswith(f"cd {unfiltered_root('/tmp/x/abc')} && {_BIN['semgrep']} scan "), _root_platform.command
-            assert "--exclude" not in _root_platform.command and "--output /tmp/x/abc/agent-work/semgrep-platform.sarif ." in _root_platform.command
-            # Fix round 1: the extraction's parent dir is sandbox-writable, so a `.git` planted there would
-            # make semgrep git-aware -- the commit's own .gitignore files and that repo's info/exclude (`*`)
-            # would hide files again while the SARIF still lists every rule. Root mode never consults git.
-            assert " --no-git-ignore --project-root . " in _root_platform.command, _root_platform.command
             # R148: the pack's path is fixed. AIDW_SEMGREP_RULES_DIR (SEMGREP_RULES_DIR) moves the general pass
             # only -- an operator value pointing at a sandbox-writable dir must not let the agent plant a pack
             # with the three ids and a pattern that never matches (the id attestation checks ids, not patterns).
@@ -3764,11 +3029,6 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
         """Self-check: the delta engine (escalations, regressions), delta_summary, measures recomputed from old
         baselines, profiles and the license bar."""
         nonlocal _cmd
-        with patch.object(sys.modules[__name__], "SEMGREP_RULES_DIR", "/tmp/rules"):
-            assert "--config /tmp/rules " in _build_semgrep_command(), "the control: the patch took"
-            for _cmd in (_build_semgrep_platform_command(), _build_semgrep_platform_command("/tmp/x/abc")):
-                assert "--config /opt/aidw/semgrep-rules/aidw-platform " in _cmd and "/tmp/rules" not in _cmd, _cmd
-
         # --- delta ------------------------------------------------------------------------------------
         baseline = {
             "schema_version": 1, "repo": {"commit": "aaa"},
@@ -3833,60 +3093,51 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
         assert recomputed["measures"]["coverage_line_rate"] == 85.0
 
         # --- profiles ---------------------------------------------------------------------------------
-        assert [t.name for t in select_tools("quality", None, True)] == ["scc", "lizard", "jscpd", "interrogate", "dotnet-docs"]
-        assert "trivy" not in [t.name for t in select_tools("quality", None, True)]
-        assert [t.name for t in select_tools("security", None, True)] == [
-            "semgrep", "semgrep-platform", "trivy", "gitleaks", "osv-scanner", "checkov", "bandit", "eslint-security"
-        ]
-        assert "semgrep-platform" in [t.name for t in select_tools("full", None, False)], "the live-tree scan runs the platform pass"
+        def _sel(profile: str, tools: list[str] | None = None, metrics: bool = True) -> list[str]:
+            """select_tools' names: the box tools', then the sandbox tools'."""
+            boxed, sandboxed = select_tools(profile, tools, metrics)
+            return [*boxed, *(spec.name for spec in sandboxed)]
+
+        assert _sel("quality") == ["scc", "lizard", "jscpd", "interrogate", "dotnet-docs"]
+        assert select_tools("quality", None, True)[0] == ["scc", "lizard", "jscpd", "interrogate"], "split by where they run"
+        assert _sel("security") == ["semgrep", "semgrep-platform", "trivy", "gitleaks", "osv-scanner", "checkov", "bandit", "eslint-security"]
+        assert "semgrep-platform" in _sel("full", None, False), "the live-tree scan runs the platform pass"
         def _s06_tool_selection() -> None:
             """Self-check, second half: select_tools profiles (explicit tools win; scc, git-churn, dotnet-docs and syft are full-profile only)."""
-            assert [t.name for t in select_tools("full", ["jscpd"], True)] == ["jscpd"], "explicit tools= must win"
-            assert "scc" not in [t.name for t in select_tools("full", None, False)]
-            assert "git-churn" not in [t.name for t in select_tools("full", None, False)]
-            assert "dotnet-docs" not in [t.name for t in select_tools("full", None, False)]
-            assert "syft" not in [t.name for t in select_tools("full", None, False)]
-            assert "syft" in [t.name for t in select_tools("full", None, True)], "syft is full-profile-only, like git-churn"
+            assert _sel("full", ["jscpd"]) == ["jscpd"], "explicit tools= must win"
+            for _metric_only in ("scc", "git-churn", "dotnet-docs", "syft"):
+                assert _metric_only not in _sel("full", None, False), _metric_only
+            assert "syft" in _sel("full"), "syft is full-profile-only, like git-churn"
             try:
                 select_tools("full", ["nope"], True)
                 raise AssertionError("unknown tool must raise")
             except ValueError:
                 pass
+            # Where each tool runs: codescan's ratifyr profile in the box, the rest in the sandbox; "full" is
+            # every tool but nosem (Code Health only) and outdated (networked).
+            assert {s.name for s in TOOLS} == {"git-churn", "dotnet-docs", "outdated"} and not BOX_TOOLS & {s.name for s in TOOLS}
+            assert BOX_TOOLS == {*PROFILES["code_health"], "wcag-contrast", "design-colors", "responsive-widths", "unhandled-subscribe"}
+            assert set(TOOLS_BY_NAME) == BOX_TOOLS | {s.name for s in TOOLS}
+            assert set(PROFILES["full"]) == (BOX_TOOLS - {"nosem"}) | {"git-churn", "dotnet-docs"}
 
             # Licence bar: semgrep (both passes) is the one declared exception, and it must be declared.
-            non_permissive = [t.name for t in TOOLS if not t.permissive]
+            non_permissive = [t.name for t in TOOLS_BY_NAME.values() if not t.permissive]
             assert non_permissive == ["semgrep", "semgrep-platform"], non_permissive
-            assert all("--config auto" not in t.command for t in TOOLS), "no network rule fetch"
+            assert all("--config auto" not in t.command for t in TOOLS_BY_NAME.values()), "no network rule fetch"
         return _s06_tool_selection()
     _s06_delta()
     def _s07_the_platform_never_imports_a() -> None:
         """Self-check: the platform's own checks run isolated and offline, scan data and the version probe read
         the same database, and the vulnerability-data date and age notice."""
         nonlocal Path, _, _cmd, _dir_name, _nosem, _subscribe_findings
-        # The platform never imports agent code: its own python3 checks run isolated (-I), so a json.py
-        # or re.py the agent commits at the repo root (the cwd) is never imported before the stdlib.
-        assert not [t.name for t in TOOLS if "python3 -c" in t.command], [t.name for t in TOOLS if "python3 -c" in t.command]
-        assert all(TOOLS_BY_NAME[n].command.startswith("/usr/bin/python3 -I -c ") for n in ("wcag-contrast", "unhandled-subscribe"))
-        assert "--skip-db-update" in TOOLS_BY_NAME["trivy"].command
-        # No network at scan time: a fresh container must scan exactly as a long-lived one. Without
-        # --skip-check-update trivy downloads its misconfig check bundle on first use, which changes both
-        # what it checks and its `--version` output (so the Code Health toolchain digest) per container.
-        assert "--skip-check-update" in TOOLS_BY_NAME["trivy"].command and "--skip-version-check" in TOOLS_BY_NAME["trivy"].command
-        assert "--offline-vulnerabilities" in TOOLS_BY_NAME["osv-scanner"].command
-        # Without --no-resolve osv-scanner resolves some requirements.txt files through api.deps.dev and, with no
-        # network, exits 127 (codescan 1.0.2 has the same fix).
-        assert "--no-resolve" in TOOLS_BY_NAME["osv-scanner"].command
-        # Fresher scan data (sandbox/scan_data.py): the scan and the version probe -- the recorded
-        # db_version -- pick the same trivy database, the volume's when present; osv-scanner too.
-        assert TRIVY_CACHE_ARG in TOOLS_BY_NAME["trivy"].command and TRIVY_CACHE_ARG in TOOLS_BY_NAME["trivy"].version_command
-        assert OSV_DB_ARG in TOOLS_BY_NAME["osv-scanner"].command and TRIVY_CACHE_ARG in _root_mode_specs(
-            [TOOLS_BY_NAME["trivy"]], root="/x")[0].command
-        # Both databases: the volume's when present, else the scan image's baked copy; a scan with no
-        # trivy database at either fails with the reason, never scans blind.
-        assert "/opt/aidw/scandata/current/trivy-cache" in TRIVY_CACHE_ARG and "/opt/ratifyr/data/trivy" in TRIVY_CACHE_ARG
-        assert TOOLS_BY_NAME["trivy"].command.startswith(_TRIVY_DB_GUARD) and TRIVY_NO_DB in _TRIVY_DB_GUARD
-        assert "exit 3" in _TRIVY_DB_GUARD and 3 not in TOOLS_BY_NAME["trivy"].ok_exit_codes
-        assert "|| echo /opt/ratifyr/data/osv" in OSV_DB_DIR_SH or OSV_DB_DIR in OSV_DB_DIR_SH
+        # Fresher scan data (sandbox/scan_data.py): the box's codescan run reads both databases from the
+        # scan-data volume when present, else the scan image's baked copy -- the shell text the Code Health
+        # cache key hashes too (code_health._platform_data_line).
+        _env = box_env()
+        assert _env["AIDW_TRIVY_DB_DIR"] == TRIVY_DB_DIR and _env["AIDW_OSV_DB_DIR"] == OSV_DB_DIR_SH, _env
+        assert "/opt/aidw/scandata/current/trivy-cache" in TRIVY_DB_DIR and "|| echo /opt/ratifyr/data/trivy)" in TRIVY_DB_DIR
+        assert "/opt/aidw/scandata/current/osv-db" in OSV_DB_DIR_SH and "|| echo /opt/ratifyr/data/osv)" in OSV_DB_DIR_SH
+        assert _env_text(frozenset({"b", "a"})) == "a,b" and _env_text(0.4) == "0.4" and _env_text(30) == "30"
         def _s07_scan_data_date() -> None:
             """Self-check, second half: the vulnerability-data date and its age notice (the Quality tab's summary.scan_data, the report's context row)."""
             nonlocal _, _cmd, _dir_name, _nosem, _subscribe_findings
@@ -3903,58 +3154,6 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
                 assert scan_data_status("2026-11-20", _now)["notice"] == {"tone": "warn", "text": "vulnerability data is 20 days old"}
                 assert scan_data_status("2026-11-26", _now)["notice"] is None, "exactly the limit is not past it"
             assert scan_data_status(None, _now) is None
-            # Every tool with a native CLI exclude flag must actually use it, built from the SAME
-            # _NON_APPLICATION_DIR_NAMES tuple is_non_application_path uses -- proves the shared-tuple
-            # refactor actually reached every command, not just some. trivy/semgrep/syft embed the bare dir
-            # name verbatim (a plain substring check works); checkov and gitleaks both regex-escape each
-            # name (re.escape turns e.g. ".ai-dev-workflow" into "\.ai\-dev\-workflow"), so they need the
-            # escaped form checked instead -- gitleaks' own TOML-parse assertion above already covers it,
-            # checkov is checked separately right below. osv-scanner has no exclude mechanism at its pinned
-            # version (see its own ToolSpec comment) and is excluded from all of this.
-            for _dir_name in _NON_APPLICATION_DIR_NAMES:
-                for _tool_name in ("trivy", "semgrep", "syft"):
-                    assert _dir_name in TOOLS_BY_NAME[_tool_name].command, (_tool_name, _dir_name)
-                assert re.escape(_dir_name) in TOOLS_BY_NAME["checkov"].command, _dir_name
-            # The eslint config's literal copy of every name now lives in ratifyr/images
-            # (codescan/lint/eslint.config.mjs, at LINT_DIR in the image); the tool manifest step of
-            # agent/sandbox-image/Dockerfile runs it, and that repo's own check guards the list.
-
-            # gitleaks' generated exclude config must actually be valid TOML, not just look like it --
-            # re.escape's `\-` is invalid inside a double-quoted TOML string (caught by an earlier adversarial
-            # review of this exact code), which is exactly why these are single-quoted TOML literal strings.
-            import tomllib
-            _parsed_gitleaks_config = tomllib.loads(_gitleaks_exclude_config())
-            assert _parsed_gitleaks_config["extend"]["useDefault"] is True
-            assert len(_parsed_gitleaks_config["allowlist"]["paths"]) == len(_NON_APPLICATION_DIR_NAMES)
-            assert "changeme" in _parsed_gitleaks_config["allowlist"]["stopwords"]
-
-            # Org-configured extras: stopwords appended as literal substrings (no escaping), allow-paths
-            # appended UNESCAPED (they're meant to already be regex) -- a second adversarial review of
-            # THIS code (2026-09-28) caught that reusing _GITLEAKS_ALLOWLIST_PATHS' re.escape treatment for
-            # org-supplied path patterns would silently turn a working pattern like "**/e2e/**" into one
-            # that can never match. Assert the raw fragment survives verbatim in the parsed TOML.
-            _with_extras = tomllib.loads(_gitleaks_exclude_config(
-                extra_stopwords=("e2e-smoke",), extra_allow_paths=("**/e2e/**",),
-            ))
-            assert "e2e-smoke" in _with_extras["allowlist"]["stopwords"]
-            assert "**/e2e/**" in _with_extras["allowlist"]["paths"], _with_extras["allowlist"]["paths"]
-            assert len(_with_extras["allowlist"]["paths"]) == len(_NON_APPLICATION_DIR_NAMES) + 1
-            # _build_gitleaks_command called with no arguments is byte-for-byte today's ToolSpec command.
-            assert _build_gitleaks_command() == TOOLS_BY_NAME["gitleaks"].command
-            # Parse it the way sh will: `sh -c <inner>`, and inside <inner> the word after `&&` must be the
-            # gitleaks binary itself. A triple-quoted f-string once swallowed the "..." "..." concatenation
-            # literally, so sh tried to run a command named newline+8 spaces+"gitleaks" -- exit 127 "not
-            # found" on every scan since
-            # 2026-09-28, and the security gate failed every run (session c2bbdca1). Shape-only: a regex or
-            # equality check against the builder itself can't see it.
-            for _cmd in (_build_gitleaks_command(), _build_gitleaks_command(("e2e-smoke",), ("**/e2e/**",))):
-                _outer = shlex.split(_cmd)
-                assert _outer[:2] == ["sh", "-c"] and len(_outer) == 3, _outer
-                _inner = shlex.split(_outer[2])
-                _after = _inner[_inner.index("&&") + 1:]
-                assert _after[:2] == [_BIN["gitleaks"], "dir"], _after[:3]  # the root-owned binary, by absolute path
-                assert "--report-path" in _after and _after[_after.index("--report-path") + 1] == "agent-work/gitleaks.json", _after
-
             # Non-application paths never gate. Each of these actually gated a real run.
             assert is_non_application_path("agent-work/gitleaks.json")          # 48 of that run's 68
             assert is_non_application_path("apps/web/.playwright-browsers/chromium-1234/x/main.js")
@@ -4091,8 +3290,7 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
         _quality = _vuln("lizard", "r.q", "x", "high")
         assert is_gating(replace(_quality, category="maintainability"), introduced_ids=None, **_gate), "only these rules"
         for _name in DESIGN_STATIC_RULES:
-            assert _name in PROFILES["full"] and _name not in PROFILES["code_health"], _name
-            assert TOOLS_BY_NAME[_name].command.startswith(f"/usr/bin/python3 -I {_DESIGN_STATIC_CHECKS} --scan . --rule {_name} > ")
+            assert _name in PROFILES["full"] and _name in BOX_TOOLS and _name not in PROFILES["code_health"], _name
 
         def _s08_probe_retry_and_later() -> None:
             """Self-check, second half: the tool-version probe recovers from one transient failure and gives up after two, and the checks after it."""
@@ -4244,27 +3442,6 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
                     run, _, _ = await _run_one(_Scripted(spec, rc, out, report), "t", spec)
                     return run["status"], run["notes"]
 
-                osv_found = json.dumps({"results": [{"source": {"path": "/r/package-lock.json"}, "packages": []}]})
-                assert (await status("osv-scanner", 1, report=osv_found))[0] == "ok", "osv's 1: vulnerabilities found"
-                assert (await status("osv-scanner", 0))[0] == "ok"
-                assert (await status("osv-scanner", 128, out="Scanning dir . No package sources found, --help for usage", report=None))[0] == "not_applicable"
-                git_ignores = "Unable to parse git ignores: open /workspace/repo/.git/info/exclude: not a directory"
-                osv_127 = await status("osv-scanner", 127, out=git_ignores)
-                assert osv_127[0] == "failed" and git_ignores in osv_127[1], osv_127  # the false clean, now failed
-                assert " --no-ignore " in TOOLS_BY_NAME["osv-scanner"].command, "osv never parses the live tree's .git (a file)"
-                # nosem: grep's own status is the run's -- 1 (no matches, an empty report) is clean, 2 is not.
-                assert (await status("nosem", 1, report=""))[0] == "ok" and (await status("nosem", 0, report="./a.ts:3"))[0] == "ok"
-                assert (await status("nosem", 2, out="grep: ./x: Permission denied", report=""))[0] == "failed"
-                assert TOOLS_BY_NAME["nosem"].command.endswith("rc=$?; cut -d: -f1,2 agent-work/nosem.rows > agent-work/nosem.txt; exit $rc")
-                # jscpd's 1 is its --threshold verdict, checkov's 1 a failed check: reports, not errors.
-                assert (await status("jscpd", 1, report='{"statistics": {"total": {"percentage": 9.6}}, "duplicates": []}'))[0] == "ok"
-                assert (await status("checkov", 1, report='{"check_type": "terraform", "results": {"failed_checks": []}}'))[0] == "ok"
-                # semgrep's 2 counts only for a scan that ran (the vendored packs' rule-parse errors).
-                ran = json.dumps({"runs": [{"invocations": [{"executionSuccessful": True}], "results": []}]})
-                died = json.dumps({"runs": [{"invocations": [{"executionSuccessful": False}], "results": []}]})
-                assert (await status("semgrep", 2, report=ran))[0] == "ok"
-                failed_sarif = await status("semgrep", 2, report=died)
-                assert failed_sarif[0] == "failed" and "parser failed" in failed_sarif[1], failed_sarif
                 # dotnet-docs: a failed build is failed, never a partial count; no project at the root is
                 # nothing to measure (MSB1003, in the build log the run redirects into its report).
                 assert (await status("dotnet-docs", 1, report="Program.cs(3,1): error CS1002: ; expected"))[0] == "failed"
@@ -4276,28 +3453,7 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
 
             asyncio.run(_exit_contract_check())
 
-            # nosem's real shell line on this host (it's /bin/sh-portable): grep's status survives the cut.
-            import shutil
-            import subprocess
             import tempfile
-
-            _sh = shutil.which("sh")
-            if _sh and subprocess.run([_sh, "-c", "test -x /usr/bin/grep && test -x /usr/bin/cut || test -x /usr/bin/cut.exe"]).returncode == 0:
-                with tempfile.TemporaryDirectory() as _tmp:
-                    os.makedirs(os.path.join(_tmp, "agent-work"))
-                    _nosem = TOOLS_BY_NAME["nosem"].command
-
-                    def _nosem_run() -> tuple[int, str]:
-                        """Runs the nosem tool's real shell command in the scratch tree and returns its exit code
-                    and report."""
-                        proc = subprocess.run([shutil.which("sh"), "-c", _nosem], cwd=_tmp, capture_output=True, text=True)
-                        with open(os.path.join(_tmp, "agent-work", "nosem.txt"), encoding="utf-8") as fh:
-                            return proc.returncode, fh.read()
-
-                    assert _nosem_run() == (1, ""), "no match: grep's 1, an empty report"
-                    with open(os.path.join(_tmp, "a.ts"), "w", encoding="utf-8") as fh:
-                        fh.write("const x = 1; // nosem\n")
-                    assert _nosem_run() == (0, "./a.ts:1\n"), _nosem_run()
 
             # --- code_health_measure: a merged finding counts when ANY corroborating source is a Code Health
             # tool, even when dedup chose a non-Code-Health primary `tool`.
@@ -4396,14 +3552,6 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
             assert not {"outdated", "dotnet-docs", "git-churn"} & set(PROFILES["code_health"])
             assert "nosem" not in PROFILES["full"] and "outdated" not in PROFILES["full"]
 
-            # Scanner flags: repo config and inline suppressions never narrow a scan (each verified at its pin).
-            for _tool, _flag in (
-                ("semgrep", "--disable-nosem"), ("eslint-security", "--no-inline-config"),
-                ("osv-scanner", "--config /dev/null"), ("trivy", "--ignorefile /dev/null --config /dev/null"),
-                ("bandit", "--ignore-nosec --ini /dev/null"), ("gitleaks", "--ignore-gitleaks-allow -i /dev/null"),
-                ("interrogate", "-c /dev/null"), ("jscpd", "--config agent-work/jscpd-platform.json"),
-            ):
-                assert _flag in TOOLS_BY_NAME[_tool].command, (_tool, _flag)
             _nosem_findings, _ = parse_nosem("./src/a.js:2\n./src/a.js:3\nnot a row\n")
             assert [(f.file, f.line, f.rule_id, f.category, f.severity) for f in _nosem_findings] == [
                 ("src/a.js", 2, "aidw.nosem", "maintainability", "low"), ("src/a.js", 3, "aidw.nosem", "maintainability", "low"),
@@ -4418,27 +3566,10 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
         assert len({f.finding_key for f in _nosem_findings}) == 2, "one finding per comment"
         assert not is_gating(_nosem_findings[0], severity_floor="medium", introduced_ids=None, ignored_prefixes=frozenset())
 
-        # Root mode drops every any-depth non-application exclude except the scan's own output dir.
-        _root_specs = {s.name: s for s in _root_mode_specs(select_tools("code_health", None, True), root="/tmp/x/abc")}
-        for _name in ("semgrep", "trivy", "checkov", "jscpd", "lizard", "gitleaks"):
-            _args = _root_specs[_name].command.replace(_BIN[_name], "")  # jscpd's own path holds node_modules/
-            for _dir_name in ("vendor", "node_modules", ".next"):
-                assert re.escape(_dir_name) not in _args and f"/{_dir_name}/" not in _args, (_name, _dir_name)
-        assert "--ignore-pattern '!**/vendor/**'" in _root_specs["eslint-security"].command
-        # Fix round 1: the general pass too never turns git-aware through a repo planted in the
-        # extraction's sandbox-writable parent: no git listing, and the extraction (with its platform
-        # .semgrepignore) is the project root, so a parent .semgrepignore/.gitignore holding `*` is never
-        # read either (verified at the 1.175.0 pin: --no-git-ignore alone still read the parent's).
-        assert " --no-git-ignore --project-root . " in _root_specs["semgrep"].command, _root_specs["semgrep"].command
-        assert "--config agent-work/jscpd-platform.json" in _root_specs["jscpd"].command, "repo jscpd config never narrows root mode"
-        assert "-c /dev/null" in _root_specs["interrogate"].command, "nor does a repo [tool.interrogate] table"
-        assert _root_specs["eslint-security"].command.endswith(" . || true")
-        assert "--ignore-pattern '!**/agent-work/**'" not in _root_specs["eslint-security"].command
-        assert "--skip-dirs 'agent-work' ." in _root_specs["trivy"].command
-        assert _root_specs["lizard"].parse("10,12,1,1,10,f@1-10@src/vendor/a.py,src/vendor/a.py,f,1,10\n")[1]["complexity"]["functions_total"] == 1
+        # The parsers' path rules: the live rule drops vendor/ at any depth (codescan applies the root rule in its box).
         assert parse_lizard("10,12,1,1,10,f@1-10@src/vendor/a.py,src/vendor/a.py,f,1,10\n10,2,1,1,10,g@1-10@src/a.py,src/a.py,g,1,10\n")[1]["complexity"]["functions_total"] == 1, "live rule drops vendor/"
         _leak = json.dumps([{"File": "src/dist/k.js", "RuleID": "github-pat", "StartLine": 1}])
-        assert parse_gitleaks(_leak)[0] == [] and len(_root_specs["gitleaks"].parse(_leak)[0]) == 1
+        assert parse_gitleaks(_leak)[0] == [] and len(parse_gitleaks(_leak, ignored_prefixes=frozenset())[0]) == 1
 
         # tool_shell: credentials unset for the WHOLE compound command, inside `root` when given.
         from .sandbox.provider import runtime_auth_env
@@ -4448,151 +3579,263 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
         assert _line[0] == "env" and _line[1:5] == ["-u", "ANTHROPIC_API_KEY", "-u", "COPILOT_GITHUB_TOKEN"]
         assert _line[-4:] == ["sh", "-c", "cd '/tmp/x y' && a && b", "2>&1"], _line
 
-        # run_repo_scan(root=...): BOX_TOOLS run in one scan box opened on the extraction, inside its copy
-        # (scan_box.TREE), output read from there, paths repo-relative. Every exec says who runs it (Auth
-        # Phase 3a, R2) and passes sandbox_command (the classification and the platform refusals): the
-        # scanners and every read of their output as agent:verify, the stale-output removal as the agent,
-        # the version probes and git as the platform; the sandbox itself runs no box tool.
+        # run_repo_scan: the box tools run as ONE `codescan scan` in a scan box opened on the tree -- the
+        # extraction in root mode, else the live tree -- and its JSON is read whatever the exit code; the
+        # sandbox runs only git-churn, dotnet-docs and outdated. Every sandbox exec says who runs it (Auth
+        # Phase 3a, R2) and passes sandbox_command (the classification and the platform refusals).
         from .code_health import EXTRACT_ROOT
+        from .sandbox import scan_box
         from .sandbox.provider import sandbox_command
 
-        async def _root_scan_check() -> None:
-            """Checks run_repo_scan over an extraction root: commands run inside the root, output is read from
-            it, paths come back repo-relative and every exec names its user."""
+        def _cs_finding(key: str, tool: str, rule: str, severity: str, category: str, file: str) -> dict[str, Any]:
+            """One raw_findings entry as codescan 1.2.0 writes it."""
+            return {"finding_key": key, "tool": tool, "rule_id": rule, "severity": severity, "raw_severity": severity.upper(),
+                    "file": file, "line": 2, "message": "m", "cwe": None, "status": "open", "category": category,
+                    "title": rule, "end_line": None, "cve": None, "aliases": [], "package": None,
+                    "severity_source": "native", "sources": [tool], "occurrences": 1}
+
+        def _cs_run(name: str, status: str = "ok", notes: str = "") -> dict[str, Any]:
+            """One tools[] entry as codescan 1.2.0 writes it."""
+            return {"name": name, "license": TOOLS_BY_NAME[name].license, "permissive": TOOLS_BY_NAME[name].permissive,
+                    "version": f"{name} 1.0", "db_version": None, "status": status, "exit_code": 0, "duration_ms": 5,
+                    "findings": 0, "notes": notes}
+
+        # A recorded codescan 1.2.0 run (bandit, gitleaks, nosem, scc, syft over a one-file Python tree whose one line
+        # shells out and carries a nosem comment), trimmed to what is read, plus a finding in a file the
+        # platform writes itself (code_health.platform_written_paths), and 1.2.1's complexity_by_path (null:
+        # lizard did not run).
+        _recorded: dict[str, Any] = {
+            "schema_version": 1, "target": "/scan/tree", "severity_floor": "medium",
+            "tools": [_cs_run("bandit"), _cs_run("gitleaks"), _cs_run("nosem"), _cs_run("scc"), _cs_run("syft")],
+            "metrics": {"size": {"total_loc": 2, "code": 2, "comments": 0, "files": 1, "cyclomatic_total": 0,
+                                 "languages": [{"name": "Python", "files": 1, "code": 2}]}},
+            "summary": {"findings": 2, "gating": 1, "by_severity": {"high": 1, "low": 1}, "degraded": [], "deduped": 1,
+                        "all_findings": 3},
+            "raw_findings": [
+                _cs_finding("62c011d50c81", "bandit", "B605", "high", "sast", "app.py"),
+                _cs_finding("328d1e751255", "nosem", "aidw.nosem", "low", "maintainability", "app.py"),
+                _cs_finding("9a9a9a9a9a9a", "bandit", "B105", "high", "sast", "traceability-matrix.md"),
+            ],
+            "direct_dependencies": ["left-pad"],
+            "complexity_by_path": None,
+        }
+        _sbom_text = '{"bomFormat": "CycloneDX"}'
+
+        class _Box:
+            """Stand-in scan box: answers the codescan run from a script and the SBOM read; records every exec."""
+            def __init__(self, rc: int, stdout: str, stderr: str = "") -> None:
+                """Keeps the scripted exit code and output."""
+                self.rc, self.stdout, self.stderr = rc, stdout, stderr
+                self.calls: list[tuple[str, str, Any, Any]] = []
+
+            async def exec_in_sandbox(self, thread_id: str, command: str, *, runs_as: str, **_kw: Any) -> Any:
+                """Records the exec (command, user, limit, env) and answers it."""
+                self.calls.append((command, runs_as, _kw.get("timeout_seconds"), _kw.get("env")))
+                if command.startswith(f"{CODESCAN_CLI} scan "):
+                    return types.SimpleNamespace(ok=self.rc == 0, returncode=self.rc, stdout=self.stdout, stderr=self.stderr)
+                assert command == f"cat {_BOX_SBOM}", command
+                return types.SimpleNamespace(ok=True, returncode=0, stdout=_sbom_text, stderr="")
+
+        class _Fake:
+            """Fake sandbox that classifies every command and records it with its user, timeout and stdin."""
+            def __init__(self) -> None:
+                """Starts with no recorded commands, users, timeouts or writes."""
+                self.commands: list[str] = []
+                self.who: dict[str, str] = {}
+                self.limits: dict[str, Any] = {}
+                self.stdin: dict[str, Any] = {}
+
+            async def exec_in_sandbox(self, thread_id: str, command: str, *, runs_as: str, **_kw: Any) -> Any:
+                """Classifies the command (no platform refusal may trip), records it and succeeds."""
+                sandbox_command(command, runs_as=runs_as)
+                self.commands.append(command)
+                self.who[command] = runs_as
+                self.limits[command] = _kw.get("timeout_seconds")
+                self.stdin[command] = _kw.get("stdin")
+                return types.SimpleNamespace(ok=True, returncode=0, stdout="v1", stderr="")
+
+        async def _box_scan_check() -> None:
+            """Checks run_repo_scan's box half: the codescan argv and env, the report from its JSON, exit 2 with and
+            without a document, the SBOM read, and which tools open a box at all."""
             from contextlib import asynccontextmanager
             from unittest.mock import patch as _patch
 
-            from .sandbox import scan_box
+            _rt, _opened = f"{EXTRACT_ROOT}/" + "a" * 40, []
 
-            _rt, _bt = f"{EXTRACT_ROOT}/" + "a" * 40, scan_box.TREE
-            _outputs = {
-                f"{_bt}/agent-work/eslint.json": json.dumps([{"filePath": f"{_bt}/src/vendor/v.js", "messages": [
-                    {"ruleId": "security/detect-eval-with-expression", "severity": 2, "message": "eval", "line": 1}]}]),
-                f"{_bt}/agent-work/checkov.json": json.dumps({"check_type": "terraform", "results": {"failed_checks": [
-                    {"check_id": "CKV_AWS_20", "check_name": "S3 public", "file_path": "/infra/main.tf",
-                     "file_line_range": [1, 4], "severity": None}], "passed_checks": []}}),
-            }
+            def _opener(box: Any) -> Any:
+                """A stub for scan_box.open_box that records what it was opened on and yields `box`."""
+                @asynccontextmanager
+                async def _open_box(provider: Any, thread_id: str, *, source: str | None, lifetime_seconds: int) -> Any:
+                    """Records the open and yields the box fake."""
+                    _opened.append((provider, source))
+                    yield box
+                return _open_box
 
-            class _Fake:
-                """Fake provider that classifies every command and records it with its user and timeout,
-                answering reports from canned outputs."""
-                def __init__(self) -> None:
-                    """Starts with no recorded commands, users or timeouts."""
-                    self.commands: list[str] = []
-                    self.who: dict[str, str] = {}
-                    self.limits: dict[str, Any] = {}
+            _five = ["bandit", "gitleaks", "nosem", "scc", "syft"]
+            _fake, _box = _Fake(), _Box(1, json.dumps(_recorded), '{"event": "done", "gating": 1, "health": null}\n')
+            _policy = [{"tool": "bandit", "rule_id": "B605", "paths": []}]
+            with _patch.object(scan_box, "open_box", _opener(_box)), _patch.object(workflow_config, "LIZARD_MAX_CCN", 17):
+                _rep = await run_repo_scan(_fake, "t", tools=_five, root=_rt, scan_policy=_policy,
+                                           gitleaks_extra_stopwords=("e2e-smoke",))
+            # (1) The argv: the ratifyr profile, JSON, only the selected box tools, the allowlist only when it has
+            # entries, the SBOM to the box's tmpfs, no --policy; -e for every tuned setting, read live.
+            (_cmd, _who, _limit, _env), (_sbom_read, *_) = _box.calls
+            assert shlex.split(_cmd) == [
+                CODESCAN_CLI, "scan", "/scan/tree", "--profile", "ratifyr", "--tools", "bandit,gitleaks,nosem,scc,syft",
+                "--format", "json", "--progress", "--sbom", "/scan/tree/agent-work/sbom.json", "--gitleaks-stopword", "e2e-smoke",
+            ], _cmd
+            assert _who == "agent:verify" and _limit == int(workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS) * 6, (_who, _limit)
+            assert set(_env) == {*RATIFYR_TUNED.values(), "CODESCAN_TOOL_TIMEOUT_SECONDS"} and _env["LIZARD_MAX_CCN"] == "17", _env
+            assert _env["AIDW_TRIVY_DB_DIR"] == TRIVY_DB_DIR and _env["AIDW_OSV_DB_DIR"] == OSV_DB_DIR_SH, _env
+            assert _env["AIDW_SEMGREP_RULES_DIR"] == "/opt/ratifyr/codescan/semgrep-rules", "ratifyr's path: rule ids keep it"
+            assert _env["AIDW_DEV_DEPENDENCY_GROUPS"] == "dev,devDependencies,optional-dev", _env
+            assert _env["CODESCAN_TOOL_TIMEOUT_SECONDS"] == str(int(workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS))
+            assert codescan_command(["semgrep-platform"], root_mode=True).endswith(" --platform-tree /scan/tree.full")
+            assert codescan_command(["semgrep-platform"], root_mode=False).endswith(" --platform-tree /scan/tree")
+            assert "--platform-tree" not in codescan_command(["semgrep"], root_mode=True)
+            assert "--gitleaks" not in codescan_command(["gitleaks"], root_mode=True), "no allowlist flags when it is empty"
+            assert "--gitleaks" not in codescan_command(["scc"], root_mode=True, gitleaks_extra_stopwords=("w",))
+            assert "--sbom" not in codescan_command(["scc"], root_mode=True) and "--policy" not in _cmd
+            # (2) The report: every raw_findings entry but the platform-written one, a policy-scoped one included
+            # (Code Health's set drops it), codescan's metrics, tools, direct dependencies and dedupe count.
+            assert _opened == [(_fake, _rt)], _opened
+            assert [f.finding_key for f in _rep.findings] == ["62c011d50c81", "328d1e751255"], _rep.findings
+            assert all(isinstance(f.aliases, tuple) and isinstance(f.sources, tuple) for f in _rep.findings)
+            assert [f.finding_key for f in code_health_findings(
+                _rep.findings, ignored_prefixes=_rep.ignored_prefixes, scan_policy=_rep.scan_policy)] == ["328d1e751255"]
+            assert _rep.direct_dependencies == frozenset({"left-pad"}) and _rep.deduped_count == 1, _rep.deduped_count
+            assert _rep.metrics["size"]["code"] == 2 and _rep.ignored_prefixes == frozenset()
+            assert [t["name"] for t in _rep.tools] == _five and _rep.summary()["degraded"] == []
+            # (4) syft ran clean: its SBOM is read from the box and lands at SBOM_PATH; the sandbox ran no box tool.
+            assert _sbom_read == f"cat {_BOX_SBOM}"
+            assert [s for c, s in _fake.stdin.items() if SBOM_PATH in c] == [_sbom_text.encode()], _fake.stdin
+            assert not [c for c in _fake.commands if "agent-work" in c], _fake.commands
 
-                async def exec_in_sandbox(self, thread_id: str, command: str, *, runs_as: str, **_kw: Any) -> Any:
-                    """Classifies the command (no platform refusal may trip), records it with its user and
-                    timeout, and answers from the canned outputs."""
-                    sandbox_command(command, runs_as=runs_as)  # classified, and no platform refusal trips
-                    self.commands.append(command)
-                    self.who[command] = runs_as
-                    self.limits[command] = _kw.get("timeout_seconds")
-                    if command.startswith("cat "):
-                        _path = shlex.split(command)[1]
-                        if _path in _outputs:
-                            return types.SimpleNamespace(ok=True, returncode=0, stdout=_outputs[_path], stderr="")
-                        return types.SimpleNamespace(ok=False, returncode=1, stdout="", stderr=f"cat: {_path}: No such file or directory")
-                    return types.SimpleNamespace(ok=True, returncode=0, stdout="v1", stderr="")
+            # (3) Exit 2 with a document: the degraded tool is failed, every finding kept, no SBOM read.
+            _degraded = {**_recorded, "tools": [*_recorded["tools"][:4], _cs_run("syft", "failed", "syft exited 1")],
+                         "summary": {**_recorded["summary"], "degraded": ["syft"]}}
+            _box2 = _Box(2, json.dumps(_degraded))
+            with _patch.object(scan_box, "open_box", _opener(_box2)):
+                _rep2 = await run_repo_scan(_Fake(), "t", tools=_five, root=_rt, scan_policy=())
+            assert {t["name"]: t["status"] for t in _rep2.tools}["syft"] == "failed" and len(_rep2.findings) == 2
+            assert "syft" in _rep2.summary()["degraded"] and len(_box2.calls) == 1, _box2.calls
+            # ...without one (a usage error, a crash): every box tool failed, codescan's stderr in the notes, masked
+            # (secret-shaped runs and this session's known values), its progress lines dropped.
+            redaction.register_secrets("t-mask", "pw-known-1234")
+            try:
+                _box3 = _Box(2, "", '{"event": "tool", "tool": "scc"}\ncodescan: error: ' + "k" * 44 + " pw-known-1234\n")
+                with _patch.object(scan_box, "open_box", _opener(_box3)):
+                    _rep3 = await run_repo_scan(_Fake(), "t-mask", tools=["scc", "bandit"], root=_rt, scan_policy=())
+            finally:
+                redaction.forget_secrets("t-mask")
+            _notes = {t["name"]: (t["status"], t["notes"]) for t in _rep3.tools}
+            assert set(_notes) == {"scc", "bandit"} and {s for s, _ in _notes.values()} == {"failed"}, _notes
+            assert _notes["scc"][1] == "codescan exited 2 with no result: codescan: error: <redacted> <redacted>", _notes
+            assert not _rep3.findings and set(_rep3.summary()["degraded"]) >= {"bandit"}
 
-            _fake, _box, _opened = _Fake(), _Fake(), []
+            # (4) A sandbox-only request opens no box; a box that cannot start fails its tools, never raises.
+            def _no_open(*_a: Any, **_k: Any) -> Any:
+                """Stub for scan_box.open_box that must not be reached."""
+                raise AssertionError("git-churn alone must not open a scan box")
+
+            _churn = _Fake()
+            with _patch.object(scan_box, "open_box", _no_open):
+                _rep4 = await run_repo_scan(_churn, "t", tools=("git-churn",), scan_policy=())
+            assert [t["name"] for t in _rep4.tools] == ["git-churn"] and any(" log --no-merges " in c for c in _churn.commands)
 
             @asynccontextmanager
-            async def _open_box(provider: Any, thread_id: str, *, source: str | None, lifetime_seconds: int) -> Any:
-                """Stub for scan_box.open_box: records what it was opened on and yields the box fake."""
-                _opened.append((provider, source))
-                yield _box
+            async def _no_box(*_a: Any, **_k: Any) -> Any:
+                """Stub for scan_box.open_box when Docker refuses the box."""
+                raise RuntimeError("scan box: starting the scan box failed (exit 125): no such image")
+                yield  # pragma: no cover -- makes this a generator
 
-            with _patch.object(scan_box, "open_box", _open_box):
-                _rep = await run_repo_scan(_fake, "t", tools=["eslint-security", "checkov"], root=_rt)
-            assert _opened == [(_fake, _rt)], _opened
-            assert sorted(f.file for f in _rep.findings) == ["infra/main.tf", "src/vendor/v.js"], [f.file for f in _rep.findings]
-            assert _rep.ignored_prefixes == frozenset() and _rep.summary()["gating_count"] == 2
-            assert all(_rt not in f.finding_key and _bt not in f.finding_key for f in _rep.findings)
-            _tool_runs = [c for c in _box.commands if "eslint.js --no-config-lookup" in c or "checkov --directory" in c]
-            assert len(_tool_runs) == 2 and all(f"cd {_bt} && " in c and c.startswith("env -u ") for c in _tool_runs), _tool_runs
-            async def _root_scan_users_and_reads() -> None:
-                """Second half of the root-scan check: the sandbox runs no box tool and makes no output dir for one,
-                tools run as agent:verify, version probes run as the platform from /, output is read back as the
-                agent, and a box that cannot start fails its tools instead of raising."""
-                assert not [c for c in _fake.commands if "agent-work" in c or "--version" in c], _fake.commands
-                assert {_box.who[c] for c in _tool_runs} == {"agent:verify"}
-                _versions = [c for c in _box.commands if "--version" in c]
-                assert _versions, _box.commands
-                assert {_box.who[c] for c in _versions} == {"platform"}, _versions
-                assert all("cd / && " in c for c in _versions), _versions
-                assert {_box.who[c] for c in _box.commands if c.startswith("cat ")} == {"agent:verify"}, "reads as the agent (R5)"
-                assert {_box.who[c] for c in _box.commands if c.startswith("rm -f -- ")} == {"agent"}
-                assert _fake.who["git rev-parse HEAD 2>/dev/null"] == "platform"
+            _here = _Fake()
+            with _patch.object(scan_box, "open_box", _no_box):
+                _failed = await run_repo_scan(_here, "t", tools=["checkov", "dotnet-docs"], scan_policy=())
+            _status = {t["name"]: (t["status"], t["notes"]) for t in _failed.tools}
+            assert _status["checkov"][0] == "failed" and "no such image" in _status["checkov"][1], _status
+            assert "checkov" in _failed.summary()["degraded"], _status
+            assert any("dotnet build" in c for c in _here.commands), "the sandbox's own tools still run"
 
-                @asynccontextmanager
-                async def _no_box(*_a: Any, **_k: Any) -> Any:
-                    """Stub for scan_box.open_box when Docker refuses the box."""
-                    raise RuntimeError("scan box: starting the scan box failed (exit 125): no such image")
-                    yield  # pragma: no cover -- makes this a generator
+            # (5) Churn hotspots: codescan's complexity_by_path (the box's lizard) joins git-churn's files (the
+            # sandbox's) through codescan's own _assemble_metrics; null (lizard did not run) gives ccn 0.
+            class _ChurnFake(_Fake):
+                """_Fake whose git-churn output is one commit changing app.py by 4 lines."""
+                async def exec_in_sandbox(self, thread_id: str, command: str, *, runs_as: str, **_kw: Any) -> Any:
+                    """Answers the git-churn output read; every other exec as _Fake."""
+                    result = await super().exec_in_sandbox(thread_id, command, runs_as=runs_as, **_kw)
+                    if command.startswith("cat ") and "agent-work/git-churn.txt" in command:
+                        return types.SimpleNamespace(ok=True, returncode=0, stderr="",
+                                                     stdout="C|s1|a|2026-01-01T00:00:00Z\n3\t1\tapp.py\n")
+                    return result
 
-                _here = _Fake()
-                with _patch.object(scan_box, "open_box", _no_box):
-                    _failed = await run_repo_scan(_here, "t", tools=["checkov", "wcag-contrast"])
-                _status = {t["name"]: (t["status"], t["notes"]) for t in _failed.tools}
-                assert _status["checkov"][0] == "failed", _status
-                assert "no such image" in _status["checkov"][1], _status
-                assert "checkov" in _failed.summary()["degraded"], _status
-                assert any("wcag-contrast.json" in c for c in _here.commands), "the sandbox's own tools still run"
+            _lizard = {**_recorded, "tools": [*_recorded["tools"], _cs_run("lizard")], "complexity_by_path": {"app.py": 7},
+                       "metrics": {**_recorded["metrics"], "complexity": {"mean_ccn": 7.0, "max_ccn": 7}}}
+            for _doc, _ccn, _score in ((_lizard, 7, 0.28), (_recorded, 0, 0.04)):
+                with _patch.object(scan_box, "open_box", _opener(_Box(0, json.dumps(_doc)))):
+                    _rep5 = await run_repo_scan(_ChurnFake(), "t", tools=[*_five, "lizard", "git-churn"], root=_rt,
+                                                scan_policy=())
+                assert _rep5.metrics["churn"]["hotspots"] == [{"path": "app.py", "commits": 1, "lines_changed": 4,
+                                                               "ccn": _ccn, "hotspot_score": _score}], _rep5.metrics
+                assert "_per_file" not in _rep5.metrics["churn"] and "_by_path" not in _rep5.metrics.get("complexity", {})
+            assert _rep5.metrics.keys() == {"size", "churn"}, "no complexity section when lizard did not run"
 
-                async def _live_tree_check() -> None:
-                    """Checks the live-tree scan: output dirs are the agent's own, builds and restores run as the
-                agent, and no bare python3 reaches the platform."""
-                    # Live tree: the output dirs are the agent's own; a build or restore runs as the agent
-                    # itself (its code runs), never in verify mode; a bare python3 never reaches the platform.
-                    _live = _Fake()
-                    await run_repo_scan(_live, "t", tools=["dotnet-docs", "wcag-contrast", "unhandled-subscribe"])
-                    assert _live.who["mkdir -p agent-work agent-work/jscpd"] == "agent"
-                    _runs = {c: w for c, w in _live.who.items() if "> agent-work/" in c and not c.startswith("rm ")}
-                    assert sorted(_runs.values()) == ["agent", "agent:verify", "agent:verify"], _runs
-                    assert next(w for c, w in _runs.items() if "dotnet build" in c) == "agent"
-                    assert all(_live.who[c] == "agent:verify" for c in _live.commands if "find . " in c), "applicability probes read the tree"
-                    assert {s.runs_as for s in TOOLS} == {"agent:verify", "agent"}
-                    def _live_tree_locks_and_runners() -> None:
-                        """Second half of the live-tree check: tree-building tools (dotnet-docs, outdated) run as the agent and hold the tree-build lock, and the checks after it."""
-                        assert {s.name for s in TOOLS if s.runs_as == "agent"} == {"dotnet-docs", "outdated"}, "only builds and restores"
-                        # A tool that writes the tree's build output holds the sandbox's tree-build lock, in turn with
-                        # the coverage run (thread ecb28cdf), and its exec's limit covers the lock wait. A tool that
-                        # only reads the tree runs exactly as before.
-                        assert {s.name for s in TOOLS if s.builds_tree} == {"dotnet-docs", "outdated"}
-                        # Every locker is uid agent (any launcher mode), so one uid creates and opens the lock file
-                        # and fs.protected_regular never applies (tree_build_lock). A tree-building tool run as vscode
-                        # would break that.
-                        assert all(s.runs_as.startswith("agent") for s in TOOLS if s.builds_tree), [(s.name, s.runs_as) for s in TOOLS]
-                        _limit = workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS
-                        _docs, _docs_limit = with_tree_build_lock(TOOLS_BY_NAME["dotnet-docs"].command, _limit)
-                        assert _live.limits.get(tool_shell(_docs)) == _docs_limit > _limit, _live.limits
-                        for _name in ("unhandled-subscribe", "wcag-contrast"):
-                            assert _live.limits.get(tool_shell(TOOLS_BY_NAME[_name].command)) == _limit, (_name, _live.limits)
-                        assert [c for c in _live.commands if FLOCK in c] == [tool_shell(_docs)], "only the build takes the lock"
-                    return _live_tree_locks_and_runners()
-                def _tool_table_check() -> None:
-                    """Checks every tool's command and version probe against the platform refusals and the absolute
-                root-owned binary paths."""
-                    for _spec in TOOLS:  # every version probe passes the platform refusals
-                        sandbox_command(_version_shell(_spec), runs_as="platform")
-                    # Each scanner and its version probe name the root-owned binary by absolute path (bandit's and
-                    # eslint's commands are quick_scan's own (sandbox-copied); the builds run the agent's toolchain).
-                    _bin_of = {"semgrep-platform": "semgrep", "nosem": "grep", "git-churn": "git", "wcag-contrast": "python3",
-                               "unhandled-subscribe": "python3", "design-colors": "python3", "responsive-widths": "python3"}
-                    assert all(p.startswith(_ROOT_OWNED_BIN_PREFIXES) for p in _BIN.values()), _BIN
-                    for _spec in TOOLS:
-                        if _spec.runs_as == "agent:verify" and _spec.name not in ("bandit", "eslint-security"):
-                            assert _BIN[_bin_of.get(_spec.name, _spec.name)] + " " in _spec.command, (_spec.name, _spec.command[:80])
-                        if _spec.name not in ("outdated", "eslint-security"):
-                            assert _spec.version_command.startswith(_ROOT_OWNED_BIN_PREFIXES), (_spec.name, _spec.version_command)
+        asyncio.run(_box_scan_check())
 
-                await _live_tree_check()
-                _tool_table_check()
-            return await _root_scan_users_and_reads()
+        async def _live_tree_check() -> None:
+            """Checks the sandbox tools on the live tree: output dirs are the agent's own, builds and restores run
+            as the agent and hold the tree-build lock, every version probe passes the platform refusals, and the
+            toolchain lines come from the probe box's codescan in one exec."""
+            # Live tree: the output dir is the agent's own; a build or restore runs as the agent itself (its code
+            # runs), never in verify mode.
+            _live = _Fake()
+            await run_repo_scan(_live, "t", tools=["dotnet-docs", "git-churn"], scan_policy=())
+            assert _live.who["mkdir -p agent-work"] == "agent"
+            _runs = {c: w for c, w in _live.who.items() if "> agent-work/" in c and not c.startswith("rm ")}
+            assert sorted(_runs.values()) == ["agent", "agent:verify"], _runs
+            assert next(w for c, w in _runs.items() if "dotnet build" in c) == "agent"
+            assert all(_live.who[c] == "agent:verify" for c in _live.commands if "find . " in c), "applicability probes read the tree"
+            assert {s.runs_as for s in TOOLS} == {"agent:verify", "agent"}
+            assert {s.name for s in TOOLS if s.runs_as == "agent"} == {"dotnet-docs", "outdated"}, "only builds and restores"
+            # A tool that writes the tree's build output holds the sandbox's tree-build lock, in turn with the
+            # coverage run (thread ecb28cdf), and its exec's limit covers the lock wait. A tool that only reads the
+            # tree runs exactly as before. Every locker is uid agent (any launcher mode), so one uid creates and
+            # opens the lock file and fs.protected_regular never applies (tree_build_lock).
+            assert {s.name for s in TOOLS if s.builds_tree} == {"dotnet-docs", "outdated"}
+            assert all(s.runs_as.startswith("agent") for s in TOOLS if s.builds_tree), [(s.name, s.runs_as) for s in TOOLS]
+            _limit = workflow_config.REPO_SCAN_TOOL_TIMEOUT_SECONDS
+            _docs, _docs_limit = with_tree_build_lock(TOOLS_BY_NAME["dotnet-docs"].command, _limit)
+            assert _live.limits.get(tool_shell(_docs)) == _docs_limit > _limit, _live.limits
+            assert _live.limits.get(tool_shell(_build_git_churn_command())) == _limit, _live.limits
+            assert [c for c in _live.commands if FLOCK in c] == [tool_shell(_docs)], "only the build takes the lock"
+            # Every version probe passes the platform refusals and names a root-owned binary by absolute path
+            # (outdated's is a bare echo).
+            for _spec in TOOLS:
+                sandbox_command(_version_shell(_spec), runs_as="platform")
+                assert _spec.name == "outdated" or _spec.version_command.startswith("/usr/bin/"), _spec.version_command
+            assert _build_git_churn_command().startswith("/usr/bin/git log ")
 
-        asyncio.run(_root_scan_check())
+            # toolchain_lines: `codescan tools` and `codescan version` in one exec, collapsed and sorted.
+            from unittest.mock import patch as _patch
+
+            class _ProbeBox:
+                """Stand-in probe box: answers the one toolchain exec."""
+                def __init__(self, rc: int, stdout: str) -> None:
+                    """Keeps the scripted exit code and output."""
+                    self.rc, self.stdout, self.commands = rc, stdout, list[str]()
+
+                async def exec_in_sandbox(self, thread_id: str, command: str, *, runs_as: str, **_kw: Any) -> Any:
+                    """Records the exec and answers it from the script."""
+                    self.commands.append(command)
+                    return types.SimpleNamespace(ok=self.rc == 0, returncode=self.rc, stdout=self.stdout, stderr="")
+
+            _probe = _ProbeBox(0, f"trivy 0.77.0\nbandit 1.9.4\n{_TOOLCHAIN_SPLIT}\n{{\n  \"image\": \"codescan\"\n}}\n")
+            assert await toolchain_lines(_probe, "t") == ["bandit 1.9.4", "trivy 0.77.0", 'codescan-version { "image": "codescan" }']
+            assert len(_probe.commands) == 1 and _probe.commands[0].startswith(f"{CODESCAN_CLI} tools && "), _probe.commands
+            with _patch.object(workflow_config, "AIDW_TOOL_PROBE_RETRY_DELAY_SECONDS", 0):
+                assert await toolchain_lines(_ProbeBox(127, "sh: codescan: not found"), "t") == ["codescan missing"]
+
+        asyncio.run(_live_tree_check())
 
         # --- cancel_background_refresh: the final measurement's guard against a racing refresh ------
         async def _cancel_check() -> None:

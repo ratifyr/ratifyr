@@ -18,8 +18,9 @@ Advisory data in a cached section is as of its first scan (spec §12).
 Who wrote a row doesn't partition the cache (Auth Phase 3a, R13 / ruling P23): a run's row and the
 light job's are one row. That holds because neither scope can bend the scan. The scanners run in a
 scan box (sandbox/scan_box.py) started from the pinned scan image, on a read-only copy of the
-extraction; the toolchain digest is their `--version` output, probed in a box of the same image
-(repo_scan.toolchain_lines), with the image's rule packs and data hashed beside it
+extraction; the toolchain digest is the image's own word on its scanners (`codescan tools` and
+`codescan version`, in a probe box of the same image: repo_scan.toolchain_lines), with the image's
+rule packs, the vulnerability data the box reads and the eslint config hashed beside it
 (_platform_data_line). And a section is cached only from an exclusive scan (agent_sweep.exclusive):
 no agent exec runs from the sweep before the extraction until the box holds its copy -- after that
 nothing in the sandbox can reach what the box scans.
@@ -42,6 +43,7 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
 
+from codescan import settings as codescan_settings
 from ratifyr_report import report_text
 from ratifyr_report.badges import score_badge, status_badge, write_badges
 
@@ -319,20 +321,26 @@ def settings_digest(snapshot: dict[str, Any]) -> str:
 
 
 def toolchain_digest(lines: list[str]) -> str:
-    """sha256 of the sorted `<tool> <version output>` lines (trivy's includes its DB's UpdatedAt)."""
+    """sha256 of the sorted toolchain lines (repo_scan.toolchain_lines plus the platform-data line)."""
     return hashlib.sha256("\n".join(sorted(lines)).encode("utf-8")).hexdigest()
 
 
+# The scan image's eslint-security config and lock (codescan's lint tree). An image fact, not a tunable.
+_LINT_DIR = "/opt/ratifyr/codescan/lint"
+
+
 async def _platform_data_line(provider: Any, thread_id: str) -> str:
-    """`platform-data <sha256>` over the image-baked rule packs, the OSV database listing (the
-    scan-data volume's once it holds data, as repo_scan's osv-scanner reads it) and eslint config:
-    they change with an image rebuild or a data refresh while every tool's --version stays the same."""
+    """`platform-data <sha256>` over the image's rule packs (codescan.settings.SEMGREP_RULES_DIR, the path
+    repo_scan.box_env passes the box's general semgrep pass; `find -L` follows a link), the OSV and trivy database listings the box's codescan reads (the scan-data volume's once
+    it holds data, as repo_scan.box_env passes them) and the eslint config: they change with an image
+    rebuild or a data refresh while `codescan tools` stays the same."""
     q = shlex.quote
     result = await _run(
         provider, thread_id,
-        f"{{ find {q(repo_scan.SEMGREP_RULES_DIR)} -type f -print0 | sort -z | xargs -0 sha256sum; "
+        f"{{ find -L {q(codescan_settings.SEMGREP_RULES_DIR)} -type f -print0 | sort -z | xargs -0 sha256sum; "
         f"find {repo_scan.OSV_DB_DIR_SH} -type f -printf '%P %s %T@\\n' | sort; "
-        f"sha256sum {repo_scan.LINT_DIR}/eslint.config.mjs {repo_scan.LINT_DIR}/package-lock.json; }} 2>/dev/null | sha256sum",
+        f"find {repo_scan.TRIVY_DB_DIR} -type f -printf '%P %s %T@\\n' | sort; "
+        f"sha256sum {_LINT_DIR}/eslint.config.mjs {_LINT_DIR}/package-lock.json; }} 2>/dev/null | sha256sum",
     )
     return f"platform-data {(result.stdout or '').split()[0] if result.ok and result.stdout.strip() else 'missing'}"
 
@@ -466,7 +474,7 @@ async def compute_code_health(provider: Any, thread_id: str, *, owner: str, repo
     settings = settings_snapshot(stopwords, allow_paths, scopes)
     # A probe box (no tree): the toolchain the scan box will run, before anything is extracted.
     async with scan_box.open_box(provider, thread_id, source=None, lifetime_seconds=int(config.REPO_SCAN_TOOL_TIMEOUT_SECONDS)) as probe:
-        lines = [*await repo_scan.toolchain_lines(probe, thread_id, "code_health"), await _platform_data_line(probe, thread_id)]
+        lines = [*await repo_scan.toolchain_lines(probe, thread_id), await _platform_data_line(probe, thread_id)]
     digests = {"toolchain": toolchain_digest(lines), "settings": settings_digest(settings)}
     # What the digest covers, so two scans of one SHA that land on different digests (and so different
     # cache rows and Toolchain lines) can be told apart from the logs.
@@ -839,9 +847,9 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.co
                     sandbox_command(command, runs_as=runs_as)
                     self.commands.append(command)
                     self.stdins.append(None if stdin is None else stdin.decode("utf-8"))
-                    if "sh -c 'cd / && " in command:  # a --version probe (repo_scan._version_shell)
-                        binary = command.split("sh -c 'cd / && ", 1)[1].split()[0]
-                        return types.SimpleNamespace(ok=True, returncode=0, stdout=f"{binary}  9.9.9\n(fake)\n", stderr="")
+                    if command.startswith(f"{repo_scan.CODESCAN_CLI} tools && "):  # repo_scan.toolchain_lines
+                        out = "trivy 9.9.9\nbandit  9.9.9\n--- codescan version ---\n{\n  \"image\": \"codescan\"\n}\n"
+                        return types.SimpleNamespace(ok=True, returncode=0, stdout=out, stderr="")
                     if command.endswith("| sha256sum") or "| sha256sum'" in command:  # _platform_data_line
                         return types.SimpleNamespace(ok=True, returncode=0, stdout="f00d  -\n", stderr="")
                     if "python3 " in command:
@@ -1089,14 +1097,16 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.co
             assert len(scans) == 1 and len(store) == 1
             assert any(c.startswith(f"rm -rf -- {EXTRACT_ROOT}/{sha} ") for c in box.commands), "extraction removed"
             assert f"rm -rf -- {EXTRACT_ROOT}/{sha} {EXTRACT_ROOT}/{sha}.gitdir {full}" in box.commands, "and its unfiltered copy"
-            # R13: the toolchain digest is computed through platform exec (_Box refuses anything else and
-            # runs every command through sandbox_command's platform refusals): every code_health tool's
-            # own --version, by absolute path, from `/` -- plus the root-owned image data's hash.
-            specs = repo_scan.select_tools("code_health", None, True)
-            probes = [c for c in box.commands if "sh -c 'cd / && " in c]
-            assert sorted(probes) == sorted(repo_scan._version_shell(s) for s in specs), probes  # noqa: SLF001
-            assert all(s.version_command.startswith("/") for s in specs), [s.version_command for s in specs]
-            want = sorted(f"{s.name} {s.version_command.split()[0]} 9.9.9 (fake)" for s in specs) + ["platform-data f00d"]
+            # R13: the toolchain digest is computed through platform exec in the probe box (_Box refuses anything
+            # else and runs every command through sandbox_command's platform refusals): the image's own word on
+            # its scanners, one exec -- plus the hash of its rule packs, the scan data and the eslint config.
+            probes = [c for c in box.commands if c.startswith(f"{repo_scan.CODESCAN_CLI} tools && ")]
+            assert len(probes) == 1, probes
+            data = next(c for c in box.commands if "| sha256sum'" in c)
+            for part in ("find -L /opt/ratifyr/codescan/semgrep-rules ", repo_scan.OSV_DB_DIR_SH, repo_scan.TRIVY_DB_DIR,
+                         "/opt/ratifyr/codescan/lint/eslint.config.mjs"):
+                assert shlex.split(data)[-2].count(part) == 1, (part, data)
+            want = ["bandit 9.9.9", "trivy 9.9.9", 'codescan-version { "image": "codescan" }', "platform-data f00d"]
             assert first["digests"]["toolchain"] == toolchain_digest(want), want
             def _s04_blocking_sweep_and_cache() -> None:
                 """R6 + P23: one blocking sweep after the read-only digest probes, different settings computed fresh, a scan that wasn't alone, and first-writer-wins on the cache."""
@@ -1115,7 +1125,7 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.co
                 assert box.commands[order[2] - 1].startswith(f"rm -rf -- {EXTRACT_ROOT}/{sha} "), "cleanup, then the release"
                 assert box.commands[-1] == "<box removed>", "the scan box goes once the scan is done"
                 print(f"code_health self-check: toolchain digest {first['digests']['toolchain'][:16]} from "
-                      f"{len(probes)} platform --version probes + the platform-data hash")
+                      "one `codescan tools && codescan version` probe + the platform-data hash")
                 second_box = _Box(listing)
                 second = asyncio.run(run_compute(second_box))
                 assert len(scans) == 1, "a hit never scans"

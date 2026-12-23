@@ -1,15 +1,15 @@
 """Fast, low-risk, safe-to-run-INLINE checks: a narrow SAST slice (bandit + eslint-security),
-reusing repo_scan.py's own command strings verbatim -- see this module's own `_demo()` drift
-guard, same convention `coverage_parsing.py`/`test_quality_checks.py` already established --
+held to the full scan's flags by this module's own `_demo()` drift guard (same convention
+`coverage_parsing.py`/`test_quality_checks.py` already established) --
 extracted so the sandbox's own same-turn Stop hook
 (`sandbox-image/hooks/check-quick-scan-stop.mjs`) can run the REAL check by shelling out to
 python3 on this ONE file instead of a hand-ported JS reimplementation drifting from it.
 
-repo_scan.py's own `TOOLS` tuple imports `BANDIT_COMMAND`/`ESLINT_SECURITY_COMMAND` from here
-directly (not a re-typed copy) -- this is the "referenced from multiple locations, including
-remediation" requirement made real: change a command here and both the mctg-time hook and
-remediation's own full scan pick it up from the same place, they cannot silently diverge on
-flags/excludes/output paths.
+The full scan's bandit and eslint-security now run inside codescan (`codescan.tools.TOOLS_BY_NAME`, read
+through `repo_scan.TOOLS_BY_NAME`), with the scan box's own binaries over a tree codescan has already
+pruned. These two commands run in the live sandbox instead, so they keep their own binaries and their own
+excludes; `_demo` holds the parts that must agree: bandit's arguments, and the flags that stop a
+suppression from hiding a finding.
 
 Deliberately narrower than repo_scan.py's own `parse_bandit`/`parse_eslint`: no severity-tier
 mapping, no `finding_key`/dedup, no persisted `Finding` object -- this hook's whole job is "tell
@@ -48,9 +48,8 @@ from codescan.sast_parsers import parse_eslint_security as _parse_eslint_hits
 # imports it directly from here, though the derivation itself lives in codescan.sast_parsers.
 _ESLINT_SECURITY_PREFIXES = ESLINT_SECURITY_PREFIXES
 
-# Verbatim reuse target: repo_scan.py's own bandit/eslint-security ToolSpec.command strings (see
-# this module's _demo() for the drift guard). repo_scan.py imports these two constants directly
-# for its own TOOLS tuple rather than defining a second copy.
+# The in-turn quick scan's bandit/eslint-security commands, run in the live sandbox (the full scan's run in
+# codescan's box: this module's _demo() holds the parts that must agree).
 # --ignore-nosec / --ini /dev/null and --no-inline-config: an inline `# nosec`, a repo `.bandit` or an
 # inline eslint config comment never hides a finding (spec §6.2(3); verified at the bandit 1.9.4 and
 # eslint 9.39.5 pins).
@@ -142,8 +141,8 @@ def evaluate(bandit_json: str | None, eslint_json: str | None) -> dict:
 
 
 def _demo() -> None:  # pragma: no cover -- `cd agent && python -m src.gates.quick_scan`
-    """Self-check: the quick-scan command strings match repo_scan's own ToolSpec commands, and each parser reads
-    its tool's real output shape."""
+    """Self-check: the quick-scan commands agree with the full scan's (codescan's) where they must, and each
+    parser reads its tool's real output shape."""
     import re
     from pathlib import Path
 
@@ -151,13 +150,17 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && python -m src.gates.qui
     # commands -- a LOCAL import (never at module scope, which would make this file unstageable
     # into the sandbox image, see module docstring) purely for this self-check.
     from .. import repo_scan
-    assert repo_scan.TOOLS_BY_NAME["bandit"].command == BANDIT_COMMAND, (
-        "BANDIT_COMMAND has drifted from repo_scan.py's own bandit ToolSpec -- these must be the "
-        "SAME string (repo_scan.py should import this constant, not redefine it)"
-    )
-    assert repo_scan.TOOLS_BY_NAME["eslint-security"].command == ESLINT_SECURITY_COMMAND, (
-        "ESLINT_SECURITY_COMMAND has drifted from repo_scan.py's own eslint-security ToolSpec"
-    )
+    # The full scan's commands are codescan's, run in the scan box: its own binaries, and for eslint
+    # `--concurrency auto` plus un-ignores of directories codescan has already pruned from the box's tree. The
+    # sandbox's live tree still holds them, so only the parts that must agree are compared: bandit's arguments
+    # after the executable, and eslint's config and suppression flags.
+    box_bandit = repo_scan.TOOLS_BY_NAME["bandit"].command
+    assert box_bandit.split(" ", 1)[1] == BANDIT_COMMAND.split(" ", 1)[1], (
+        f"BANDIT_COMMAND's arguments drifted from codescan's bandit command: {box_bandit}")
+    box_eslint = repo_scan.TOOLS_BY_NAME["eslint-security"].command
+    for part in ("--no-config-lookup", "--config /opt/ratifyr/codescan/lint/eslint.config.mjs", "--no-inline-config",
+                 "-f json -o agent-work/eslint.json"):
+        assert part in box_eslint and part in ESLINT_SECURITY_COMMAND, f"eslint-security: {part!r} must be in both commands"
     # The in-turn Stop hook keeps its own literal copy of both commands (a shell string, not JSON):
     # the flags that stop a suppression from hiding a finding must be in it too.
     hook = Path(__file__).resolve().parents[2] / "sandbox-image" / "hooks" / "check-quick-scan-stop.mjs"

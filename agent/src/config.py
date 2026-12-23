@@ -54,6 +54,7 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from appscan import settings as appscan_settings
 from codescan import settings as codescan_settings
 
 from . import runtime_settings
@@ -483,10 +484,10 @@ _SETTINGS: dict[str, _Setting] = {
         "positive integer",
     ),
     "E2E_LIGHTHOUSE_TIMEOUT_SECONDS": _Setting(
-        "int", "AIDW_E2E_LIGHTHOUSE_TIMEOUT_SECONDS", "150", "e2e",
+        "pos_int", "AIDW_E2E_LIGHTHOUSE_TIMEOUT_SECONDS", "150", "e2e",
         "Hard wall-clock cap on one route's Lighthouse run, and on one route at one viewport in the runtime UI probe.",
         "A route that hangs past this is skipped (Lighthouse: fail-open, never scored as 0; UI probe: named in its errors) rather than wedging the whole e2e stage; higher tolerates slower pages.",
-        "seconds, positive",
+        "positive integer, seconds (1 or more: appscan refuses 0)",
     ),
     "E2E_BLANK_SCREENSHOTS_PREVIEW_MAX": _Setting(
         "int", "AIDW_E2E_BLANK_SCREENSHOTS_PREVIEW_MAX", "5", "e2e",
@@ -977,6 +978,38 @@ _SETTINGS: dict[str, _Setting] = {
         "empty, registry/name@sha256:<64 hex>, or a local image name",
         env_only=True,
     ),
+    "APP_SCAN_IMAGE": _Setting(
+        "str", "AIDW_APP_SCAN_IMAGE", "", "sandbox",
+        "Image the running-app checks (route probes, Lighthouse, the UI probe, ZAP) run in: a short-lived container beside the sandbox that shares only its network. Empty means the published ratifyr/images appscan image, pinned by digest.",
+        "Applies to the next app scan. Moving it updates those checks without rebuilding the sandbox. A registry image must carry an @sha256 digest; a name with no registry (a local build) is used only if it is present locally and is never pulled. Environment variable only, like the scan image: the checks decide what the e2e gate sees.",
+        "empty, registry/name@sha256:<64 hex>, or a local image name",
+        env_only=True,
+    ),
+    # sandbox/local_docker.py run_app_scan: the app-scan container's limits (docker run), read per scan.
+    "APP_SCAN_MEMORY_MB": _Setting(
+        "pos_int", "AIDW_APP_SCAN_MEMORY_MB", "4096", "sandbox",
+        "Memory limit of the app-scan container (the route checks, Lighthouse, the UI probe and ZAP against the running app).",
+        "Higher leaves room for Chromium and ZAP's Java heap on a large app and holds more host memory while a scan runs; lower frees it, but a scan that runs out is killed and its checks are reported not measured (no fix lap). Applies to the next app scan.",
+        "positive integer, megabytes (ZAP alone takes about 1 GB)",
+    ),
+    "APP_SCAN_CPUS": _Setting(
+        "pos_int", "AIDW_APP_SCAN_CPUS", "2", "sandbox",
+        "How many CPUs the app-scan container may use (docker --cpus).",
+        "Higher finishes Lighthouse and ZAP sooner and takes CPU from the sandbox and other sessions on the host; lower slows the scan, lowers Lighthouse's performance score (it measures on a starved CPU), and a scan that misses its deadline is reported not measured. Applies to the next app scan.",
+        "positive integer, CPUs",
+    ),
+    "APP_SCAN_PIDS_LIMIT": _Setting(
+        "pos_int", "AIDW_APP_SCAN_PIDS_LIMIT", "2048", "sandbox",
+        "Most processes and threads the app-scan container may run at once (docker --pids-limit), a guard against a runaway browser or scanner.",
+        "Lower tightens the guard, but Chromium and ZAP's Java start many threads: too low and they fail to start, and the checks are reported not measured. Higher only loosens the guard. Applies to the next app scan.",
+        "positive integer",
+    ),
+    "APP_SCAN_DEADLINE_SECONDS": _Setting(
+        "pos_int", "AIDW_APP_SCAN_DEADLINE_SECONDS", "2400", "sandbox",
+        "How long one app scan (all its checks together) may run before the checks still running are stopped and reported timed out.",
+        "Higher lets ZAP and Lighthouse finish on a large app and holds up the e2e stage longer; lower ends a slow scan sooner, its unfinished checks not measured. A container still running this long plus AIDW_SANDBOX_DOCKER_LONG_TIMEOUT_SECONDS (the margin covers a first image pull) is removed.",
+        "60-86400 seconds (appscan's range; a value outside it is clamped to it)",
+    ),
     "SCAN_DATA_REFRESH_MAX_AGE_HOURS": _Setting(
         "int", "AIDW_SCAN_DATA_REFRESH_MAX_AGE_HOURS", "24", "sandbox",
         "How old the host's vulnerability databases (trivy, OSV) may get before a session start refreshes them into a read-only volume the sandboxes scan from. 0 never refreshes (for hosts with no internet access).",
@@ -1411,7 +1444,7 @@ _SETTINGS: dict[str, _Setting] = {
     "AUTH_GATE_MAX_PROBES": _Setting(
         "pos_int", "AIDW_AUTH_GATE_MAX_PROBES", "200", "e2e",
         "Max combined page+API routes the auth gate probes in one check, so a discovery pass gone wild cannot stall e2e.",
-        "Higher covers more of a large app's route surface per check; every probe rides one batched exec, so a healthy app costs well under a second each, but an app that hangs every route costs probes x the curl timeout. It is at least 40: lower values are raised to the floor. Routes past the cap are not probed and are counted as dropped_over_cap (a Metrics Report risk and part of exit criterion 7's detail), never a failure.",
+        "Higher covers more of a large app's route surface per check; every probe rides one batched exec, so a healthy app costs well under a second each, but an app that hangs every route costs probes x the curl timeout. It is at least 40: lower values are raised to the floor. Routes past the cap are not probed and are counted as dropped_over_cap; any route left unprobed makes the signed-out check incomplete, so exit criterion 7 reads not measured (no fix lap) until the cap covers every route.",
         "positive integer; at least 40 (lower values are raised to the floor)",
     ),
     "AIDW_ROUTE_PROBE_BATCH_SECONDS": _Setting(
@@ -1520,12 +1553,21 @@ def __getattr__(name: str):
 
 # codescan (ratifyr/images, MIT: the scan core, Code Health scorer and report ratifyr imports) reads every setting through
 # codescan.settings. Bound here, at this module's import, before anything can scan: a name resolves as this module's own
-# live setting (an org override, a patch.object in a self-check), and the scan image's install facts that live in
-# repo_scan come from there. Strict: a name neither defines raises AttributeError, never codescan's own default, so a
-# setting codescan adds later cannot hide from Org Settings (_demo_codescan_binding resolves every one).
-_CODESCAN_FACTS = {  # codescan setting -> repo_scan attribute (image facts, not tunables)
-    "TOOL_BINARIES": "_BIN", "TRIVY_DB_DIR": "TRIVY_DB_DIR", "TRIVY_NO_DB": "TRIVY_NO_DB",
-    "SEMGREP_RULES_DIR": "SEMGREP_RULES_DIR", "OSV_DB_DIR": "OSV_DB_DIR_SH", "SECRET_SCAN_TOOLS": "SECRET_TOOL_NAMES",
+# live setting (an org override, a patch.object in a self-check), the scan image's install facts (_CODESCAN_FACTS:
+# where it keeps its scanners, rule packs and databases, and its secret scanners; None = codescan's own default) -- the
+# scan box runs that image, and repo_scan passes the box these and its scan-data folders itself -- and the tool names a
+# scan policy may scope as repo_scan's. Strict: any other name neither defines raises AttributeError, never codescan's
+# own default, so a setting codescan adds later cannot hide from Org Settings (_demo_codescan_binding resolves every one).
+# SEMGREP_RULES_DIR is ratifyr's own: semgrep prefixes each rule id (part of finding_key) with the --config path as
+# given, and ratifyr's stored keys carry `opt.ratifyr.codescan.semgrep-rules.*` (codescan's default, the link
+# /opt/aidw/semgrep-rules, would move them). The platform pack's ids come only from semgrep-platform, at its fixed path.
+_CODESCAN_FACTS: dict[str, str | None] = {
+    "TOOL_BINARIES": None,
+    "SEMGREP_RULES_DIR": "/opt/ratifyr/codescan/semgrep-rules",
+    "OSV_DB_DIR": None,
+    "TRIVY_DB_DIR": None,
+    "TRIVY_NO_DB": None,
+    "SECRET_SCAN_TOOLS": None,
 }
 
 
@@ -1533,14 +1575,43 @@ class _CodescanSettings:
     """The view codescan.settings reads once bound: ratifyr's live settings and its scan image's facts."""
 
     def __getattr__(self, name: str) -> Any:
-        if name in _CODESCAN_FACTS or name == "KNOWN_SCAN_TOOLS":
+        if name in _CODESCAN_FACTS:
+            fact = _CODESCAN_FACTS[name]
+            return fact if fact is not None else codescan_settings._TABLE.defaults()[name]  # noqa: SLF001 -- env ignored
+        if name == "KNOWN_SCAN_TOOLS":
             from . import repo_scan  # local: repo_scan imports this module
 
-            return frozenset(repo_scan.TOOLS_BY_NAME) if name == "KNOWN_SCAN_TOOLS" else getattr(repo_scan, _CODESCAN_FACTS[name])
+            return frozenset(repo_scan.TOOLS_BY_NAME)
         return getattr(sys.modules[__name__], name)
 
 
 codescan_settings.bind(_CodescanSettings())
+
+
+# appscan (ratifyr/images, MIT: the running-app checks and the App Scan report ratifyr imports) reads every setting
+# through appscan.settings, bound here as codescan's is: a name resolves as this module's own live setting; the UI
+# probe's per-route budget as E2E_LIGHTHOUSE_TIMEOUT_SECONDS (_APPSCAN_BORROWED: ratifyr's probe always borrowed
+# Lighthouse's); the appscan image's install paths and appscan's own App Scan score weights (_APPSCAN_FACTS) as
+# appscan's defaults -- ratifyr's App Health keeps its own weights. Strict: any other name raises AttributeError
+# (_demo_appscan_binding resolves every one). A scan never reads this binding: its container gets these values in
+# the input document's settings block (app_scan.input_settings).
+_APPSCAN_FACTS = frozenset({
+    "ZAP_DIR", "JS_DIR", "NODE_MODULES_DIR", "APP_SCAN_WEIGHT_ROUTE_SECURITY", "APP_SCAN_WEIGHT_ACCESSIBILITY",
+    "APP_SCAN_WEIGHT_DAST", "APP_SCAN_WEIGHT_PERFORMANCE",
+})
+_APPSCAN_BORROWED = {"UI_PROBE_TIMEOUT_SECONDS": "E2E_LIGHTHOUSE_TIMEOUT_SECONDS"}
+
+
+class _AppscanSettings:
+    """The view appscan.settings reads once bound: ratifyr's live settings and the appscan image's facts."""
+
+    def __getattr__(self, name: str) -> Any:
+        if name in _APPSCAN_FACTS:
+            return appscan_settings.defaults()[name]  # the image's own values, env ignored
+        return getattr(sys.modules[__name__], _APPSCAN_BORROWED.get(name, name))
+
+
+appscan_settings.bind(_AppscanSettings())
 
 
 # ============================================================================================
@@ -1955,10 +2026,12 @@ def _demo_report_settings() -> None:
 
 def _demo_codescan_binding() -> None:
     """codescan reads every one of its settings from ratifyr (strict binding): a name ratifyr does not define fails
-    here, not at a scan; an override reaches codescan; the image facts are repo_scan's."""
+    here, not at a scan; an override reaches codescan; the image facts are codescan's own defaults but the rules dir,
+    ratifyr's own (rule ids follow it); a scan policy may
+    scope codescan's ratifyr tools and the sandbox's three."""
     from unittest import mock
 
-    from . import repo_scan
+    from codescan import tools as codescan_tools
 
     unresolved = []
     for name in sorted(codescan_settings.NAMES):
@@ -1970,8 +2043,42 @@ def _demo_codescan_binding() -> None:
     me = sys.modules[__name__]
     with mock.patch.object(me, "LIZARD_MAX_CCN", 7):
         assert codescan_settings.LIZARD_MAX_CCN == 7
-    assert codescan_settings.TOOL_BINARIES is repo_scan._BIN
-    assert codescan_settings.KNOWN_SCAN_TOOLS == frozenset(repo_scan.TOOLS_BY_NAME)
+    defaults = codescan_settings._TABLE.defaults()  # noqa: SLF001 -- the image's own values
+    for name, fact in sorted(_CODESCAN_FACTS.items()):
+        assert getattr(codescan_settings, name) == (defaults[name] if fact is None else fact), name
+    assert codescan_settings.TOOL_BINARIES["semgrep"] == "/opt/ratifyr/codescan/venv/bin/semgrep"
+    assert codescan_settings.SEMGREP_RULES_DIR == "/opt/ratifyr/codescan/semgrep-rules", "rule ids follow this path"
+    assert defaults["SEMGREP_RULES_DIR"] != codescan_settings.SEMGREP_RULES_DIR, "ratifyr's own fact, not codescan's"
+    ratifyr_tools = {spec.name for spec in codescan_tools.PROFILES["ratifyr"]}
+    assert codescan_settings.KNOWN_SCAN_TOOLS == ratifyr_tools | {"git-churn", "dotnet-docs", "outdated"}
+
+
+def _demo_appscan_binding() -> None:
+    """appscan reads every one of its settings from ratifyr (strict binding): every name resolves, an override
+    reaches appscan, the UI probe's budget follows Lighthouse's, the facts are appscan's own defaults, and a name
+    neither defines raises."""
+    from unittest import mock
+
+    unresolved = []
+    for name in sorted(appscan_settings.NAMES):
+        try:
+            getattr(appscan_settings, name)
+        except AttributeError:
+            unresolved.append(name)
+    assert not unresolved, f"appscan settings ratifyr does not define (add them to _SETTINGS or _APPSCAN_FACTS): {unresolved}"
+    me = sys.modules[__name__]
+    with mock.patch.object(me, "AUTH_GATE_MAX_PROBES", 7), mock.patch.object(me, "E2E_LIGHTHOUSE_TIMEOUT_SECONDS", 33):
+        assert appscan_settings.AUTH_GATE_MAX_PROBES == 7
+        assert appscan_settings.UI_PROBE_TIMEOUT_SECONDS == appscan_settings.E2E_LIGHTHOUSE_TIMEOUT_SECONDS == 33
+    defaults = appscan_settings.defaults()
+    for name in sorted(_APPSCAN_FACTS):
+        assert getattr(appscan_settings, name) == defaults[name], name
+    assert appscan_settings.JS_DIR == "/opt/ratifyr/appscan/js" and appscan_settings.APP_SCAN_WEIGHT_DAST == 0.25
+    try:
+        appscan_settings.NOT_AN_APPSCAN_SETTING  # noqa: B018 -- the read is the check
+        raise AssertionError("an unknown appscan name must raise, not fall back")
+    except AttributeError:
+        pass
 
 
 def _demo() -> None:
@@ -1983,6 +2090,7 @@ def _demo() -> None:
     _demo_accessors()
     _demo_report_settings()
     _demo_codescan_binding()
+    _demo_appscan_binding()
     print("config self-check: ok (env/default fallback, parser/formatter round-trip, exclusion coexistence)")
 
 

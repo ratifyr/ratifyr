@@ -111,6 +111,10 @@ jobs:
           box=$(sed -nE 's/^DEFAULT_SCAN_IMAGE = "ghcr\.io\/ratifyr\/codescan@(sha256:[0-9a-f]{64})"$/\1/p' agent/src/sandbox/scan_box.py)
           [ -n "$box" ] && [ "$box" = "$(tr -d '[:space:]' < .github/codescan.digest)" ] ||
             { echo "::error file=.github/codescan.digest::differs from DEFAULT_SCAN_IMAGE in agent/src/sandbox/scan_box.py"; exit 1; }
+          # The app scans run the appscan image CI pins (Renovate moves both together).
+          app=$(sed -nE 's/^DEFAULT_APP_SCAN_IMAGE = "ghcr\.io\/ratifyr\/appscan@(sha256:[0-9a-f]{64})"$/\1/p' agent/src/sandbox/scan_box.py)
+          [ -n "$app" ] && [ "$app" = "$(tr -d '[:space:]' < .github/appscan.digest)" ] ||
+            { echo "::error file=.github/appscan.digest::differs from DEFAULT_APP_SCAN_IMAGE in agent/src/sandbox/scan_box.py"; exit 1; }
       - name: accepted findings are in date, not drifted, and rendered into SECURITY.md
         run: |
           python3 scripts/trivyignore.py check
