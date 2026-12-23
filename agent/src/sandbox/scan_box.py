@@ -248,12 +248,12 @@ async def _fill(thread_id: str, snapshot: str, volume: str, image: str, pull: st
 
 async def _start(image: str, pull: str, tag: str, volume: str | None, lifetime_seconds: int) -> ScanBox:
     """Starts the box (see the module docstring) and, with a tree, checks it holds this scan's snapshot
-    (a box that does not is removed, and RuntimeError raised)."""
+    (RuntimeError when it does not; open_box removes the box)."""
     mounts: list[str] = []
     if volume is not None:
         mounts = ["-v", f"{volume}:{MOUNT}:ro", "--tmpfs", f"{TREE}/agent-work:uid={_SCAN_UID},gid={_SCAN_UID},mode=0700"]
     out = await _docker(
-        "run", "-d", "--rm", "--name", f"aidw-scanbox-{tag}", "--label", LABEL, "--pull", pull, *_ISOLATION,
+        "run", "-d", "--rm", "--name", _box_name(tag), "--label", LABEL, "--pull", pull, *_ISOLATION,
         "--read-only", "--user", _SCAN_UID, "-e", "HOME=/tmp", *PRIVATE_TMP, *mounts,
         *await scan_data.mount_args(image), "--entrypoint", "/bin/sleep", image, str(lifetime_seconds),
         what="starting the scan box", long=True,
@@ -262,9 +262,14 @@ async def _start(image: str, pull: str, tag: str, volume: str | None, lifetime_s
     if volume is not None:
         check = await box.exec_in_sandbox("", f"cat {MOUNT}/{_MARKER}", runs_as="box")
         if not check.ok or check.stdout.strip().splitlines()[:1] != [tag]:
-            await _quietly("removing the box", lambda: _docker("rm", "-f", box.container_id, what="removing the box"))
             raise RuntimeError(f"scan box: the volume does not hold this scan's snapshot: {check.stdout or check.stderr}")
     return box
+
+
+def _box_name(tag: str) -> str:
+    """The scan box's container name: open_box removes the box by it, so a start cancelled after `docker run`
+    made the container (before its id came back) still removes it."""
+    return f"aidw-scanbox-{tag}"
 
 
 async def _quietly(what: str, step: Callable[[], Awaitable[Any]]) -> None:
@@ -288,7 +293,7 @@ async def open_box(
     tag = secrets.token_hex(6)
     volume = f"{VOLUME_PREFIX}{int(time.time())}-{tag}" if source is not None else None
     snapshot: str | None = None
-    box: ScanBox | None = None
+    started = False
 
     async def drop_snapshot() -> None:
         """Removes the snapshot tar from the sandbox, as the side that wrote it."""
@@ -304,11 +309,11 @@ async def open_box(
             await _fill(thread_id, snapshot, volume, image, pull, tag)
             await _quietly("removing the snapshot", drop_snapshot)
             snapshot = None
-        box = await _start(image, pull, tag, volume, lifetime_seconds)
-        yield box
+        started = True
+        yield await _start(image, pull, tag, volume, lifetime_seconds)
     finally:
-        if box is not None:
-            await _quietly("removing the box", lambda: _docker("rm", "-f", box.container_id, what="removing the box"))
+        if started:  # by name, not id: a cancelled or failed start may have made the box without returning it
+            await _quietly("removing the box", lambda: _docker("rm", "-f", _box_name(tag), what="removing the box"))
         if volume is not None:
             await _quietly("removing the volume", lambda: _docker("volume", "rm", "-f", volume, what="removing the volume"))
         if snapshot is not None:
@@ -325,10 +330,12 @@ async def _prune_leftovers() -> None:
             await local_docker._run_docker("volume", "rm", name)
 
 
-def _demo_harness(marker: str | None = None) -> tuple[Any, list[tuple[str, ...]], list[tuple[str, str]], Any]:
+def _demo_harness(marker: str | None = None, *, cancel_marker: bool = False,
+                  ) -> tuple[Any, list[tuple[str, ...]], list[tuple[str, str]], Any]:
     """(fake provider, docker calls, provider execs (runs_as, command), run(source)): a scripted Docker in
-    which the box's marker reads `marker` (None: the scan's own tag), and run(source) opens a box,
-    runs one exec in it and returns (box, the exec's docker args)."""
+    which the box's marker reads `marker` (None: the scan's own tag), or the marker read is cancelled
+    (`cancel_marker`: the box exists, its start has not returned), and run(source) opens a box, runs one
+    exec in it and returns (box, the exec's docker args)."""
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -352,6 +359,8 @@ def _demo_harness(marker: str | None = None) -> tuple[Any, list[tuple[str, ...]]
             return 0, f"{VOLUME_PREFIX}1000-aaaa\n{VOLUME_PREFIX}{int(time.time())}-bbbb\n", ""
         if args[:2] == ("run", "-d"):
             return 0, "cid\n", ""
+        if args[0] == "exec" and _MARKER in args[-1] and cancel_marker:
+            raise asyncio.CancelledError
         if args[0] == "exec" and _MARKER in args[-1]:
             return 0, f"{marker if marker is not None else state['tag']}\n", ""
         return 0, "", ""
@@ -461,7 +470,7 @@ def _demo_live_box(sent: list[tuple[str, ...]], box: ScanBox, exec_args: tuple[s
     assert start[start.index("--entrypoint") + 1:] == ("/bin/sleep", DEFAULT_SCAN_IMAGE, "60"), start
     assert box == ScanBox("cid", TREE), box
     assert exec_args == ("exec", "-w", TREE, "cid", "/bin/sh", "-c", "true"), exec_args
-    assert sent[-2:] == [("rm", "-f", "cid"), ("volume", "rm", "-f", volume)], sent[-2:]
+    assert sent[-2:] == [("rm", "-f", start[start.index("--name") + 1]), ("volume", "rm", "-f", volume)], sent[-2:]
     removed = [a[-1] for a in sent if a[:2] == ("volume", "rm")]
     assert f"{VOLUME_PREFIX}1000-aaaa" in removed, removed
     assert not [name for name in removed if "bbbb" in name], removed
@@ -512,6 +521,18 @@ def _demo_other_sources() -> None:
     except RuntimeError as exc:
         assert "does not hold this scan's snapshot" in str(exc), exc
     assert sent[-2][:2] == ("rm", "-f") and sent[-1][:3] == ("volume", "rm", "-f"), sent[-2:]
+    assert [a for a in sent if a[:2] == ("rm", "-f")] == [sent[-2]], "removed once, by open_box"
+    # Cancelled after `docker run` made the box but before its start returned (run 4I: the sweep cancelled a
+    # display refresh there, and the box and its volume outlived the scan): still removed, by name.
+    _, sent, execs, run = _demo_harness(cancel_marker=True)
+    try:
+        run("live")
+        raise AssertionError("the cancellation must propagate")
+    except asyncio.CancelledError:
+        pass
+    start = next(a for a in sent if a[:2] == ("run", "-d"))
+    assert sent[-2:] == [("rm", "-f", start[start.index("--name") + 1]), ("volume", "rm", "-f", next(
+        a for a in sent if a[:2] == ("volume", "create"))[-1])], sent[-2:]
 
 
 def _demo() -> None:
