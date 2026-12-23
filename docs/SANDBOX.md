@@ -22,7 +22,7 @@ What it found is recorded three ways: `.ai-dev-workflow/manifest.json`'s `toolch
 
 ### Who runs what in the sandbox
 
-Two users share a sandbox. The platform (git, the fake IdP, the prober, every check that decides a verdict) runs as `vscode`. Everything that executes repo content (the agent CLIs, installs, builds, tests, Playwright, the app, the quick checks) runs as a separate `agent` user (uid 2001), reached only through one root-owned launcher, `/opt/aidw/bin/run-as-agent <run|verify|app|cli>`, the single sudoers entry. Every exec declares its side with `exec_in_sandbox(..., runs_as=...)`; the old `trusted` flag is gone. Platform execs get a clean environment, a root-only `PATH` and a pinned git dir (`/workspace/repo.git`, readable by `agent`, writable only by the platform), and only the platform commits. Secrets live in `/home/vscode` (0700), which `agent` can't enter: the app's env file is injected by the launcher's `app` mode and only that mode carries it, and the CLI credentials reach `agent` only in `cli` mode. The full scan runs in a separate scan box (below). On local Docker the host also applies an iptables rule that rejects the private ranges, the metadata address and non-loopback IPv6 (DNS stays open), so repo code can't reach the agent server; ACI is disabled, so no sandbox runs there. After a turn and before every measurement, the platform kills every `agent` process. The mechanism and its known limitations are in [agent/sandbox-image/README.md](../agent/sandbox-image/README.md).
+Two users share a sandbox. The platform (git, the fake IdP, every check that decides a verdict) runs as `vscode`; the running-app checks run beside the sandbox in the app scan container (below). Everything that executes repo content (the agent CLIs, installs, builds, tests, Playwright, the app, the quick checks) runs as a separate `agent` user (uid 2001), reached only through one root-owned launcher, `/opt/aidw/bin/run-as-agent <run|verify|app|cli>`, the single sudoers entry. Every exec declares its side with `exec_in_sandbox(..., runs_as=...)`; the old `trusted` flag is gone. Platform execs get a clean environment, a root-only `PATH` and a pinned git dir (`/workspace/repo.git`, readable by `agent`, writable only by the platform), and only the platform commits. Secrets live in `/home/vscode` (0700), which `agent` can't enter: the app's env file is injected by the launcher's `app` mode and only that mode carries it, and the CLI credentials reach `agent` only in `cli` mode. The full scan runs in a separate scan box (below). On local Docker the host also applies an iptables rule that rejects the private ranges, the metadata address and non-loopback IPv6 (DNS stays open), so repo code can't reach the agent server; ACI is disabled, so no sandbox runs there. After a turn and before every measurement, the platform kills every `agent` process. The mechanism and its known limitations are in [agent/sandbox-image/README.md](../agent/sandbox-image/README.md).
 
 ## Third-party components and redistribution
 
@@ -39,7 +39,8 @@ the image's generated `/licenses/THIRD-PARTY-NOTICES.md`, whose hand-written pre
 [scripts/image-notices/sandbox.md](../scripts/image-notices/sandbox.md); the
 licence texts are at `/licenses/<tool>/`. The image ships no scanner, vulnerability database or
 semgrep rule pack: they are ratifyr/images' codescan image, which the host pulls and runs as the
-scan box (below) and which carries its own notices and licences. The judgment calls:
+scan box (below) and which carries its own notices and licences. Nor does it ship ZAP, its Java
+runtime or Lighthouse: they are ratifyr/images' appscan image (the app scan container, below). The judgment calls:
 
 - **Official semgrep rules are gone.** The Semgrep Rules License v1.0 permits use "only for your own
   internal business purposes" and forbids distributing the rules or making them "available to others
@@ -170,8 +171,8 @@ Eval layer, coverage) stay in the sandbox. The sign-in bypass check's semgrep ru
   live-tree scan, the files the next commit would hold (`git ls-files -co --exclude-standard`, listed
   by the agent). Gitignored files (`.env`, `node_modules/`, `bin/`, `obj/`) never leave the sandbox.
   The copy is one tar written inside the sandbox, streamed out with `docker cp` (which never follows
-  a link) into a fresh volume, and the platform rule pack is the agent's own copy, installed beside
-  it, so the rule ids stay `opt.aidw.semgrep-rules.aidw-platform.*` whichever scan image runs.
+  a link) into a fresh volume. The platform rule pack is the scan image's own, read at a fixed path,
+  so its rule ids stay `opt.aidw.semgrep-rules.aidw-platform.*`.
 - **How it is isolated.** No network, a read-only root filesystem, every capability dropped,
   `no-new-privileges`, the sandbox's seccomp profile and codescan's own uid 10001. No credentials,
   no environment secrets, no Docker socket. The copy is mounted read-only; scanners write only to a
@@ -179,6 +180,27 @@ Eval layer, coverage) stay in the sandbox. The sign-in bypass check's semgrep ru
   behind stops itself (it is `sleep`, run with `--rm`), and its volume is removed a day later.
 - **Never blocking.** A box that cannot start fails its tools (each reads "failed" with the reason),
   like any tool that cannot run; the scan's other tools still report.
+
+## The app scan container
+
+The checks that need the running app (the signed-out route probe, the production route check,
+Lighthouse, the responsive and brand UI probe, and ZAP) run outside the sandbox too, in one
+short-lived container per app boot, started from ratifyr/images' appscan image, pinned by digest
+(`AIDW_APP_SCAN_IMAGE` overrides it; Renovate moves it with `.github/appscan.digest`). The host
+pulls it when a session starts.
+
+- **What it gets.** One input document on stdin (`app_scan.build_input`): the targets, the checks to
+  run, the routes and the access rules they are judged by, the test users' saved sessions, the fake
+  identity provider's CA, and the settings appscan reads. Nothing else: no volume, no file, no
+  credential in its environment. Its JSON result comes back on stdout, masked with every value the
+  document carried before anything stores it.
+- **How it is isolated.** It joins only the sandbox's network namespace, so it reaches the app on
+  `localhost` and sees no other network. Every capability dropped, `no-new-privileges`, a read-only
+  root filesystem, a tmpfs `/tmp`, memory, CPU and process limits, uid 10001 and Docker's default
+  seccomp profile. It is removed when the scan ends, after a failed attempt, and when a session
+  stops (label `org.ratifyr.app-scan`).
+- **Never blocking.** A scan that cannot start, or a result that cannot be read, leaves only the
+  checks that needed it "not measured": no fix lap and no red gate; the Metrics Report says so.
 
 ## Scan data refresh
 

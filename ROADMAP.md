@@ -5,10 +5,6 @@ the intended order, not a promise.
 
 ## After 0.1.0
 
-- **appscan image.** A standalone MIT image that scans a running app: ZAP, Lighthouse, the
-  route probe, the responsive and brand UI probe, and the fake identity provider used for
-  signed-in scans. Usable on its own, with its own CLI and GitHub Action, and composed into the
-  ratifyr sandbox.
 - **Sidecar mode (0.2.0).** The agent runs the scanners as their own containers on the session's
   repository volume instead of inside the sandbox. The sandbox image shrinks by about 4 to 5 GB,
   and CI scanner jobs no longer need the toolchain image.

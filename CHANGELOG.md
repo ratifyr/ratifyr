@@ -32,6 +32,14 @@ All notable changes to ratifyr are recorded here. The format follows
   repository's `badges` branch, in a folder for that run's work branch, so a branch that is never
   merged does not change the badges `main` shows. GitHub shows them in private repositories too.
   A README written by a person gets no badges and no `badges` branch.
+- **The app scan container**: the checks that need the running app (the signed-out route probe, the
+  production route check, Lighthouse, the responsive and brand UI probe, and ZAP) run in one
+  short-lived container per app boot, started from the pinned ratifyr/images appscan image
+  (`AIDW_APP_SCAN_IMAGE`, `.github/appscan.digest`). It shares only the sandbox's network namespace,
+  gets its input on stdin and nothing else, and is removed after every scan and when a session stops
+  ([docs/SANDBOX.md](docs/SANDBOX.md)). New settings: `AIDW_APP_SCAN_MEMORY_MB`, `AIDW_APP_SCAN_CPUS`,
+  `AIDW_APP_SCAN_PIDS_LIMIT`, `AIDW_APP_SCAN_DEADLINE_SECONDS`. Hosts pull the appscan image when a
+  session starts.
 
 ### Fixed
 
@@ -99,6 +107,16 @@ All notable changes to ratifyr are recorded here. The format follows
   same way.
 - **Metrics Report page**: the Report tab and downloaded reports carry the Bancroftway lockup and the
   product footer, light only, like the rest of the app.
+- **The full check runs the codescan CLI**: the scan box runs one `codescan scan --profile ratifyr`
+  instead of ratifyr's own tool runner. Finding keys, rule ids, Code Health scores and gating are
+  unchanged (compared on a .NET, a Next.js and a Python repository).
+- **Running-app checks**: the end-to-end stage's records, gates and fix laps are unchanged, with these
+  differences. A scan that cannot run, or an input it cannot read, leaves only the checks that
+  needed it "not measured" (no failed test, no fix lap, no red gate). GET rules the plan gives the
+  UI tier are now loaded by Lighthouse and the UI probe too, and a rule that makes a route anonymous
+  extends the signed-out probe's anonymous list. A signed-out probe with more routes than
+  `AUTH_GATE_MAX_PROBES` reports "incomplete" (not measured) instead of passing on the routes it
+  reached. `E2E_LIGHTHOUSE_TIMEOUT_SECONDS` must be 1 or more.
 
 - License: ratifyr is now under the Business Source License 1.1 (`BUSL-1.1`), not MIT. Evaluation
   and non-production use are free for anyone; individuals, non-profit organizations, government
@@ -131,6 +149,10 @@ All notable changes to ratifyr are recorded here. The format follows
 
 - The scanners, their baked vulnerability databases and the semgrep rule packs from the sandbox
   image, and its `SCANBASE_IMAGE` and `CODESCAN_IMAGE` build arguments: they run in the scan box.
+- OWASP ZAP, its Java runtime, Lighthouse, the UI probe and the platform semgrep rule pack from the
+  sandbox image, with ratifyr's own copies of the route probe, the production route check, the ZAP
+  plan and report code and the static design checks: they come from ratifyr/images (appscan runs
+  the running-app checks; codescan holds the design checks and the rule pack).
 - The Entra ID sign-in provider and App Roles.
 - The Claude subscription-token credential. A pasted subscription token is refused; use an
   Anthropic API key.

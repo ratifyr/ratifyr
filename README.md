@@ -122,7 +122,7 @@ Azure, see [docs/DEPLOY-AZURE.md](docs/DEPLOY-AZURE.md). Every setting is listed
 | Tests | Failing tests for every new or changed acceptance criterion | Audited, then checked red |
 | Code | The least code that turns the tests green, at the coverage threshold | Audited, then coverage replayed |
 | Remediation | Fixes every actionable scan finding, or records why it cannot | Re-scanned |
-| End-to-end and compliance | Boots the app, runs Playwright, Lighthouse and the route probe, then audits the repository against the plan | Checked |
+| End-to-end and compliance | Boots the app and runs Playwright; the appscan container checks the running app (Lighthouse, ZAP, the route and UI probes); then audits the repository against the plan | Checked |
 | Metrics and exit | Measures the committed result, scores it and opens the pull request | Exit criteria |
 
 A failed check sends the stage back to its own draft with the failure as feedback, up to a fixed

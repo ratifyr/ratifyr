@@ -36,7 +36,7 @@ One report per run and one renderer. `agent/src/metrics_report.py` `build_report
 | Category | Scored rows | Context (unscored) | Floor |
 |---|---|---|---|
 | Code Health (both scopes) | Security (density-normalised), Complexity, Duplication, Maintainability: the `HEALTH_WEIGHT_*` weights renormalised over these four, times the security-tool-coverage multiplier | — | `AIDW_CODE_HEALTH_FLOOR` (80), absolute, brownfield included |
-| App Health (full scope) | Test coverage (0.75 line + 0.25 branch), test pass rate (quarantined flaky tests excluded), route security, accessibility, DAST (the ZAP scan): `AIDW_APP_HEALTH_*_WEIGHT` | Lighthouse performance | `AIDW_APP_HEALTH_FLOOR` (80); the category is n/a when the app cannot start |
+| App Health (full scope) | Test coverage (0.75 line + 0.25 branch), test pass rate (quarantined flaky tests excluded), route security, accessibility, DAST (the ZAP scan; route security, accessibility, DAST and performance are measured by ratifyr/images' appscan container on the running app): `AIDW_APP_HEALTH_*_WEIGHT` | Lighthouse performance | `AIDW_APP_HEALTH_FLOOR` (80); the category is n/a when the app cannot start |
 | Framework Effectiveness (full scope) | Delivery (this run's own live criteria whose tests pass in this lap), first-pass rate: `AIDW_FRAMEWORK_*_WEIGHT` | cost, wall time, estimated hours saved | none (criterion 9 gates delivery) |
 
 A not-applicable row's weight is redistributed over the applicable rows. A required row that could not be measured makes its whole category "not measured", which blocks the floor: breaking a measurement can never raise a gated score.

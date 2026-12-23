@@ -22,6 +22,15 @@ and third-party tools your repository installs are outside it. Before you report
 the sandbox, read [docs/SANDBOX.md](docs/SANDBOX.md) and the first paragraph of
 [SELF_HOSTING.md](SELF_HOSTING.md): holding the Docker socket is root on the host by design.
 
+The running-app checks (ZAP, Lighthouse, the route and UI probes) run in a separate container from
+ratifyr/images' appscan image, pinned by digest. It shares only the sandbox's network namespace: no
+volume, file or Docker socket. It runs with every capability dropped, `no-new-privileges`, a
+read-only root filesystem, a tmpfs `/tmp`, memory, CPU and process limits, uid 10001 and Docker's
+default seccomp profile. It gets its input (the targets and the test users' saved sessions) on
+stdin only, and it is removed after every scan and when a session stops. Chromium's
+remote-debugging port inside it is random and closed after each check. Report findings in appscan
+itself to ratifyr/images.
+
 ## Accepted vulnerabilities
 
 Some scanner findings in the published images are accepted rather than fixed, for example a CVE in
@@ -108,9 +117,10 @@ Every third-party component and its license is listed in
 `/licenses/`. *From 0.1.0 (coming)*, the exact source of every copyleft component ships as a
 `ratifyr-sources:<tag>` artifact next to the images (`oras pull ghcr.io/ratifyr/ratifyr-sources:<tag>`);
 its `SOURCES.md` maps each component to its source file and sha256, and a release whose sources
-cannot all be fetched does not publish. That includes the copyleft jars bundled inside ZAP, the
-sandbox's DAST scanner: each one's Maven Central sources jar at the exact version ZAP ships. Sources artifacts are never deleted while any release image
-is offered.
+cannot all be fetched does not publish. ZAP and the copyleft jars bundled inside it are no longer in
+the sandbox: they ship in ratifyr/images' appscan image, whose releases publish the same kind of
+artifact (`ghcr.io/ratifyr/appscan-sources`). Sources artifacts are never deleted while any release
+image is offered.
 
 ## Incident and revocation
 

@@ -204,7 +204,7 @@ fails open (no readable session log). Every stage's persisted skills evidence al
 | remediation | agent:code-simplifier, security-review | quality-triage, security-triage, license-audit, improve-codebase-architecture | code-simplifier, CLI built-in / awesome-copilot, first-party, mattpocock |
 | adversarial-compliance | receiving-code-review, verification-before-completion | fix pass: systematic-debugging | superpowers |
 | metrics-exit | — | caveman (exit report) | caveman |
-| e2e (node cluster) | — (deterministic lighthouse perf/a11y floors gate the fix loop) | fix laps: systematic-debugging, diagnosing-bugs | lighthouse CLI (baked), superpowers, mattpocock |
+| e2e (node cluster) | — (deterministic lighthouse perf/a11y floors gate the fix loop) | fix laps: systematic-debugging, diagnosing-bugs | Lighthouse, ZAP and the probes (appscan container), superpowers, mattpocock |
 | fix nodes (rebuild / test-hardening) | — | systematic-debugging, diagnosing-bugs | superpowers, mattpocock |
 
 The mattpocock skills start prompt-encouraged; promotion to required is decided from the per-run
