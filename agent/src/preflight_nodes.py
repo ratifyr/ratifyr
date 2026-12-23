@@ -1722,7 +1722,7 @@ class _Ecosystem:
 _DOTNET = _Ecosystem(key="dotnet", files=(("dotnet/Directory.Build.props", "Directory.Build.props"),))
 
 # Node writes NOTHING into the target repo. The lint toolchain is baked into the sandbox image
-# (codescan's, at repo_scan.LINT_DIR: config + its own node_modules) and the scans run it from there --
+# (codescan's, at /opt/ratifyr/codescan/lint: config + its own node_modules) and the scans run it from there --
 # installing lint devDependencies into a repo once re-resolved a pnpm workspace's peer graph,
 # forked drizzle-orm into two incompatible instances, and broke the repo's own build. A repo
 # with its own ESLint setup keeps its own lint contract (the gate defers, see rebuild.py).

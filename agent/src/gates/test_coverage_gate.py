@@ -38,6 +38,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any
 
+from codescan.design_static_checks import MIN_VIEWPORT_PX
 from pydantic import BaseModel, Field
 
 from .. import ac_eval, app_config, config, config_inventory, repo_files, stack_runner, tech_stack_signals, workflow_persistence
@@ -60,7 +61,6 @@ from .coverage_parsing import (
     judge_entry,
     merge_counts,
 )
-from .design_static_checks import MIN_VIEWPORT_PX
 from .otel_signal_checks import frameworks_missing_otel, otel_signals
 from .write_scope_checks import _is_application_source
 

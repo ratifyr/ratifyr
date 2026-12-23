@@ -144,8 +144,8 @@ async def scan_and_publish(provider: Any, thread_id: str, *, state: Mapping[str,
 def failed_scanners(scan: Mapping[str, Any] | None) -> list[str]:
     """The finding-producing scanners that did not complete in a published `scan` (its summary's
     `degraded`, less the metric-only tools, which report no findings). A failed tool's silence is
-    not a clean result: repo_scan._run_one fails a run on an exit outside the tool's own contract
-    even when a valid-looking empty report exists. Pure."""
+    not a clean result: codescan (and repo_scan._execute_tool, for the sandbox's own tools) fails a run
+    on an exit outside the tool's success codes even when a valid-looking empty report exists. Pure."""
     from .. import repo_scan
 
     degraded = ((scan or {}).get("summary") or {}).get("degraded") or []
@@ -665,9 +665,10 @@ def _demo() -> None:
         import base64
         import shlex
 
+        from codescan import design_static_checks as dsc
+
         from .. import repo_design_settings as rds, repo_scan
         from ..sandbox.provider import ExecResult
-        from . import design_static_checks as dsc
 
         md = "---\ncolors:\n  primary: '#b8422e'\n---\n# Brand\n"
         tokens = rds.render_tokens_css(rds.parse_design_md(md), {})

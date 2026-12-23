@@ -515,8 +515,8 @@ _SETTINGS: dict[str, _Setting] = {
         "A build still running at the cap is stopped and recorded as a failed production boot (a fix lap; Lighthouse and ZAP not measured that lap); higher fits slower builds but lengthens a stuck lap.",
         "positive integer, seconds",
     ),
-    # ZAP dynamic scan (design 2026-10-24; defaults P17). Read live by zap_plan.build_plan (the job
-    # caps), zap_report.fix_entries (the feedback chars and caps) and the e2e attempt (the budget, the heap).
+    # ZAP dynamic scan (design 2026-10-24; defaults P17). The job caps, the feedback chars and caps, the budget
+    # and the heap are appscan's (sent live as overrides, app_scan.input_settings); the rest ratifyr reads itself.
     # pos_int throughout: a 0 job cap means "no cap" to ZAP, and a 0 tail means the whole text.
     "AIDW_ZAP_LOW_FIX_LAPS": _Setting(
         "int", "AIDW_ZAP_LOW_FIX_LAPS", "1", "e2e",
@@ -1221,7 +1221,7 @@ _SETTINGS: dict[str, _Setting] = {
     ),
     "REPO_SCAN_TOOL_TIMEOUT_SECONDS": _Setting(
         "int", "AIDW_REPO_SCAN_TOOL_TIMEOUT_SECONDS", "900", "repo_scan",
-        "Wall-clock limit for ONE scanner tool run (semgrep, osv-scanner, trivy, lizard, ...) inside the sandbox -- repo_scan._run_one. Before this, tool runs inherited SANDBOX_DOCKER_TIMEOUT_SECONDS (30s, meant for docker admin calls) and osv-scanner was killed mid-scan.",
+        "Wall-clock limit for ONE scanner tool run (semgrep, osv-scanner, trivy, lizard, ...) -- codescan's CODESCAN_TOOL_TIMEOUT_SECONDS in the scan box (repo_scan.box_env), and repo_scan._execute_tool for the sandbox's own tools. Before this, tool runs inherited SANDBOX_DOCKER_TIMEOUT_SECONDS (30s, meant for docker admin calls) and osv-scanner was killed mid-scan.",
         "Lower fails slow tools sooner (a timed-out tool is recorded as failed, and a security-critical one blocks merge); higher tolerates large repos at the cost of a longer scan when a tool genuinely hangs.",
         "seconds, positive",
     ),

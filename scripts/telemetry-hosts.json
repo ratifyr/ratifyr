@@ -17,8 +17,6 @@
     {"host": "*.google-analytics.com", "tool": "Angular CLI analytics (GA4)", "source": "https://angular.dev/cli/analytics"},
     {"host": "telemetry.vercel.com", "tool": "Vercel CLI, Turborepo", "source": "https://vercel.com/docs/cli/about-telemetry"},
     {"host": "sparrow.cloudflare.com", "tool": "wrangler", "source": "https://github.com/cloudflare/workers-sdk/blob/main/packages/wrangler/telemetry.md"},
-    {"host": "cfu.zaproxy.org", "tool": "ZAP check for updates (ratifyr runs ZAP with -silent)", "source": "https://www.zaproxy.org/docs/desktop/cmdline/"},
-    {"host": "news.zaproxy.org", "tool": "ZAP news feed (ratifyr runs ZAP with -silent)", "source": "https://www.zaproxy.org/docs/desktop/cmdline/"},
     {"host": "telemetry.astro.build", "tool": "Astro", "source": "https://astro.build/telemetry/"},
     {"host": "telemetry.nuxt.com", "tool": "Nuxt", "source": "https://github.com/nuxt/telemetry"},
     {"host": "telemetry.storybook.js.org", "tool": "Storybook", "source": "https://storybook.js.org/docs/configure/telemetry"},

@@ -310,9 +310,10 @@ def _imports(path: Path) -> list[tuple[str, list[str], int]]:
 
 def _assert_sandbox_codescan(dockerfile: str, leaves: list[Path]) -> None:
     """The codescan modules the sandbox leaves import (`import codescan.x`, `from codescan.x import`, `from codescan
-    import x`) come from the Dockerfile's codescan-src stage: each is COPYed into /opt/aidw-hooks/codescan/, imports
-    only the standard library (only those files are there), and the stage fetches the very commit agent/uv.lock pins
-    for ratifyr-codescan, so a Stop hook and the agent run the same parser."""
+    import x`) and the hooks run (`pyHelper("codescan/x.py")`) come from the Dockerfile's codescan-src stage: each is
+    COPYed into /opt/aidw-hooks/codescan/, imports only the standard library (only those files are there), and the
+    stage fetches the very commit agent/uv.lock pins for ratifyr-codescan, so a Stop hook and the agent run the same
+    code."""
     import re
     import sys
 
@@ -327,6 +328,12 @@ def _assert_sandbox_codescan(dockerfile: str, leaves: list[Path]) -> None:
                 continue
             for wanted in names if module == "codescan" else [module.split(".")[1]]:
                 assert f"{wanted}.py" in copied, f"{leaf.name} imports codescan.{wanted}, which the sandbox Dockerfile does not COPY"
+    hooks = Path(__file__).resolve().parents[1] / "sandbox-image" / "hooks"
+    run = {(hook.name, name) for hook in hooks.glob("*.mjs")
+           for name in re.findall(r'pyHelper\("codescan/(\w+\.py)"', hook.read_text(encoding="utf-8"))}
+    assert run, "no hook runs a codescan module -- check-design-static-stop.mjs's pyHelper path changed?"
+    for hook_name, name in sorted(run):
+        assert name in copied, f"{hook_name} runs codescan/{name}, which the sandbox Dockerfile does not COPY"
     package = Path(codescan.__file__).resolve().parent
     for name in copied:
         for module, _names, level in _imports(package / name):

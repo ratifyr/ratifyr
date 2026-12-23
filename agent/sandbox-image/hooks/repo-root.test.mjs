@@ -173,7 +173,7 @@ const OPT_IN = [
     },
   },
   {
-    hook: "check-design-static-stop.mjs", deps: ["git", "python3"], env: { AIDW_STAGE: "minimal-code-to-green" }, expect: /apps\/web\/src\/card\.css:2: width: 600px;/,
+    hook: "check-design-static-stop.mjs", deps: ["git", "codescan/design_static_checks.py"], env: { AIDW_STAGE: "minimal-code-to-green" }, expect: /apps\/web\/src\/card\.css:2: width: 600px;/,
     files: {
       "design/tokens.css": ":root {\n  --color-primary: #b8422e;\n}\n",
       "apps/web/src/card.css": ".card {\n  width: 600px;\n}\n",

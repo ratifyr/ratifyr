@@ -1,19 +1,24 @@
-// check-design-static-stop.mjs: the real hook, the mirrored design_static_checks.py beside it, one
-// session through the first Stop and the active ones. Needs git and python3 (skipped elsewhere); run
-// it in the sandbox image:
-//   docker run --rm -v "$PWD/agent/sandbox-image/hooks:/h:ro" --entrypoint node <image> --test /h/check-design-static-stop.test.mjs
+// check-design-static-stop.mjs: the real hook, codescan's design_static_checks.py beside it, one
+// session through the first Stop and the active ones. Needs git, python3 and that module, which only the
+// image has (skipped elsewhere); run it beside the image's hook:
+//   docker run --rm -v "$PWD/agent/sandbox-image/hooks/check-design-static-stop.test.mjs:/opt/aidw-hooks/t.test.mjs:ro" \
+//     -v "$PWD/agent/sandbox-image/hooks/fixtures:/opt/aidw-hooks/fixtures:ro" --entrypoint node <image> --test /opt/aidw-hooks/t.test.mjs
 //
 // Run: `node --test agent/sandbox-image/hooks/check-design-static-stop.test.mjs`
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { pyHelper } from "./lib/py-helper.mjs";
 import { FINAL_JSON_LINE } from "./lib/renudge.mjs";
 import { failOpens, harness, makeRepo, writeFiles } from "./fixtures/renudge-harness.mjs";
 
 const HOOK_PATH = fileURLToPath(new URL("./check-design-static-stop.mjs", import.meta.url));
 const runs = (cmd, args) => spawnSync(cmd, args).status === 0;
-const SKIP = !(runs("git", ["--version"]) && runs("python3", ["-c", "pass"])) && "needs git and python3";
+const HAVE_HELPER = existsSync(pyHelper("codescan/design_static_checks.py", import.meta.url));
+const SKIP = !(runs("git", ["--version"]) && runs("python3", ["-c", "pass"]) && HAVE_HELPER) &&
+  "needs git, python3 and codescan's design_static_checks.py beside the hook (the sandbox image)";
 const ENV = { AIDW_STAGE: "minimal-code-to-green", AIDW_BASELINE_COMMIT: "" };
 const TOKENS = ":root {\n  --color-primary: #b8422e;\n}\n";
 const git = (root, ...args) =>

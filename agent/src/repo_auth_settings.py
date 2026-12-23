@@ -28,7 +28,9 @@ from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from typing import Any
 
-from . import config, zap_plan
+from appscan import zap_plan
+
+from . import config
 from .db import dialect, pool
 
 logger = logging.getLogger(__name__)

@@ -1,4 +1,4 @@
-"""code.design_tokens and code.responsive_widths: the sandbox half of design_static_checks.py, which
+"""code.design_tokens and code.responsive_widths: the sandbox half of codescan's design_static_checks, which
 holds every rule. This module works out what a run changed, reads those files and judges the result.
 
 Everything is judged against the run's own snapshot (`state["design"]`), never the live DB or the
@@ -21,12 +21,13 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, NamedTuple
 
+from codescan import design_static_checks
+from codescan.design_static_checks import FILE_SKIP_BYTES, RULE_COLORS, RULE_WIDTHS, STYLE_SUFFIXES, changed_lines
+
 from .. import config, config_inventory, repo_design_settings, repo_scan, tech_stack_signals
 from ..sandbox.provider import ExecResult, SandboxProvider
 from ..text_truncate import truncate_middle
-from . import design_static_checks
 from .checks import CheckLog
-from .design_static_checks import FILE_SKIP_BYTES, RULE_COLORS, RULE_WIDTHS, STYLE_SUFFIXES, changed_lines
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +185,7 @@ async def scan_design_static(provider: SandboxProvider, thread_id: str, state: M
     is listed as the platform, the agent's files read as `agent:verify` (R5).
 
     The one scan path: the code gate (check_design_static), remediation's delta (design_finding_keys)
-    and the e2e production boot (e2e_nodes._run_ui_probe) all read this."""
+    and the e2e production boot (e2e_nodes._add_static_findings) all read this."""
     if state is None or "design" not in state:  # the key's presence, never its truth: None is a fresh run
         return DesignScan(off="this run started before these checks shipped")
     if not tech_stack_signals.tech_stack_has_ui_framework(state):  # type: ignore[arg-type]

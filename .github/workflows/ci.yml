@@ -354,7 +354,7 @@ jobs:
       - name: semgrep p/ci
         run: >-
           semgrep scan --config p/ci --error --metrics off
-          --exclude agent/sandbox-image/semgrep/ --exclude agent/sandbox-image/fakeidp/
+          --exclude agent/sandbox-image/fakeidp/
       - name: bandit (high severity)
         run: bandit -q -r agent/src agent/main.py agent/run_headless.py -lll
       - name: trivy misconfig
@@ -446,7 +446,7 @@ jobs:
           source scripts/security-checks/versions.sh
           uvx "lizard==${LIZARD_VERSION}" -C 15 -L 100000 -a 100 -w \
             -l python -l javascript -l typescript -l tsx \
-            -x "./node_modules/*" -x "./agent/sandbox-image/semgrep/*" -x "./agent/templates/*" .
+            -x "./node_modules/*" -x "./agent/templates/*" .
       - name: knip
         run: |
           source scripts/security-checks/versions.sh
@@ -654,7 +654,7 @@ jobs:
           for d in $excluded; do rm -rf "scan-src/$d"; done
           {
             echo "### Dogfood scope"
-            echo "Excluded: intentionally insecure fixtures (the semgrep pack's tests, the fake IdP) and planning docs the public seed drops:"
+            echo "Excluded: intentionally insecure fixtures (the fake IdP) and planning docs the public seed drops:"
             for d in $excluded; do echo "- $d"; done
           } >> "$GITHUB_STEP_SUMMARY"
       # The agent's own floor (AIDW_CODE_HEALTH_FLOOR, config.py): codescan scores with the agent's scorer (the
@@ -825,8 +825,8 @@ jobs:
             fi
           done
           exit "$failed"
-      # The same script release.yml runs on every candidate: ZAP (no network), fake IdP, Playwright
-      # wrapper, the run-as-agent boundary, the turn watchdog's scope and the bootstrap fixtures.
+      # The same script release.yml runs on every candidate: fake IdP, Playwright wrapper, the
+      # run-as-agent boundary, the turn watchdog's scope, the bootstrap fixtures and the hooks' codescan leaves.
       - name: sandbox selftests (L0 + L1)
         if: steps.changed.outputs.run == 'true'
         run: bash scripts/sandbox-selftests.sh ratifyr-sandbox:latest

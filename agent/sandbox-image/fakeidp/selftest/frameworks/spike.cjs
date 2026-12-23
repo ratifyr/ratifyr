@@ -40,7 +40,7 @@ const ok2xx = (s) => /^2\d\d$/.test(s);
       // 3xx chain with no document ever committing there, so 'framenavigated' never fires for it --
       // only 'response' sees every hop. Still the main frame's own navigation, not a sub-resource, so
       // isNavigationRequest() + frame identity keeps this to that trip only (same detector as
-      // aidw.global-setup.ts's own session-survival recheck and aidw.lighthouse.mjs's signed-in probe).
+      // aidw.global-setup.ts's own session-survival recheck and appscan's lighthouse.mjs signed-in probe).
       const again = await browser.newContext({ ignoreHTTPSErrors: true, storageState: state });
       const page2 = await again.newPage();
       let bounced = false;

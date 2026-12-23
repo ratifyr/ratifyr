@@ -334,7 +334,7 @@ def fix_brief(results: list[exit_criteria.CriterionResult]) -> str:
     uncapped long tail, never the report's display caps -- cut by the rebuild brief settings, as a
     JSON data block. Item text is repo/scanner content: cleaned of control characters, clipped. Its
     `detail` (a test's failure output, already masked by ac_eval; a ZAP alert's fix text, masked as
-    zap_report read the report) the same, by its own setting. Pure."""
+    appscan's zap_report read the report) the same, by its own setting. Pure."""
     owner = {id(item): r for r in results for item in r.items}
     items = exit_criteria.fixable_items(results)
     cap, chars = config.REBUILD_GATING_FINDINGS_MAX, config.REBUILD_FINDING_MESSAGE_CHARS

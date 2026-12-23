@@ -5,10 +5,11 @@
 // (design_tokens_gate.py); this catches the same lines while the model still has the file open,
 // instead of one redraft later. A nudge, never a block of its own: every malfunction FAILS OPEN.
 //
-// WHY A PYTHON SUBPROCESS, NOT A JS PORT: design_static_checks.py (the byte-identical copy beside
-// this hook in /opt/aidw-hooks/) is the ONE implementation both the gate and this hook run. Its
-// `--check-hook` takes {root, diff, untracked} and does the file selection (style suffixes, tests,
-// build output), the size cap and the tokens.css read itself, so none of that is repeated here.
+// WHY A PYTHON SUBPROCESS, NOT A JS PORT: codescan's design_static_checks.py (beside this hook in
+// /opt/aidw-hooks/codescan/, from the commit the agent pins) is the ONE implementation both the gate
+// and this hook run. Its `--check-hook` takes {root, diff, untracked} and does the file selection
+// (style suffixes, tests, build output), the size cap and the tokens.css read itself, so none of that
+// is repeated here.
 //
 // "Changed" = the lines `git diff -U0` adds against AIDW_BASELINE_COMMIT (the stage's start; only
 // stages with capture_baseline_commit have one) -- or HEAD when it is unset -- plus untracked files
@@ -33,8 +34,8 @@ const stage = process.env.AIDW_STAGE || "unknown";
 const STAGES = new Set(["minimal-code-to-green", "remediation", "e2e", "targeted-fix"]);
 if (!STAGES.has(stage)) process.exit(0);
 
-// Next to this hook: /opt/aidw-hooks/ in the image, the mirrored copy in a checkout (node tests).
-const HELPER = pyHelper("design_static_checks.py", import.meta.url);
+// codescan's copy beside this hook in the image; a checkout has none (the node tests skip there).
+const HELPER = pyHelper("codescan/design_static_checks.py", import.meta.url);
 const GIT_TIMEOUT_MS = 5_000;
 const CALL_TIMEOUT_MS = 15_000; // under the 30s Stop-hook timeout with both git calls
 const MAX_BUFFER = 64 * 1024 * 1024;

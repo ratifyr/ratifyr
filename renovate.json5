@@ -198,22 +198,6 @@
       "automerge": true
     },
     {
-      "description": "Sandbox pins whose checksums move with the version (ZAP: ZAP_SHA256; Temurin JRE: ZAP_JRE_SHA256_AMD64/ARM64 plus license-policy.json's version-pinned openjdk and jrt-fs exceptions and their Temurin -sources URL). Renovate cannot compute them: a person updates the checksums and policy entries, and the build's checksum check fails the PR until then.",
-      "matchManagers": ["custom.regex"],
-      "matchFileNames": ["agent/sandbox-image/Dockerfile"],
-      "matchPackageNames": ["zaproxy/zaproxy", "java-jre"],
-      "minimumReleaseAge": "7 days",
-      "automerge": false,
-      "labels": ["dependencies", "needs-human"]
-    },
-    {
-      "description": "ZAP's JRE stays on the Temurin LTS major the sandbox Dockerfile's ZAP_JRE_MAJOR names.",
-      "matchManagers": ["custom.regex"],
-      "matchPackageNames": ["java-jre"],
-      "minimumReleaseAge": "7 days",
-      "allowedVersions": "/^21\\./"
-    },
-    {
       "description": "Majors wait for a person after L0 + L1 + L1.5.",
       "matchUpdateTypes": ["major"],
       "automerge": false,

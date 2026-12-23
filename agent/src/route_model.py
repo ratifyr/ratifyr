@@ -4,8 +4,9 @@ route-security prober requests.
 Keys stay access_rules' (`canonical_route`, `rule_key`, `route_matches`, `rule_for`, unchanged). This
 module adds the probe side: a rule's `route_as_written` (or a reported path that passed
 `reported_routes`) made concrete (`concrete_paths`), why a rule can't be probed (`unprobeable`), the
-auth plumbing list and its matcher, and the prober's wire schema and slash re-probe rule
-(re-exported from the dependency-free leaf `probe_schema`, rulings C1 and C8).
+auth plumbing list and its matcher (those four re-exported from appscan.routes, which runs the
+probes), and the prober's wire schema and slash re-probe rule (re-exported from the dependency-free
+leaf `probe_schema`, rulings C1 and C8).
 
 Pure: no I/O. `cd agent && uv run python -m src.route_model`.
 """
@@ -15,18 +16,19 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
-from .access_rules import (
-    CATCH_ALL,
-    MAX_ROUTE_SEGMENTS,
-    MAX_ROUTE_WILDCARDS,
-    OPTIONAL,
-    PARAM,
-    _token,
-    route_as_written,
+from appscan.routes import (  # re-exported: the probe side (concrete paths, the auth plumbing) lives in appscan
+    AUTH_PLUMBING_ROUTES as AUTH_PLUMBING_ROUTES,
+    UNPROBEABLE as UNPROBEABLE,
+    UNPROBEABLE_PLUMBING as UNPROBEABLE_PLUMBING,
+    concrete_paths as concrete_paths,
+    is_plumbing as is_plumbing,
+    probe_url as probe_url,
+    unprobeable as unprobeable,
 )
+
 from .access_rules import matches_patterns as matches_patterns  # re-exported: R3's one matcher
+from .access_rules import route_as_written
 from .access_rules import split_method as split_method  # re-exported
 from .probe_schema import (  # re-exported: the prober's wire schema (ruling C1)
     ANSWER_FIELDS as ANSWER_FIELDS,
@@ -49,37 +51,12 @@ from .probe_schema import (  # re-exported: the prober's wire schema (ruling C1)
     is_slash_redirect as is_slash_redirect,  # R3's slash re-probe rule, shared with the prober (C8)
 )
 
-# D12: the platform's own auth plumbing (the SPA auth-config endpoint, the auth libraries' own
-# sign-in, callback and sign-out paths) is never probed. Probing it as protected would make the fixer
-# lock the very routes sign-in needs; as anonymous, /signin (which correctly redirects straight to the
-# IdP) would fail every lap. A plan rule on it is `unprobeable(plumbing)`. Not a tunable: the prompt
-# and the templates name exactly these. Matched by `matches_patterns`, so case doesn't matter.
-# `/api/auth` sits beside `/api/auth/*` because C9 covers a catch-all only in every form: Auth.js's
-# `api/auth/[...nextauth]` canonicalises to `/api/auth/{**}`, whose absent form is `/api/auth`.
-# ponytail: /api/auth/* is Auth.js's whole namespace -- an app could hide a real endpoint there
-# unprobed; 3b.2's inventory closes that.
-AUTH_PLUMBING_ROUTES: tuple[str, ...] = (
-    "/api/auth-config", "/auth-config", "/api/auth", "/api/auth/*", "/signin", "/signin-oidc",
-    "/signout-callback-oidc", "/authentication/*", "/logout", "/log-out", "/signout", "/sign-out",
-    "/MicrosoftIdentity/*",
-)
-
-# R147 (R120: nothing configurable narrows an auth verification to vacuity): the per-request
-# deadline's code floor, which the AUTH_GATE_CURL_TIMEOUT_SECONDS setting can only raise, applied at
-# the point of use. A 1-second deadline turns a slow open route (a dev server compiling on first hit)
-# into an "unanswered" that never fails. A security floor, not a knob.
-AUTH_GATE_MIN_CURL_TIMEOUT_SECONDS = 15
-
-UNPROBEABLE = "unprobeable"
-UNPROBEABLE_PLUMBING = "unprobeable(plumbing)"
 # R2: the methods the prober ever sends (never OPTIONS or HEAD); a reported route naming another is dropped.
 PROBE_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 
 # R6: a reported or spec-mined path is probed only when it is a plain absolute path -- no whitespace,
 # query, fragment, userinfo or backslash.
 _REPORTED_PATH_RE = re.compile(r"/[^\s?#@\\]*")
-# R3: a segment still holding one of these after substitution can't be requested as written.
-_UNPROBEABLE_CHARS = frozenset("{}[]<>:*")
 
 
 def reported_routes(routes: Any) -> list[tuple[str, str]]:
@@ -93,64 +70,6 @@ def reported_routes(routes: Any) -> list[tuple[str, str]]:
             if method in PROBE_METHODS and _REPORTED_PATH_RE.fullmatch(path):
                 out.append((method, path))
     return list(dict.fromkeys(out))
-
-
-def is_plumbing(route: Any) -> bool:
-    """Whether `route` is auth plumbing (sign-in callbacks and the like) that no access rule may govern."""
-    return matches_patterns(route, AUTH_PLUMBING_ROUTES)
-
-
-def concrete_paths(path: Any) -> list[str]:
-    """Every concrete path `path` names (R3): a rule's `route_as_written`, else its route, or a
-    reported path that passed `reported_routes`. Each `{}` becomes `1`; each `{?}` is absent, then
-    `1`; each `{**}` is absent, then `1/2`; every combination, absent first, each form judged on its
-    own. Literal segments keep their case, and a trailing slash is kept. [] when the route is
-    unprobeable: a literal segment holds one of `{ } [ ] < > : *`, or the route is past access_rules'
-    shape caps (fail closed)."""
-    text = route_as_written(path)
-    segments = [s for s in text.split("/") if s]
-    tokens = [_token(s.lower(), i == len(segments) - 1) for i, s in enumerate(segments)]
-    if len(segments) > MAX_ROUTE_SEGMENTS or sum(t in (OPTIONAL, CATCH_ALL) for t in tokens) > MAX_ROUTE_WILDCARDS:
-        return []
-    forms: list[list[str]] = [[]]
-    for segment, token in zip(segments, tokens):
-        expanded = _expand_forms(forms, segment, token)
-        if expanded is None:
-            return []
-        forms = expanded
-    slash = "/" if text.endswith("/") else ""
-    return list(dict.fromkeys("/" + "/".join(f) + (slash if f else "") for f in forms))
-
-
-def _expand_forms(forms: list[list[str]], segment: str, token: str) -> list[list[str]] | None:
-    """`forms` extended by one route segment (concrete_paths): a `{}` fills `1`, a `{?}` is absent
-    then `1`, a `{**}` is absent then `1/2`, a literal is kept as written. None when the literal holds
-    an unprobeable character."""
-    if token == PARAM:
-        return [f + ["1"] for f in forms]
-    if token == OPTIONAL:
-        return forms + [f + ["1"] for f in forms]
-    if token == CATCH_ALL:
-        return forms + [f + ["1", "2"] for f in forms]
-    if _UNPROBEABLE_CHARS & set(segment):
-        return None
-    return [f + [segment] for f in forms]
-
-
-def unprobeable(rule: dict[str, Any]) -> str | None:
-    """Why a plan rule isn't probed (R3), or None: `unprobeable(plumbing)` when its route is the auth
-    plumbing, `unprobeable` when it has no concrete path."""
-    if is_plumbing(rule.get("route")):
-        return UNPROBEABLE_PLUMBING
-    if not concrete_paths(rule.get("route_as_written") or rule.get("route")):
-        return UNPROBEABLE
-    return None
-
-
-def probe_url(base: str, path: str) -> str:
-    """A concrete path on a base's origin (R3: built with urlunsplit, no query or fragment)."""
-    parts = urlsplit(base)
-    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
 def classified_answer(

@@ -23,9 +23,9 @@ died on exactly that clause and was replaced by MIT community packs -- see the D
 engine is LGPL-2.1 and recorded as `permissive: false` in `tools[]`, an honest record, not a bar.
 TruffleHog (AGPL-3.0, policy) and SonarQube (server) stay rejected; hercules, Dependency-Check,
 Grype, detect-secrets, Nuclei, pmd, radon, scancode stay rejected as redundant or out of scope.
-ZAP (Apache-2.0) ships in the image but is not one of this scan's tools: it scans the RUNNING app,
-so the e2e stage runs it (zap_plan, zap_report; exit criterion 13), and its findings (category
-"dast") stay out of this report and Code Health;
+ZAP (Apache-2.0) is not one of this scan's tools: it scans the RUNNING app, so the e2e stage runs it
+in the appscan container (exit criterion 13), and its findings (category "dast") stay out of this
+report and Code Health;
 hadolint/shellcheck (GPL-3.0, fine to ship with notices) are deferred on value, not licence.
 Syft was originally rejected here too ("redundant with Trivy's own SBOM mode") but is now
 included as a dedicated tool: Syft is Anchore's purpose-built SBOM cataloger with materially deeper
@@ -3000,23 +3000,10 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.re
                     raise AssertionError(f"a pass without the platform rules must fail the tool: {_rules}")
                 except ValueError:
                     pass
-            # PLATFORM_ARTIFACT_RULE_IDS and BYPASS_RULE_INCLUDES are the two pack files' own rule lists (the
-            # image bakes both files): ids in file order, and each bypass rule's paths.include (A14).
+            # The pack files and their rule tests are codescan's (`codescan selftest`). Path: the later checks use it.
             from pathlib import Path
 
-            _pack_dir = Path(__file__).resolve().parents[1] / "sandbox-image/semgrep/aidw-platform"
-            _pack_yaml = (_pack_dir / "auth-backdoor.yaml").read_text(encoding="utf-8")
-            assert tuple(re.findall(r"^\s*- id: (\S+)\s*$", _pack_yaml, re.M)) == PLATFORM_ARTIFACT_RULE_IDS
-            _bypass_yaml = (_pack_dir / "auth-bypass.yaml").read_text(encoding="utf-8")
-            assert tuple(re.findall(r"^\s*- id: (\S+)\s*$", _bypass_yaml, re.M)) == BYPASS_RULE_IDS
-            _includes = re.findall(r"^\s*- id: (\S+)\s*$.*?^\s*include: (\[[^\n]*\])$", _bypass_yaml, re.M | re.S)
-            assert {i: tuple(json.loads(inc)) for i, inc in _includes} == BYPASS_RULE_INCLUDES and len(_includes) == 7
             assert BYPASS_RULES_FILE == f"{PLATFORM_RULES_DIR}/auth-bypass.yaml"
-            # The aidw-platform-name rule must not flag the bypass pack itself: no id, no message names the platform.
-            _name_re = re.compile(re.search(r"pattern-regex: (\(\?i\)\\baidw\S+)", _pack_yaml).group(1))
-            _messages = re.findall(r"^    message: >-\n((?:      .*\n)+)", _bypass_yaml, re.M)
-            assert _name_re.search("AIDW_TEST_AUTH"), "the control: the extracted pattern is the rule's"
-            assert len(_messages) == 7 and not any(_name_re.search(t) for t in (*BYPASS_RULE_IDS, *_messages))
             # R148: the pack's path is fixed. AIDW_SEMGREP_RULES_DIR (SEMGREP_RULES_DIR) moves the general pass
             # only -- an operator value pointing at a sandbox-writable dir must not let the agent plant a pack
             # with the three ids and a pattern that never matches (the id attestation checks ids, not patterns).

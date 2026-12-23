@@ -14,6 +14,7 @@ Routes compare in one canonical form (`canonical_route`): lowercased, no query, 
 paths it names (`route_matches`), so a pattern is covered only when every path it names is. A
 resolved rule also keeps `route_as_written` (case and trailing slash kept) for probing and display,
 never as a key. `matches_patterns` is the one matcher for anonymous-allowlist and plumbing patterns.
+The route syntax and the matcher are appscan.routes' (the scans judge routes with it), re-exported here.
 
 Pure: no I/O. `cd agent && uv run python -m src.access_rules`.
 """
@@ -22,11 +23,26 @@ from __future__ import annotations
 
 import copy
 import re
-from itertools import product
 from typing import Any, Literal, TypedDict
 
+from appscan.routes import (  # re-exported: the route syntax and its one matcher live in appscan
+    CATCH_ALL as CATCH_ALL,
+    MAX_ROUTE_CHARS as MAX_ROUTE_CHARS,
+    MAX_ROUTE_SEGMENTS as MAX_ROUTE_SEGMENTS,
+    MAX_ROUTE_WILDCARDS as MAX_ROUTE_WILDCARDS,
+    OPTIONAL as OPTIONAL,
+    PARAM as PARAM,
+    SIGNED_OUT as SIGNED_OUT,
+    _TOKENS,
+    _segs,
+    canonical_route as canonical_route,
+    matches_patterns as matches_patterns,
+    route_as_written as route_as_written,
+    route_matches as route_matches,
+    split_method as split_method,
+)
+
 from .gates.ledger_sync_checks import story_access
-from .repo_auth_settings import _BRACE_SEGMENT_RE, _PATTERN_RE
 from .repo_test_users import _cell
 from .schemas import STORY_ACCESS as STORY_ACCESS  # re-exported: the one list of story tags
 
@@ -35,16 +51,7 @@ ORIGINS = ("ui", "api")
 LEVELS = ("approved", "anon_probed", "role_probed")
 LOOSENING_KINDS = ("anonymous", "signed_in", "roles_added", "unscoped", "retired", "baseline_unknown")
 ANY_METHOD = "*"
-SIGNED_OUT = "signed_out"
-PARAM, CATCH_ALL, OPTIONAL = "{}", "{**}", "{?}"
-# A38: bound verify's pattern work against an agent-written draft (one route has at most 2^8
-# witnesses, the memoized recursions stay polynomial). Shape bounds, not operator knobs.
-MAX_ROUTE_CHARS = 512
-MAX_ROUTE_SEGMENTS = 32
-MAX_ROUTE_WILDCARDS = 8
-
-_TOKENS = (PARAM, OPTIONAL, CATCH_ALL)
-# auth_gate.classify_response's verdicts that say something about a route's guard.
+# appscan.probe.classify_response's verdicts that say something about a route's guard.
 _DECISIVE = ("protected", "anonymous_ok", "violation")
 _WITNESS = "__w__"
 # How wide each access is; an unknown access reads as the broadest after and the narrowest before.
@@ -75,65 +82,7 @@ class FoldResult(TypedDict):
     row_ids: list[int]
 
 
-# ---- canonical routes (P3) ----
-
-# The path: brace groups, Express `:name?` (right after a '/', before '/' or the end) and anything
-# but '?'/'#'. The rest is the query and fragment.
-_PATH_RE = re.compile(r"(?:\{[^}]*\}|(?<=/):[A-Za-z0-9_]+\?(?=/|$)|[^?#])*")
-_OPTIONAL_RE = re.compile(r"\{[^}*]*\?\}|:[a-z0-9_]+\?")
-_CATCH_ALL_RE = re.compile(r"\[\[?\.\.\.[^\]]+\]\]?|\{\*\*?[^}*]+\}|\{[^}:]+:path\}|<path:[^>]+>")
-_STAR_RE = re.compile(r"\*[a-z0-9_]*")
-_PARAM_RE = re.compile(r"\[[^\]]+\]|\{[^}]+\}|<[^>]+>|:.+")
-
-
-def _token(segment: str, last: bool) -> str:
-    """One route segment as a canonical token: a known token as is, an optional, catch-all, `*` (catch-all
-    only when last) or parameter pattern as its token, else the literal."""
-    if segment in _TOKENS:
-        return segment
-    if _OPTIONAL_RE.fullmatch(segment):
-        return OPTIONAL
-    if _CATCH_ALL_RE.fullmatch(segment):
-        return CATCH_ALL
-    if _STAR_RE.fullmatch(segment):
-        return CATCH_ALL if last else PARAM
-    return PARAM if _PARAM_RE.fullmatch(segment) else segment
-
-
-def _segments(path: Any) -> tuple[list[str], bool]:
-    """(segments, trailing slash): the path only, empty and dot segments resolved, Next.js route
-    groups and parallel slots dropped, case and parameter syntax as written."""
-    text = _PATH_RE.match(str(path or "")[:MAX_ROUTE_CHARS]).group(0)  # A38: cut first
-    segments: list[str] = []
-    for segment in text.split("/"):
-        if segment == "..":
-            segments = segments[:-1]
-        elif segment not in ("", "."):
-            segments.append(segment)
-    segments = [s for s in segments if not (s.startswith("@") or (s.startswith("(") and s.endswith(")")))]
-    return segments, text.endswith("/")
-
-
-def canonical_route(path: Any) -> str:
-    """The one form every route compares in (P3, spec §9): the path only, lowercased, empty and dot
-    segments resolved, Next.js route groups and parallel slots dropped, and each parameter shape a
-    token (`{}`, `{?}`, `{**}`). Idempotent within resolve_rules' caps. A '%' is never decoded."""
-    segments, _ = _segments(path)
-    return "/" + "/".join(_token(s.lower(), i == len(segments) - 1) for i, s in enumerate(segments))
-
-
-def route_as_written(path: Any) -> str:
-    """The route the plan wrote, for probing and display only, never a key (R3): canonical_route's
-    path, dot segments and dropped groups and slots, but case, parameter syntax and a trailing slash
-    kept."""
-    segments, trailing = _segments(path)
-    return "/" + "/".join(segments) + ("/" if trailing and segments else "")
-
-
-def _segs(route: Any) -> tuple[str, ...]:
-    """A route's canonical segments (empty segments dropped)."""
-    return tuple(s for s in canonical_route(route).split("/") if s)
-
+# ---- rule keys (the canonical routes, P3, are appscan.routes') ----
 
 def _method(method: Any) -> str:
     """An HTTP method upper-cased, with blank or `*` meaning any method."""
@@ -158,126 +107,6 @@ def _uniq(values: Any) -> list[Any]:
 
 
 # ---- matching (P13) ----
-
-def _normalized(segs: tuple[str, ...]) -> tuple[str, ...]:
-    """Each maximal run of tokens between literals in one order that names the same paths: k `{}`
-    then one `{**}` when the run holds any (at least k segments), else k `{}` then its `{?}` (k to
-    k+q segments). Two spellings of one path set then align the same way in both directions."""
-    out: list[str] = []
-    run: list[str] = []
-    for s in (*segs, None):  # None flushes the last run
-        if s in _TOKENS:
-            run.append(s)
-            continue
-        out += [PARAM] * run.count(PARAM) + ([CATCH_ALL] if CATCH_ALL in run else [OPTIONAL] * run.count(OPTIONAL))
-        run = []
-        if s is not None:
-            out.append(s)
-    return tuple(out)
-
-
-def _covers(rule: tuple[str, ...], path: tuple[str, ...]) -> bool:
-    """Every path `path` names (it holds no `{?}`) is one `rule` names. Both sides are normalized
-    first; the walk is memoized on (rule position, path position) (A38)."""
-    rule, path = _normalized(rule), _normalized(path)
-    memo: dict[tuple[int, int], bool] = {}
-
-    def go(i: int, j: int) -> bool:
-        """Whether the rule from position i covers the path from position j (memoized)."""
-        if (i, j) not in memo:
-            if i == len(rule):
-                hit = j == len(path)
-            elif j == len(path):
-                hit = all(s in (OPTIONAL, CATCH_ALL) for s in rule[i:])
-            else:
-                x, y = rule[i], path[j]
-                if x == CATCH_ALL:  # takes nothing, or takes y and stays
-                    hit = go(i + 1, j) or go(i, j + 1)
-                elif x == OPTIONAL:  # takes nothing, or exactly one segment
-                    hit = go(i + 1, j) or (y != CATCH_ALL and go(i + 1, j + 1))
-                elif y == CATCH_ALL:  # one segment or a literal never covers zero-or-more
-                    hit = False
-                else:
-                    hit = (x == PARAM or x == y) and go(i + 1, j + 1)
-            memo[(i, j)] = hit
-        return memo[(i, j)]
-    return go(0, 0)
-
-
-def route_matches(rule_route: Any, path: Any) -> bool:
-    """Whether `rule_route` covers `path`: a concrete path, or another route read as the set of paths
-    it names (covered only when every one is). A path-side `{?}` splits into its two cases; a path
-    with more than MAX_ROUTE_WILDCARDS of them (no capped route has) is unmatched, fail closed."""
-    rule, target = _segs(rule_route), _segs(path)
-    spots = [i for i, s in enumerate(target) if s == OPTIONAL]
-    if len(spots) > MAX_ROUTE_WILDCARDS:
-        return False
-    for picks in product((False, True), repeat=len(spots)):
-        one = dict(zip(spots, picks))  # True: that `{?}` is one segment; False: it is absent
-        if not _covers(rule, tuple(PARAM if i in one else s for i, s in enumerate(target) if one.get(i, True))):
-            return False
-    return True
-
-
-_CATCH_ALL_SEGMENT_RE = re.compile(r"/\{\*\*\}(?=/|$)")
-
-
-def _pattern_regex(pattern: str) -> re.Pattern[str] | None:
-    """An anonymous-route or plumbing pattern as a regex: `{x}` one segment, a trailing `/*` (group 1)
-    one or more; None outside repo_auth_settings' grammar, which matches nothing (fail closed)."""
-    text = str(pattern).lower()
-    if not _PATTERN_RE.fullmatch(text):
-        return None
-    head, tail = (text[:-2], "(/.+)") if text.endswith("/*") else (text, "")
-    pieces, at = [], 0
-    for found in _BRACE_SEGMENT_RE.finditer(head):
-        pieces += [re.escape(head[at:found.start()]), "[^/]+"]
-        at = found.end()
-    return re.compile("".join(pieces) + re.escape(head[at:]) + tail)
-
-
-def _pattern_forms(route: str) -> list[str]:
-    """Each form a canonical route names, as patterns see it (C9): every `{?}` absent or one segment
-    (`{}`), every `{**}` absent or present; [] past MAX_ROUTE_WILDCARDS (unmatched, fail closed)."""
-    segs = [s for s in route.split("/") if s]
-    spots = [i for i, s in enumerate(segs) if s in (OPTIONAL, CATCH_ALL)]
-    if len(spots) > MAX_ROUTE_WILDCARDS:
-        return []
-    forms = []
-    for picks in product((False, True), repeat=len(spots)):
-        keep = dict(zip(spots, picks))
-        forms.append("/" + "/".join(PARAM if s == OPTIONAL else s for i, s in enumerate(segs) if keep.get(i, True)))
-    return forms
-
-
-def _takes(regex: re.Pattern[str], form: str) -> bool:
-    """A present `{**}` (one or more segments) is taken only by a trailing `/*`, never by `{x}`."""
-    found = regex.fullmatch(form)
-    star = _CATCH_ALL_SEGMENT_RE.search(form)
-    return bool(found) and (star is None or (regex.groups > 0 and found.start(1) <= star.start()))
-
-
-def matches_patterns(route: Any, patterns: Any) -> bool:
-    """R3's one matcher for the anonymous allowlist and the auth plumbing: the route canonicalised
-    first (so `/public/../admin` is `/admin`), both sides lowercased, a regex fullmatch (never
-    fnmatch, whose `*` crosses '/'). A route with a `{?}` or `{**}` is covered only when every form is
-    (C9): `/shop/{?}` needs `/shop` and `/shop/*` (or `/shop/{x}`), `/docs/{**}` needs `/docs` and a
-    trailing `/docs/*` -- `{x}` never takes a `{**}`."""
-    text = canonical_route(route) if route else ""
-    regexes = [r for r in map(_pattern_regex, patterns or ()) if r is not None]
-    forms = _pattern_forms(text) if text else []
-    return bool(forms) and all(any(_takes(r, form) for r in regexes) for form in forms)
-
-
-def split_method(route: str) -> tuple[str, str]:
-    """'POST /api/orders' -> ('POST', '/api/orders'); a bare '/path' -> ('GET', '/path'). Lets
-    discovery declare non-GET endpoints (ASP.NET answers 405 from ROUTING for a wrong-method
-    probe, before auth ever runs -- a GET-only prober can never get a verdict on a POST API)."""
-    parts = route.split(None, 1)
-    if len(parts) == 2 and parts[0].isalpha() and parts[1].startswith("/"):
-        return parts[0].upper(), parts[1]
-    return "GET", route
-
 
 def _strictly_narrower(narrow: Any, wide: Any) -> bool:
     """`wide` covers `narrow`, and a concrete witness of `wide` that `narrow` misses proves it covers

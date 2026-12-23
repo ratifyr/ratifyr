@@ -419,7 +419,7 @@ def platform_command(command: str) -> str:
     (_PLATFORM_REFUSALS) -- naming the match, never echoing the command, which may carry a secret.
 
     Still the caller's job: curl also reads the passwd home's .curlrc whatever HOME says, so every
-    platform curl keeps `-q` as its FIRST argument (gates/prod_routes.probe_batch). A command aimed at another
+    platform curl keeps `-q` as its FIRST argument (as appscan.probe's probe_batch does). A command aimed at another
     repo prefixes `env -u GIT_DIR -u GIT_WORK_TREE`. Pure."""
     for pattern, why in _PLATFORM_REFUSALS:
         match = pattern.search(command)

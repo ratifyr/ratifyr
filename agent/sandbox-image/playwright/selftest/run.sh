@@ -25,29 +25,6 @@ run /
 python3 "$HERE/assert_report.py" agent-work/report.json "$W"
 ls test-results/.auth/ada-example-test.json test-results/.auth/nora-norole.json > /dev/null
 echo "wrapper ok"
-# Signed-in lighthouse: Ada's saved session opens the protected page, and lighthouse scores THAT page.
-IDP_ORIGIN=$(python3 -c 'import os, urllib.parse as u; p = u.urlparse(os.environ["E2E_IDP_URL"]); print(f"{p.scheme}://{p.netloc}")')
-LH_FLAGS="--output=json --only-categories=performance,accessibility --quiet"
-NODE_PATH=/usr/lib/node_modules node /opt/aidw/playwright/aidw.lighthouse.mjs \
-  test-results/.auth/ada-example-test.json "$IDP_ORIGIN" http://localhost:3100/ agent-work/lh.json $LH_FLAGS
-python3 - <<'EOF'
-import json
-r = json.load(open("agent-work/lh.json"))
-assert r["finalDisplayedUrl"].startswith("http://localhost:3100/"), r["finalDisplayedUrl"]
-assert isinstance(r["categories"]["accessibility"]["score"], (int, float)), r["categories"]["accessibility"]
-print("lighthouse signed-in ok")
-EOF
-# Negative: an empty session must be refused (exit 3) -- never a score for the sign-in page.
-echo '{"cookies":[],"origins":[]}' > agent-work/empty-state.json
-set +e
-NODE_PATH=/usr/lib/node_modules node /opt/aidw/playwright/aidw.lighthouse.mjs \
-  agent-work/empty-state.json "$IDP_ORIGIN" http://localhost:3100/ agent-work/lh2.json $LH_FLAGS > agent-work/lh2.log 2>&1
-rc=$?
-set -e
-if [ "$rc" != 3 ] || ! grep -q "signed-out:" agent-work/lh2.log || [ -f agent-work/lh2.json ]; then
-  echo "FAIL signed-out lighthouse was not refused (rc=$rc)"; cat agent-work/lh2.log; exit 1
-fi
-echo "lighthouse signed-out negative ok"
 # Same suite as an ESM repo (Vite scaffolds are "type": "module"): the wrapper's import() branch.
 # ESM resolution ignores NODE_PATH, so an ESM repo needs its own @playwright/test -- link the image's.
 mkdir -p node_modules/@playwright && ln -sfn /usr/lib/node_modules/@playwright/test node_modules/@playwright/test

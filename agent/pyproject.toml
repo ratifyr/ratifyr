@@ -104,7 +104,7 @@ patch = ["subprocess"]
 # A user-level ruff config never applies here: this table is the whole configuration.
 [tool.ruff]
 target-version = "py312"
-# Intentionally broken semgrep test fixtures, the fetched ratifyr/stacks checkout (agent/templates), local run data.
+# The fetched ratifyr/stacks checkout (agent/templates), local run data.
 extend-exclude = ["templates", "agent-work"]
 
 [tool.ruff.lint]
@@ -134,7 +134,6 @@ ignore = ["E741"]
 "src/sessions_api.py" = ["F811"]
 "src/settings_view.py" = ["F401"]
 "src/spec_ledger.py" = ["F402"]
-"src/zap_report.py" = ["F541"]
 "test_e2e_scenarios.py" = ["F401", "F541"]
 "test_requirements_delta_e2e.py" = ["F841"]
 
@@ -190,7 +189,6 @@ module = [
     "src.gates.adversarial_audit_checks",
     "src.gates.adversarial_gate",
     "src.gates.coverage_parsing",
-    "src.gates.design_static_checks",
     "src.gates.design_tokens_gate",
     "src.gates.diagram_gate",
     "src.gates.diagram_render_checks",
@@ -249,8 +247,6 @@ module = [
     "src.test_inventory",
     "src.test_results",
     "src.verify_check_store",
-    "src.zap_plan",
-    "src.zap_report",
 ]
 ignore_errors = true
 

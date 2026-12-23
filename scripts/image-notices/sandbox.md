@@ -32,24 +32,12 @@ eslint-plugin-sonarjs' LGPL-3.0) are distributed with codescan (`ghcr.io/ratifyr
 |---|---|---|---|
 | RTK (Rust Token Killer) | latest release (baked version in `/opt/aidw/tools/agent-clis.json`) | Apache-2.0 | https://github.com/rtk-ai/rtk -- licence at `/licenses/rtk/`; telemetry disabled |
 | GitHub Copilot CLI | `copilot.version` in `agent/src/sandbox/tools.lock.json` (tarball and `LICENSE.md` sha256-checked against it) | proprietary (redistribution grant, licence §2) | https://github.com/github/copilot-cli |
-| ZAP (Zed Attack Proxy) | `ZAP_VERSION` (2.17.0) with `ZAP_SHA256`; baked version in `/opt/aidw/tools/zap.json` | Apache-2.0 | https://github.com/zaproxy/zaproxy -- licence at `/licenses/zap/LICENSE`; the licences of the libraries ZAP bundles ship in `/opt/aidw/zap/license/`. Installed without the JWT, selenium, webdriverlinux, spiderAjax, client, hud, fuzz and zest add-ons (fuzz and zest bundle jbrofuzz-core, which carries code under the non-open-source JSON License) |
-| Eclipse Temurin JRE (ZAP's private runtime) | `ZAP_JRE_VERSION` (21.0.13+9) with a SHA-256 per architecture; baked version in `/opt/aidw/tools/zap.json` | GPL-2.0-only WITH Classpath-exception-2.0 | https://github.com/adoptium/temurin21-binaries (each release also publishes its source tarball, `OpenJDK21U-jdk-sources_*.tar.gz`; source tree https://github.com/adoptium/jdk21u; that exact tarball ships in the release's `ratifyr-sources` artifact) -- licence at `/licenses/zap/LICENSE-temurin-jre`; per-module notices in `/opt/aidw/zap/jre/legal/`. Unmodified, used only to run ZAP |
 
 Copilot CLI's licence §2 permits redistribution only: unmodified, "as part of an application or
 service that provides material functionality beyond the Software itself", never standalone, **with
 a copy of the licence and all notices included** (that copy is
 `/licenses/copilot-cli/LICENSE.md`), and with this application licensed independently.
 This image relies on exactly those conditions.
-
-**ZAP's bundled libraries.** ZAP itself and its zap-extensions add-ons are Apache-2.0, but ZAP's
-release bundles third-party jars under their own licences, judged one by one from each jar's own
-pom (`license-policy.json` `license_overrides`, each with its evidence). Ten are copyleft, shipped
-unmodified inside ZAP and run only in ZAP's own Java process, which the platform drives over ZAP's
-API: flying-saucer-core and flying-saucer-pdf, jfreechart and swingx-all (LGPL-2.1-or-later), xom
-(LGPL-2.1-only), jgrapht-core (LGPL-2.1-or-later OR EPL-1.0), jericho-html (EPL-1.0), javahelp
-(GPL-2.0-only WITH Classpath-exception-2.0), and javax.transaction-api and mailapi (CDDL-1.1 OR
-GPL-2.0-only WITH Classpath-exception-2.0). Their exact-version source (the Maven Central sources jar)
-ships in the release's `ratifyr-sources` artifact.
 
 ## Python analyzers
 
@@ -62,7 +50,6 @@ ships in the release's `ratifyr-sources` artifact.
 | Component | SPDX | Notes |
 |---|---|---|
 | pnpm, yarn, typescript, prettier, @angular/cli, @mermaid-js/mermaid-cli, repomix | MIT | |
-| lighthouse | Apache-2.0 | |
 | oidc-provider | MIT | pipeline-owned fake OIDC identity provider at `/opt/aidw/fakeidp` (e2e test-login only; never in a delivered app) |
 | azure-functions-core-tools | MIT | **not in the image**: installed on demand by the host, for Azure Functions repositories only, into a read-only volume the sandbox mounts — Microsoft's release archive at `func.version` in `agent/src/sandbox/tools.lock.json`, sha256-checked |
 | Claude Code CLI (`@anthropic-ai/claude-code`, `claude.version` in `agent/src/sandbox/tools.lock.json`) | "© Anthropic PBC. All rights reserved. Use is subject to Anthropic's Commercial Terms of Service." | **no redistribution grant in the package licence**, so **not in the image**: the host installs the locked version on first use from Anthropic's own distribution (npm package sha512, native binary sha256 from Anthropic's per-version manifest) into a read-only volume the sandbox mounts, under the operator's acceptance of Anthropic's terms. The Claude *Agent SDK* is not a way out: its MIT licence covers the SDK wrapper only, and it bundles this same CLI under these same terms |
@@ -72,7 +59,7 @@ ships in the release's `ratifyr-sources` artifact.
 | Component | SPDX | Notes |
 |---|---|---|
 | Playwright / playwright-core | Apache-2.0 | |
-| chromium-headless-shell (via `playwright install`) | BSD-3-Clause + bundled third-party licences | Chromium's licence and per-component credits: https://chromium.googlesource.com/chromium/src/+/refs/heads/main/LICENSE — one baked browser serves Playwright e2e, mermaid-cli and lighthouse |
+| chromium-headless-shell (via `playwright install`) | BSD-3-Clause + bundled third-party licences | Chromium's licence and per-component credits: https://chromium.googlesource.com/chromium/src/+/refs/heads/main/LICENSE — one baked browser serves Playwright e2e and mermaid-cli |
 
 ## Base image and OS packages
 

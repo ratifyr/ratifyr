@@ -1437,8 +1437,9 @@ def design_segments(state: "GraphState") -> list[HumanMessage]:
     responsive one needs only the key (a run with no DESIGN.md is still gated on layout). Pure."""
     if not _tech_stack_has_ui_framework(state) or "design" not in state:
         return []
+    from codescan import design_static_checks as dsc
+
     from . import repo_design_settings as rds
-    from .gates import design_static_checks as dsc
 
     messages: list[HumanMessage] = []
     design = state.get("design")

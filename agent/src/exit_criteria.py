@@ -522,9 +522,9 @@ def _ui_probe_items(blocking: Iterable[dict[str, Any]]) -> list[CriterionItem]:
 
 
 def responsive_criterion(ui_app: bool, ui_probe: dict[str, Any] | None, e2e: dict[str, Any] | None) -> CriterionResult:
-    """14: this lap's runtime UI probe (e2e_nodes._run_ui_probe), on UI apps. Skipped only by a run from
-    before the probe. A probe that scanned no route, or none recorded, is not measured, never a pass;
-    routes it could not scan alongside ones it did are named in the detail."""
+    """14: this lap's runtime UI probe (appscan's ui check, e2e_nodes._store_ui_probe), on UI apps.
+    Skipped only by a run from before the probe. A probe that scanned no route, or none recorded, is not
+    measured, never a pass; routes it could not scan alongside ones it did are named in the detail."""
     if not ui_app:
         return _result("14", NOT_APPLICABLE, "not a UI app")
     probe = ui_probe or {}

@@ -3,9 +3,6 @@ __pycache__
 *.pyc
 .env
 sandbox-image
-# ...except the platform semgrep rule pack: the agent installs its own copy into every scan box
-# (src/sandbox/scan_box.py), so the rule ids never depend on which scan image runs.
-!sandbox-image/semgrep/aidw-platform/*.yaml
 # A dev machine's agent/data from the SQLite releases (gitignored): it may still hold checkpoints.sqlite, which no
 # image may carry. This line goes once the owner deletes that folder.
 data

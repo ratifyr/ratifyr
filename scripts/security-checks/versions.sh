@@ -23,8 +23,6 @@ SYFT_LINUX_AMD64_SHA256="8fcb33017a0dc1058298c923c436d19dfa68ae93968e0b423248542
 BANDIT_VERSION="1.9.4"
 # renovate: datasource=pypi depName=lizard
 LIZARD_VERSION="1.26.1"
-# renovate: datasource=npm depName=jscpd
-JSCPD_VERSION="5.1.1"
 # renovate: datasource=npm depName=knip
 KNIP_VERSION="6.45.1"
 # renovate: datasource=github-releases depName=google/osv-scanner extractVersion=^v(?<version>.*)$

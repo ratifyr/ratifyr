@@ -75,7 +75,6 @@ have copilot && run copilot --version
 have gh && run gh --version
 have mise && run mise --version
 have pwsh && run pwsh -NoProfile -c exit
-[ -x /opt/aidw/zap/zap.sh ] && JAVA_HOME=/opt/aidw/zap/jre run /opt/aidw/zap/zap.sh -cmd -silent -dir /tmp/zaphome -version
 true
 EOF
 

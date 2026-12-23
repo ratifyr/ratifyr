@@ -63,7 +63,6 @@ from . import run_activity, workflow_persistence
 from .chat_model import get_chat_model_for_thread, lap_role
 from .cli_agent_exec import write_scratch_file
 from .exit_nodes import HISTORY_DIR
-from .gates import design_static_checks
 from .preflight_nodes import MANIFEST_PATH, persist_toolchain_value, read_toolchain_value
 from .prompt_loader import load_prompt_pair, render_prompt
 from .schemas import presence_values

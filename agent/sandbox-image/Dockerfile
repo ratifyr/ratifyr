@@ -34,9 +34,9 @@ ARG BASE_IMAGE=ghcr.io/ratifyr/toolchain@sha256:00000000000000000000000000000000
 FROM scratch AS repo
 
 # codescan's stdlib-only parsers the Stop hooks import as `codescan.<module>` (quick_scan.py: sast_parsers;
-# remediation_evaluate_checks.py: rules): ratifyr/images' codescan/src/codescan at the commit agent/uv.lock pins
-# for the ratifyr-codescan package, so the hooks run the code the agent runs (pipeline_layout's self-check holds
-# the two commits equal). A commit id names its content; the build fetches it from GitHub.
+# remediation_evaluate_checks.py: rules) or run (check-design-static-stop.mjs: design_static_checks):
+# ratifyr/images' codescan/src/codescan at the commit agent/uv.lock pins for the ratifyr-codescan package, so
+# the hooks run the code the agent runs (pipeline_layout's self-check holds the two commits equal). A commit id names its content; the build fetches it from GitHub.
 FROM scratch AS codescan-src
 ADD https://github.com/ratifyr/images.git#5d9d13c5376bf0f5ffc1e6077d2b83ecf9e7a071:codescan/src/codescan /
 
@@ -114,15 +114,6 @@ ENV NEXT_TELEMETRY_DISABLED=1 \
 # as manifest.json's toolchain.playwright_version, which the prompts and the ac-to-tests skill read.
 # renovate: datasource=npm depName=playwright
 ARG PLAYWRIGHT_VERSION=1.64.1
-# Lighthouse: e2e_nodes.py runs it against the booted app (performance + accessibility categories
-# only) inside e2e's live-app window -- deliberately NOT part of repo_scan (whose contract is
-# offline, no running app). Pinned like every gate tool: a score is only comparable across runs if
-# the auditor didn't move underneath it. It drives the SAME baked headless shell as everything
-# else via CHROME_PATH (no second browser download) -- compatibility verified against a rebuilt
-# image before any run trusts the numbers; if the headless shell proves insufficient, bake full
-# chromium here instead of ever fetching at session time.
-# renovate: datasource=npm depName=lighthouse
-ARG LIGHTHOUSE_VERSION=13.4.1
 # Everything below was unpinned ("neither gate reads a specific tool version, just parses
 # whatever JSON/CSV shape the latest release emits") until 2026-09-01, when the deploy pipeline's
 # security gate was tightened to block on hadolint's DL3008/13/16 (pin every apt/pip/npm install)
@@ -288,23 +279,12 @@ PY
 # keeps the baked browser revision correct.
 RUN --mount=type=cache,id=aidw-npm-build,target=/opt/aidw/cache/npm,sharing=locked set -eux; \
     npm install -g "playwright@${PLAYWRIGHT_VERSION}" \
-        "@playwright/test@${PLAYWRIGHT_VERSION}" \
-        "lighthouse@${LIGHTHOUSE_VERSION}"; \
+        "@playwright/test@${PLAYWRIGHT_VERSION}"; \
     playwright install chromium-headless-shell; \
     chmod -R a+rX /opt/playwright-browsers; \
     ln -s "$(ls /opt/playwright-browsers/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell)" \
         /usr/local/bin/aidw-headless-shell
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/local/bin/aidw-headless-shell
-# Lighthouse's chrome-launcher honors CHROME_PATH the same way Puppeteer honors the line above --
-# one baked browser serves Playwright e2e, mermaid-cli, and lighthouse.
-ENV CHROME_PATH=/usr/local/bin/aidw-headless-shell
-# Build-time guard: agent/sandbox-image/playwright/aidw.lighthouse.mjs launches Chrome through
-# lighthouse's OWN bundled chrome-launcher (`require('lighthouse/node_modules/chrome-launcher')`,
-# resolved via NODE_PATH, exactly as e2e_nodes.py's _lighthouse_command invokes it), not through a
-# top-level `chrome-launcher` dependency -- a lighthouse version bump that stops vendoring it there
-# would silently break every signed-in Lighthouse audit at RUN time instead of at build time. Fail
-# the image build instead: same specifier, same resolution base (NODE_PATH).
-RUN NODE_PATH=/usr/lib/node_modules node -e "require.resolve('lighthouse/node_modules/chrome-launcher')"
 
 # P3's diagram-validation gate (agent/src/gates/diagram_gate.py) renders Mermaid source via
 # @mermaid-js/mermaid-cli, which needs a headless Chromium (Puppeteer): it reuses the Playwright
@@ -709,13 +689,10 @@ COPY --from=src config_names.py /opt/aidw-hooks/config_names.py
 COPY hooks/check-config-declared-stop.mjs /opt/aidw-hooks/check-config-declared-stop.mjs
 COPY hooks/check-testid-locators-stop.mjs /opt/aidw-hooks/check-testid-locators-stop.mjs
 # minimal-code-to-green, remediation, e2e's fixer, targeted-fix: a hardcoded color (code.design_tokens)
-# or a phone-overflowing fixed width (code.responsive_widths) is caught in-turn. design_static_checks.py
-# is the byte-identical staged copy of agent/src/gates/design_static_checks.py (same drift guard,
-# pipeline_layout; re-run `cp ../src/gates/design_static_checks.py hooks/design_static_checks.py` from
-# agent/sandbox-image after editing the source); stdlib only. The hook shells to it with `--check-hook`,
-# and repo_scan's design-colors / responsive-widths tools run it with `--scan`.
+# or a phone-overflowing fixed width (code.responsive_widths) is caught in-turn. The hook runs codescan's
+# design_static_checks.py (copied with codescan's other leaves below, so the hook and the verify gate run one
+# module) with `--check-hook`; stdlib only.
 COPY hooks/check-design-static-stop.mjs /opt/aidw-hooks/check-design-static-stop.mjs
-COPY --from=src gates/design_static_checks.py /opt/aidw-hooks/design_static_checks.py
 # minimal-code-to-green: every data-testid of a touched screen's approved wireframe must be rendered
 # in application source (code.wireframe_testids, enforced in-turn instead of after a redraft).
 COPY hooks/check-wireframe-testids-stop.mjs /opt/aidw-hooks/check-wireframe-testids-stop.mjs
@@ -726,9 +703,10 @@ COPY hooks/check-otel-signal-stop.mjs /opt/aidw-hooks/check-otel-signal-stop.mjs
 COPY --from=src gates/otel_signal_checks.py /opt/aidw-hooks/otel_signal_checks.py
 COPY hooks/check-quick-scan-stop.mjs /opt/aidw-hooks/check-quick-scan-stop.mjs
 # codescan's bandit/eslint-security raw extraction (sast_parsers) and its platform rule ids (rules), which
-# quick_scan.py and remediation_evaluate_checks.py import as the `codescan` package beside them (the codescan-src
-# stage above; pipeline_layout checks every `codescan.<module>` a leaf imports is copied here). Stdlib only.
-COPY --from=codescan-src __init__.py sast_parsers.py rules.py /opt/aidw-hooks/codescan/
+# quick_scan.py and remediation_evaluate_checks.py import as the `codescan` package beside them, and the design
+# static checks check-design-static-stop.mjs runs as a script (the codescan-src stage above; pipeline_layout checks
+# every `codescan.<module>` a leaf imports is copied here). Stdlib only.
+COPY --from=codescan-src __init__.py sast_parsers.py rules.py design_static_checks.py /opt/aidw-hooks/codescan/
 # agent/src/gates/quick_scan.py, from the src build context. Its _demo() asserts its two command strings match
 # repo_scan's live ToolSpec.command for bandit/eslint-security and the in-turn Stop hook's copy. Needs nothing
 # beyond python3's standard library and the codescan leaves above.
@@ -852,7 +830,7 @@ RUN set -eux; \
       /opt/aidw-hooks/check-coverage-stop.mjs /opt/aidw-hooks/coverage_parsing.py \
       /opt/aidw-hooks/config_names.py /opt/aidw-hooks/check-config-declared-stop.mjs \
       /opt/aidw-hooks/check-testid-locators-stop.mjs \
-      /opt/aidw-hooks/check-design-static-stop.mjs /opt/aidw-hooks/design_static_checks.py \
+      /opt/aidw-hooks/check-design-static-stop.mjs \
       /opt/aidw-hooks/check-wireframe-testids-stop.mjs /opt/aidw-hooks/wireframe_testid_checks.py \
       /opt/aidw-hooks/check-otel-signal-stop.mjs /opt/aidw-hooks/otel_signal_checks.py \
       /opt/aidw-hooks/check-quick-scan-stop.mjs /opt/aidw-hooks/codescan/*.py /opt/aidw-hooks/quick_scan.py \
@@ -928,16 +906,15 @@ RUN set -eux; \
     ip6tables-restore --version
 
 # ── latest upstream (user directive 2026-10-05) ──────────────────────────────────────────────
-# Everything in this section tracks upstream's newest release on EVERY build: RTK, the vendored
-# third-party skill packs, and ZAP with its JRE. The Copilot CLI is the exception: pinned in
+# Everything in this section tracks upstream's newest release on EVERY build: RTK and the vendored
+# third-party skill packs. The Copilot CLI is the exception: pinned in
 # tools.lock.json (below). It sits this late on purpose:
 # AIDW_LATEST_REFRESH (any changing value -- dev.ps1 passes a timestamp, CI a run id) busts the
 # cache for these cheap tail layers only, never the toolchain layers above. With nothing pinned,
 # each step proves what it installed (checksum, version, flag contract, plugin validity) and the
-# result is recorded in /opt/aidw/tools/agent-clis.json, /opt/aidw/tools/zap.json and
+# result is recorded in /opt/aidw/tools/agent-clis.json and
 # /opt/ai-dev-workflow-plugins/vendor/resolved.txt, which is how any tenant's image traces back to
-# exact upstream versions. Break-glass pins: VENDOR_REFS="name=sha,..." for skill packs, and
-# ZAP_VERSION / ZAP_JRE_VERSION (see the ZAP step).
+# exact upstream versions. Break-glass pin: VENDOR_REFS="name=sha,..." for skill packs.
 # Neither agent CLI is started by entrypoint.sh; the per-turn exec launched from OUTSIDE the
 # container picks which CLI runs, one turn at a time.
 ARG AIDW_LATEST_REFRESH
@@ -1084,127 +1061,6 @@ RUN --mount=type=cache,id=aidw-claude-build,target=/var/cache/aidw-claude,sharin
         "$claude" plugin validate "${manifest%/.claude-plugin}"; \
     done; \
     rm -rf /tmp/claude-help.txt /root/.claude /root/.claude.json
-# ZAP (Zed Attack Proxy, Apache-2.0): the e2e DAST scanner, which the platform (vscode) runs against
-# the booted app.
-#   - ZAP: pinned (ZAP_VERSION + ZAP_SHA256; Renovate moves both together, versions policy 2026-11-16,
-#     which supersedes ruling P11's latest-per-build). The pin matters for licensing too:
-#     license-policy.json judges ZAP's bundled jars at this version, so a new ZAP must be re-judged
-#     before it ships. The SHA-256 equals ZapVersions.xml's <core> Linux hash and the GitHub release
-#     asset digest for v2.17.0 (both checked 2026-11-23).
-#   - Break-glass: --build-arg ZAP_SHA256= with ZAP_VERSION=x.y.z takes that release's GitHub asset
-#     digest (releases before 2.17.0 lack one); both empty takes ZapVersions.xml's newest <core>
-#     (never <daily>; the version must be plain x.y.z).
-#   - JRE: pinned (ZAP_JRE_VERSION, an Adoptium release name without "jdk-", plus each architecture's
-#     SHA-256 from Adoptium's published checksums), so the bytes, the version-pinned jrt-fs / openjdk
-#     exceptions in license-policy.json (with the exact Temurin -sources tarball the release publishes)
-#     and Renovate's proposal agree. Renovate moves the version; a person moves both checksums and those
-#     policy entries with it (needs-human). Break-glass: clearing the checksums takes that release's from
-#     the Adoptium API; clearing the version too takes the newest Temurin ZAP_JRE_MAJOR. The pinned path
-#     assumes an LTS major (Temurin 21 prints "-LTS" in its build string).
-#   - Each step proves the version it installed, and both land in /opt/aidw/tools/zap.json.
-#   - The JRE is ZAP's alone: never on PATH, in image.env or in a global JAVA_HOME, so a repo's own
-#     Java is never shadowed. Each exec passes JAVA_HOME=/opt/aidw/zap/jre, and the JVM flags go
-#     through JAVA_TOOL_OPTIONS (zap.sh forwards only -Xmx).
-#   - No JWT add-on. selenium and webdriverlinux (selenium writes /tmp/selenium-manager*, a path
-#     the agent can pre-create), spiderAjax, client and hud are removed. authhelper and domxss need
-#     selenium, so they no longer load (ruling P16). fuzz and zest are removed too: both bundle
-#     jbrofuzz-core, which carries code under the JSON License ("shall be used for Good, not Evil"),
-#     not an open-source license; zest needs selenium anyway, nothing the platform runs uses fuzz,
-#     and websocket uses it only for an optional extension.
-#   - ZAP ships no LGPL-2.1, EPL-1.0, CDDL-1.1 or Classpath-exception text although bundled jars are
-#     under them (license-policy.json's ZAP exceptions); those come from SPDX license-list-data at
-#     a pinned commit, each SHA-256 checked, into /licenses/zap/.
-#   - Root-owned with no group/other write, so the agent can never swap the scanner (R13). Ownership
-#     and modes are final in this RUN: the later recursive /opt/aidw chown and the re-assert block
-#     skip this tree, so no later layer copies ~370 MB of ZAP up again.
-#   - Fetches are https-only (redirects included) with TLS 1.2+. Every checksum must be 64 lowercase
-#     hex characters before `sha256sum -c --strict` sees it: without --strict, a malformed line is
-#     skipped and the check still passes on the other one.
-# renovate: datasource=github-releases depName=zaproxy/zaproxy extractVersion=^v(?<version>.+)$
-ARG ZAP_VERSION=2.17.0
-ARG ZAP_SHA256=efe799aaa3627db683b43f00c9c210aea0b75c00cc8f0a0f0434d12bb3ddde5a
-ARG ZAP_JRE_MAJOR=21
-# renovate: datasource=java-version depName=java-jre
-ARG ZAP_JRE_VERSION=21.0.13+9
-ARG ZAP_JRE_SHA256_AMD64=a535a1df9c6284d9618872984e026ae0352d1f7e9e0605425c0e6114f47351dd
-ARG ZAP_JRE_SHA256_ARM64=b1734db7ade49c3f6acc6ae06233b8c2dd90e3e2f00f67000ae1c972aaa64d8c
-ARG SPDX_LICENSE_DATA_SHA=ab9b0904b43db6f4b67431efd8821feb821f1c8b
-RUN set -eux; \
-    fetch() { curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 -fsSL "$@"; }; \
-    sha256_or_die() { echo "$2" | grep -qxE '[0-9a-f]{64}' || { echo "the $1 checksum is not a SHA-256: '$2'" >&2; exit 1; }; }; \
-    case "$(dpkg --print-architecture)" in \
-        amd64) jre_arch=x64; jre_pin_sha="${ZAP_JRE_SHA256_AMD64:-}" ;; \
-        arm64) jre_arch=aarch64; jre_pin_sha="${ZAP_JRE_SHA256_ARM64:-}" ;; \
-        *) echo "unsupported architecture" >&2; exit 1 ;; \
-    esac; \
-    dl="$(mktemp -d)"; \
-    # Each resolver writes "version url sha256" to a file, so a failing resolver fails the RUN.
-    if [ -n "${ZAP_SHA256:-}" ]; then \
-        [ -n "${ZAP_VERSION:-}" ] || { echo "ZAP_SHA256 needs ZAP_VERSION" >&2; exit 1; }; \
-        echo "$ZAP_VERSION https://github.com/zaproxy/zaproxy/releases/download/v${ZAP_VERSION}/ZAP_${ZAP_VERSION}_Linux.tar.gz $ZAP_SHA256" > "$dl/zap.meta"; \
-    elif [ -z "${ZAP_VERSION:-}" ]; then \
-        fetch https://raw.githubusercontent.com/zaproxy/zap-admin/master/ZapVersions.xml -o "$dl/index.xml"; \
-        python3 -I -c 'import sys, xml.etree.ElementTree as E; c = E.parse(sys.argv[1]).getroot().find("core"); assert c is not None, "ZapVersions.xml has no <core>"; v, u, h = (c.findtext(p) for p in ("version", "linux/url", "linux/hash")); assert v and u and h, f"ZapVersions.xml <core> lacks a version, Linux url or Linux hash: {v!r} {u!r} {h!r}"; assert h.startswith("SHA-256:"), f"ZapVersions.xml Linux hash is not SHA-256: {h!r}"; print(v, u, h.removeprefix("SHA-256:"))' "$dl/index.xml" > "$dl/zap.meta"; \
-    else \
-        fetch "https://api.github.com/repos/zaproxy/zaproxy/releases/tags/v${ZAP_VERSION}" \
-            | python3 -I -c 'import json, sys; url = f"https://github.com/zaproxy/zaproxy/releases/download/v{sys.argv[1]}/ZAP_{sys.argv[1]}_Linux.tar.gz"; print(sys.argv[1], url, next(a["digest"] for a in json.load(sys.stdin)["assets"] if a["browser_download_url"] == url).removeprefix("sha256:"))' "$ZAP_VERSION" > "$dl/zap.meta"; \
-    fi; \
-    read -r zap_version zap_url zap_sha < "$dl/zap.meta"; \
-    sha256_or_die ZAP "$zap_sha"; \
-    echo "$zap_version" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+' || { echo "ZAP version '$zap_version' is not a stable x.y.z" >&2; exit 1; }; \
-    if [ -n "${ZAP_JRE_VERSION:-}" ] && [ -n "$jre_pin_sha" ]; then \
-        jre_file="OpenJDK${ZAP_JRE_MAJOR}U-jre_${jre_arch}_linux_hotspot_$(printf %s "$ZAP_JRE_VERSION" | tr + _).tar.gz"; \
-        echo "${ZAP_JRE_VERSION}-LTS https://github.com/adoptium/temurin${ZAP_JRE_MAJOR}-binaries/releases/download/jdk-$(printf %s "$ZAP_JRE_VERSION" | sed 's/+/%2B/')/${jre_file} ${jre_pin_sha}" > "$dl/jre.meta"; \
-    else \
-    if [ -z "${ZAP_JRE_VERSION:-}" ]; then \
-        jre_api="https://api.adoptium.net/v3/assets/latest/${ZAP_JRE_MAJOR}/hotspot?architecture=${jre_arch}&image_type=jre&os=linux&vendor=eclipse"; \
-    else \
-        jre_api="https://api.adoptium.net/v3/assets/release_name/eclipse/jdk-${ZAP_JRE_VERSION}?architecture=${jre_arch}&image_type=jre&os=linux&jvm_impl=hotspot&heap_size=normal&project=jdk"; \
-    fi; \
-    fetch "$jre_api" \
-        | python3 -I -c 'import json, sys; d = json.load(sys.stdin); rows = [(d["version_data"], b) for b in d["binaries"]] if isinstance(d, dict) else [(r["version"], r["binary"]) for r in d]; rows = [(v, b) for v, b in rows if (b["image_type"], b["os"], b["architecture"], b["jvm_impl"], b["heap_size"]) == ("jre", "linux", sys.argv[1], "hotspot", "normal")]; assert len(rows) == 1, rows; print(rows[0][0]["openjdk_version"], rows[0][1]["package"]["link"], rows[0][1]["package"]["checksum"])' "$jre_arch" > "$dl/jre.meta"; \
-    fi; \
-    read -r jre_version jre_url jre_sha < "$dl/jre.meta"; \
-    sha256_or_die JRE "$jre_sha"; \
-    fetch "$zap_url" -o "$dl/zap.tar.gz"; \
-    fetch "$jre_url" -o "$dl/jre.tar.gz"; \
-    printf '%s  %s\n' "$zap_sha" "$dl/zap.tar.gz" "$jre_sha" "$dl/jre.tar.gz" | sha256sum -c --strict -; \
-    mkdir -p /opt/aidw/zap/jre; \
-    tar --no-same-owner -xzf "$dl/zap.tar.gz" -C /opt/aidw/zap --strip-components=1; \
-    tar --no-same-owner -xzf "$dl/jre.tar.gz" -C /opt/aidw/zap/jre --strip-components=1; \
-    plugins_before="$(du -sb /opt/aidw/zap/plugin | cut -f1)"; \
-    rm -f /opt/aidw/zap/plugin/jwt-*.zap /opt/aidw/zap/plugin/selenium-*.zap /opt/aidw/zap/plugin/webdriverlinux-*.zap \
-        /opt/aidw/zap/plugin/spiderAjax-*.zap /opt/aidw/zap/plugin/client-*.zap /opt/aidw/zap/plugin/hud-*.zap \
-        /opt/aidw/zap/plugin/fuzz-*.zap /opt/aidw/zap/plugin/zest-*.zap; \
-    ! ls /opt/aidw/zap/plugin | grep -qE '^(fuzz|zest)-' || { echo "fuzz/zest add-ons still present" >&2; exit 1; }; \
-    echo "add-on pruning saved $(( plugins_before - $(du -sb /opt/aidw/zap/plugin | cut -f1) )) bytes"; \
-    HOME="$dl" JAVA_HOME=/opt/aidw/zap/jre JAVA_TOOL_OPTIONS="-XX:-UsePerfData -Djava.io.tmpdir=$dl -Duser.home=$dl" \
-        /opt/aidw/zap/zap.sh -cmd -silent -dir "$dl/home" -version > "$dl/zap-version.txt" 2>&1; \
-    grep -qx "$zap_version" "$dl/zap-version.txt" \
-        || { cat "$dl/zap-version.txt"; echo "zap.sh -version is not $zap_version" >&2; exit 1; }; \
-    /opt/aidw/zap/jre/bin/java -XX:-UsePerfData -version 2>&1 | grep -qF "(build ${jre_version})" \
-        || { echo "the JRE is not $jre_version" >&2; exit 1; }; \
-    mkdir -p /licenses/zap; \
-    cp /opt/aidw/zap/license/ApacheLicense-2.0.txt /licenses/zap/LICENSE; \
-    cp /opt/aidw/zap/jre/legal/java.base/LICENSE /licenses/zap/LICENSE-temurin-jre; \
-    # Non-empty, and the licence each one should be.
-    grep -q 'Apache License' /licenses/zap/LICENSE; \
-    grep -q 'CLASSPATH' /licenses/zap/LICENSE-temurin-jre; \
-    for t in LGPL-2.1-only:5749785c8bdefafcb5d798270ed0a967036fe2ca63dcedade1627565dfef81d2 \
-             EPL-1.0:f3d8dc494be2e7ea9cd31ac2fb902e35dce7ff8181b9b30d05861b47c339cb25 \
-             CDDL-1.1:b5bbb5ac38b5cb76862a7f410ca567e4b32d7c22f22622ebff10ba434827bb78 \
-             Classpath-exception-2.0:f36ecd7d28dc3c49854d3908a3824696972aed34f5ffe426174f35fb03c5f194; do \
-        id="${t%%:*}"; \
-        fetch "https://raw.githubusercontent.com/spdx/license-list-data/${SPDX_LICENSE_DATA_SHA}/text/${id}.txt" -o "/licenses/zap/${id}.txt"; \
-        printf '%s  %s\n' "${t#*:}" "/licenses/zap/${id}.txt" | sha256sum -c --strict -; \
-    done; \
-    python3 -I -c 'import json, sys; a = sys.argv[1:]; open("/opt/aidw/tools/zap.json", "w").write(json.dumps({"zap": {"version": a[0], "url": a[1], "sha256": a[2]}, "jre": {"version": a[3], "url": a[4], "sha256": a[5]}}, indent=2) + "\n")' \
-        "$zap_version" "$zap_url" "$zap_sha" "$jre_version" "$jre_url" "$jre_sha"; \
-    chmod 0644 /opt/aidw/tools/zap.json; \
-    chown -R root:root /opt/aidw/zap /licenses/zap; \
-    chmod -R a+rX,go-w /opt/aidw/zap /licenses/zap; \
-    rm -rf "$dl"; \
-    cat /opt/aidw/tools/zap.json
 
 RUN chmod +x /usr/local/bin/ai-dev-workflow-entrypoint.sh /usr/local/bin/ai-dev-workflow-bootstrap.sh && \
     # /workspace is vscode 0755 (R4): the agent can work inside the tree but can never rename the
@@ -1212,9 +1068,7 @@ RUN chmod +x /usr/local/bin/ai-dev-workflow-entrypoint.sh /usr/local/bin/ai-dev-
     mkdir -p /workspace && chown vscode:vscode /workspace && chmod 0755 /workspace && \
     # Everything else under /opt/aidw is root's (R4), not vscode's: the test toolchain, the fake
     # IdP, the hooks' own files. Nothing at run time writes there.
-    # /opt/aidw/zap is skipped: the ZAP step made it root-owned already, and a recursive chown
-    # here would copy the whole tree up into this layer.
-    find /opt/aidw -path /opt/aidw/zap -prune -o -exec chown -h root:root {} + && \
+    find /opt/aidw -exec chown -h root:root {} + && \
     # The only agent-owned paths under /opt/aidw (R4): the toolchains a repo declares
     # (bootstrap.sh installs them, as agent, into tools/mise, tools/python and tools/dotnet) and
     # the package caches. tools/ itself goes back to root so nothing new can appear beside them.
@@ -1299,8 +1153,7 @@ RUN node -e ' \
 COPY playwright/ /opt/aidw/playwright/
 RUN chown -R root:root /opt/aidw/playwright \
     && chmod 0755 /opt/aidw/playwright \
-    && chmod 0644 /opt/aidw/playwright/aidw.config.mts /opt/aidw/playwright/aidw.global-setup.ts \
-        /opt/aidw/playwright/aidw.lighthouse.mjs /opt/aidw/playwright/aidw.ui-probe.mjs
+    && chmod 0644 /opt/aidw/playwright/aidw.config.mts /opt/aidw/playwright/aidw.global-setup.ts
 # ── Auth Phase 3a: the agent launcher, the tree writer, and the layout they rely on ─────────────
 #   - /opt/aidw/bin/run-as-agent: the only sudoers entry (sudoers.d/aidw); see the script's header.
 #   - /opt/aidw/bin/tree-write: the platform's race-free write into the agent-shared tree (R5).
@@ -1330,14 +1183,9 @@ RUN set -eux; \
 # (fakeidp, playwright, bin). It used to be world-writable with the sticky bit,
 # which still let the sandbox user create brand-new entries (a node_modules for NODE_PATH to find
 # before the real global one, guarded by a pre-made root-owned dir until now). fakeidp is
-# re-asserted root, with no group/other write. zap is only checked, never
-# re-chowned: its RUN made it final, and a recursive chown/chmod here would copy the whole tree
-# up into this layer. The check fails the build on any entry not root:root, any group/other-writable
-# non-symlink, any unreadable file or any untraversable directory.
+# re-asserted root, with no group/other write.
 RUN chown root:root /opt/aidw && chmod 0755 /opt/aidw \
-    && chown -R root:root /opt/aidw/fakeidp && chmod -R go-w /opt/aidw/fakeidp \
-    && test -d /opt/aidw/zap \
-    && test -z "$(find /opt/aidw/zap \( ! -user root -o ! -group root -o \( ! -type l \( -perm /022 -o ! -perm -444 \) \) -o \( -type d ! -perm -111 \) \) -print -quit)"
+    && chown -R root:root /opt/aidw/fakeidp && chmod -R go-w /opt/aidw/fakeidp
 
 # Setuid/setgid stripped from every file except sudo (design D12). The container keeps SETUID/
 # SETGID among its few capabilities because the platform switches to the agent user through sudo,

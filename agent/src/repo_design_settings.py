@@ -23,10 +23,10 @@ from urllib.parse import parse_qsl, urlsplit
 
 import defusedxml.ElementTree as ET  # a repo's SVG logo is untrusted input
 import yaml
+from codescan.design_static_checks import NAMED_COLORS
 
 from . import org_settings
 from .db import dialect, pool
-from .gates.design_static_checks import NAMED_COLORS
 
 # The DESIGN.md format spec's frontmatter is a leading `---\n...\n---` YAML block (impeccable's
 # reference/document.md:9-40). DOTALL so the block's own newlines match; anchored to the very start
@@ -42,7 +42,7 @@ def extract_color_tokens(design_md: str | None) -> dict[str, str] | None:
     seed-mode DESIGN.md placeholder (impeccable's document.md:350-383) that hasn't captured real
     tokens yet -- distinct from an empty dict, which would mean "frontmatter present, explicitly no
     colors". The settings API's tokens_detected hint warns about None at save time: nothing to enforce
-    yet, which design_static_checks.run_check_hook honors by leaving color literals unjudged.
+    yet, which codescan's design_static_checks.run_check_hook honors by leaving color literals unjudged.
     """
     if not design_md:
         return None
@@ -110,8 +110,8 @@ async def get_effective_design_md(owner: str, repo: str) -> EffectiveDesignMd:
 DESIGN_MD_MAX_CHARS = 200_000
 DESIGN_ASSET_MAX_BYTES = 5_000_000
 
-# CSS named colors: the static design check's set (gates/design_static_checks.py, which imports nothing
-# project-local) plus the two keywords a token may name but a hard-coded literal never flags.
+# CSS named colors: the static design check's set (codescan's design_static_checks, which imports only
+# the standard library) plus the two keywords a token may name but a hard-coded literal never flags.
 _NAMED_COLORS = NAMED_COLORS | {"transparent", "currentcolor"}
 _HEX_COLOR_RE = re.compile(r"#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})")
 _FUNC_COLOR_RE = re.compile(r"(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\((.*)\)", re.DOTALL)
@@ -579,7 +579,7 @@ def _svg_attr_problem(name: str, value: str) -> str | None:
 
 
 def svg_path_data(svg: str) -> str | None:
-    """A logo svg's path data as aidw.ui-probe.mjs matches it against an inline svg: the `d` of every
+    """A logo svg's path data as appscan's ui-probe.mjs matches it against an inline svg: the `d` of every
     <path> in document order, joined with a space. None for a file validate_svg refuses (the tree's
     copy is the agent's to replace) or one with no path. Pure."""
     if validate_svg(svg.encode("utf-8")) is not None:
@@ -606,7 +606,7 @@ def _probe_tokens(doc: DesignDoc) -> dict[str, str]:
 
 
 def probe_design(doc: DesignDoc, assets: dict) -> dict:
-    """aidw.ui-probe.mjs' `design` input from a parsed DESIGN.md and its materialized assets (a key
+    """appscan's ui-probe.mjs `design` input from a parsed DESIGN.md and its materialized assets (a key
     recorded as {"skipped": reason} is left out), its logo's svgPathData still None: that file is in
     the sandbox. `families` holds every name of every typography stack, `leadFamilies` each stack's
     first, both unquoted. `undeliveredFamilies`: a family with font assets and no file among them, so

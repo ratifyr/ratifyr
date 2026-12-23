@@ -38,7 +38,6 @@
         "agent/src/e2e_nodes.py",
         "agent/src/fixer_guard.py",
         "agent/src/gates/ac_coverage_gate.py",
-        "agent/src/gates/design_static_checks.py",
         "agent/src/gates/design_tokens_gate.py",
         "agent/src/gates/diagram_render_checks.py",
         "agent/src/git_ops.py",
@@ -74,7 +73,6 @@
         "agent/src/e2e_nodes.py",
         "agent/src/fixer_guard.py",
         "agent/src/gates/ac_coverage_gate.py",
-        "agent/src/gates/design_static_checks.py",
         "agent/src/gates/design_tokens_gate.py",
         "agent/src/gates/diagram_render_checks.py",
         "agent/src/git_ops.py",
@@ -107,7 +105,6 @@
       "paths": [
         "agent/src/code_health.py",
         "agent/src/fixer_guard.py",
-        "agent/src/gates/design_static_checks.py",
         "agent/src/gates/design_tokens_gate.py",
         "agent/src/git_ops.py",
         "agent/src/report_gate_nodes.py",
@@ -150,10 +147,9 @@
       "tool": "bandit",
       "rule_id": "B104",
       "paths": [
-        "agent/main.py",
-        "agent/src/gates/auth_gate.py"
+        "agent/main.py"
       ],
-      "reason": "0.0.0.0 is the agent's listen address inside its own container (published only to the frontend), plus a loopback-host list in the auth gate; neither exposes a host interface."
+      "reason": "0.0.0.0 is the agent's listen address inside its own container (published only to the frontend); it exposes no host interface."
     },
     {
       "tool": "bandit",
@@ -309,17 +305,8 @@
     },
     {
       "tool": "eslint-security",
-      "rule_id": "sonarjs/no-hardcoded-secrets",
-      "paths": [
-        "agent/sandbox-image/playwright/aidw.ui-probe.test.mjs"
-      ],
-      "reason": "A test fixture string of CSS custom properties (colour tokens), not a credential."
-    },
-    {
-      "tool": "eslint-security",
       "rule_id": "sonarjs/no-clear-text-protocols",
       "paths": [
-        "agent/sandbox-image/playwright/aidw.ui-probe.test.mjs",
         "src/lib/auth-url.test.ts"
       ],
       "reason": "new URL(path, 'http://x') only supplies a base to parse a relative request path in a test; no request is made."
