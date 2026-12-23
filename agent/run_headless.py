@@ -741,14 +741,16 @@ async def _ready_sandbox(
         await app_config.prepare_app_env(provider, thread_id, owner=args.owner, repo=args.repo, platform=None)
     except Exception:  # noqa: BLE001 -- see comment
         logger.warning("could not write the app env files for thread %s", thread_id, exc_info=True)
-    # The turns that follow run on the operator's own plan: cli.env, which run-as-agent reads on every
-    # turn, as sessions_api._hand_claude_token writes it. Not best-effort: without it no turn has a
-    # credential. The token rides on stdin, never in a command line.
+    # The turns that follow run on the operator's own plan (--my-claude-token) or the org key: cli.env,
+    # which run-as-agent reads on every turn, rewritten every time as sessions_api._hand_claude_token
+    # does -- a reattached sandbox (--thread) may still hold an earlier person's token. Not best-effort:
+    # a failed write ends the run. The token rides on stdin, never in a command line.
     if claude_token:
         redaction.register_secrets(thread_id, claude_token)
-        await sandbox_env.write_env_file(
-            provider, thread_id, {}, {"CLAUDE_CODE_OAUTH_TOKEN": claude_token}, path=sandbox_env.CLI_ENV_PATH,
-        )
+    await sandbox_env.write_env_file(
+        provider, thread_id, {}, {"CLAUDE_CODE_OAUTH_TOKEN": claude_token} if claude_token else None,
+        path=sandbox_env.CLI_ENV_PATH,
+    )
     if reopen_meta:
         registry.set_meta(thread_id, **reopen_meta)
 
@@ -1119,10 +1121,11 @@ def _demo() -> None:
 
     with patch.object(seats, "record_token_user", AsyncMock()), patch.object(app_config, "prepare_app_env", AsyncMock()):
         asyncio.run(_ready_sandbox(_Rec(), "t-sub", SandboxSession("t-sub", "localhost", 0, ""), "gh-tok", args, {}))
-        assert not sent, "no cli.env write without the switch"
         asyncio.run(_ready_sandbox(_Rec(), "t-sub", SandboxSession("t-sub", "localhost", 0, ""), "gh-tok", args, {}, sub))
-    ((command, stdin),) = sent
-    assert command == sandbox_env._env_write_command(sandbox_env.CLI_ENV_PATH) and sub not in command, command
+    ((cleared, no_token), (command, stdin)) = sent
+    cli_write = sandbox_env._env_write_command(sandbox_env.CLI_ENV_PATH)
+    assert cleared == cli_write and no_token == b"", "without the switch cli.env is emptied: no earlier token survives a reattach"
+    assert command == cli_write and sub not in command, command
     assert stdin == f"CLAUDE_CODE_OAUTH_TOKEN={sub}\0".encode(), "the token rides on stdin"
     assert sub in redaction.secrets_for("t-sub"), "masked in every sink"
     registry.pop("t-sub")
