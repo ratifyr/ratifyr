@@ -63,12 +63,18 @@ log_check() {
 }
 
 # start <name> <workspace volume> <net-wait seconds>: a sandbox the way the provider makes one --
-# the clone env, the CLI credentials and a git token in the container env, the workspace volume,
-# the RAM-only env-file dir (local_docker's _APP_ENV_TMPFS; vscode is uid 1655 in the image).
+# local_docker's capability set and seccomp profile (SANDBOX_CAPABILITIES, SECCOMP_PROFILE: its
+# self-check holds this line to them; without them root keeps CAP_DAC_OVERRIDE here and a launcher
+# that cannot read vscode's files in a real sandbox passes), the clone env, the CLI credentials and
+# a git token in the container env, the workspace volume, the RAM-only env-file dir (local_docker's
+# _APP_ENV_TMPFS; vscode is uid 1655 in the image).
 # Before it boots, a canary goes into vscode's secrets dir: /home/vscode/aidw/alternates, the very
 # name a rebuild acting through a planted objects/info symlink would delete.
+SECCOMP=$(dirname "$0")/../../src/sandbox/seccomp.json
 start() {
   docker create --name "$1" -v "$2:/workspace" -v "$P-origin:/origin:ro" \
+    --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add AUDIT_WRITE \
+    --security-opt "seccomp=$SECCOMP" \
     --tmpfs /home/vscode/aidw-env:uid=1655,gid=1655,mode=0700 \
     -e REPO_CLONE_URL=file:///origin/r.git -e REPO_BRANCH=main -e WORK_BRANCH=aidw/t1 \
     -e GIT_USER_TOKEN=fake-git-token -e GH_TOKEN=fake-gh-token -e GITHUB_TOKEN=fake-github-token \

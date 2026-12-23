@@ -50,19 +50,34 @@ case $mode in run|verify|app|cli) ;; *) die "unknown mode (expected run, verify,
 
 child_env=()
 
-# $1 = file, $2 = the user who must own it. The file is opened FIRST and the open descriptor is
-# what gets checked, so a path swapped after the check can't redirect the read -- and a symlink
-# planted at the path to some root-only file is refused (wrong owner), not read as root.
+# $1 = file, $2 = the user who must own it, $3 = "optional" when an absent file is a valid state.
+# The file is opened AS its owner: the sandbox drops CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH, so
+# this root cannot see into vscode's 0700 home at all (a root `-e` once reported every env file
+# absent, and launches went ahead without them). The open descriptor is what gets checked, so a
+# path swapped after the check can't redirect the read, and a symlink planted at the path to a file
+# its owner can't read fails the open, or is refused (wrong owner), and is never read as root.
 read_env_file() {
-  local rec=
-  exec 3<"$1" || die "cannot open $1"
-  [[ $(stat -L -c '%U %F' /dev/fd/3) == "$2 regular"* ]] || die "$1 is not a regular file owned by $2"
+  local rec= status=0 opener=() reader
+  [[ $2 == root ]] || opener=(setpriv --reuid="$2" --regid="$2" --clear-groups --)
+  exec 3< <("${opener[@]}" /bin/bash -c '
+    [[ -e $1 || $3 != optional ]] || exit 0
+    exec 4<"$1" || exit 4
+    [[ $(stat -L -c "%U %F" /dev/fd/4) == "$2 regular"* ]] || exit 5
+    exec cat <&4' run-as-agent-read "$1" "$2" "${3-}")
+  reader=$!
   while IFS= read -r -d '' rec <&3; do
     [[ $rec =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || die "malformed record in $1"
     child_env+=("$rec")
   done
-  [[ -z $rec ]] || die "unterminated last record in $1"
   exec 3<&-
+  wait "$reader" || status=$?
+  case $status in
+    0) ;;
+    4) die "cannot open $1" ;;
+    5) die "$1 is not a regular file owned by $2" ;;
+    *) die "cannot read $1 (status $status)" ;;
+  esac
+  [[ -z $rec ]] || die "unterminated last record in $1"
 }
 
 read_env_file /etc/aidw/image.env root
@@ -72,8 +87,8 @@ case $mode in
   run) env_file=/home/vscode/aidw-env/config.env ;;
   *) env_file= ;;
 esac
-if [[ -n $env_file && -e $env_file ]]; then
-  read_env_file "$env_file" vscode
+if [[ -n $env_file ]]; then
+  read_env_file "$env_file" vscode optional
 fi
 
 while IFS= read -r name; do
@@ -98,14 +113,12 @@ case $mode in
     # it may hold (nothing person-set steers the CLI); with it, the container's API key stays out,
     # since the CLI prefers an API key when it sees both. Empty or absent: the API key applies.
     personal=
-    if [[ -e /home/vscode/aidw-env/cli.env ]]; then
-      before=${#child_env[@]}
-      read_env_file /home/vscode/aidw-env/cli.env vscode
-      for rec in "${child_env[@]:before}"; do
-        [[ $rec == CLAUDE_CODE_OAUTH_TOKEN=?* ]] || die "cli.env may hold only a non-empty CLAUDE_CODE_OAUTH_TOKEN"
-        personal=1
-      done
-    fi
+    before=${#child_env[@]}
+    read_env_file /home/vscode/aidw-env/cli.env vscode optional
+    for rec in "${child_env[@]:before}"; do
+      [[ $rec == CLAUDE_CODE_OAUTH_TOKEN=?* ]] || die "cli.env may hold only a non-empty CLAUDE_CODE_OAUTH_TOKEN"
+      personal=1
+    done
     for name in COPILOT_GITHUB_TOKEN ANTHROPIC_API_KEY; do
       if [[ $name == ANTHROPIC_API_KEY && -n $personal ]]; then continue; fi
       if [[ -v $name ]]; then child_env+=("$name=${!name}"); fi

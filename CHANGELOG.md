@@ -35,6 +35,12 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Fixed
 
+- A repository's config values and a person's own Claude subscription token reach the sandbox again.
+  The agent launcher runs as root without the capabilities to look inside the platform user's private
+  home, so it treated `app.env`, `config.env` and `cli.env` as absent: apps booted and tests ran
+  without the repository's values, and a session on a personal token failed with "Not logged in"
+  (or quietly used the organization's key). The launcher now opens these files as their owner. Needs
+  the sandbox image built from this release.
 - People who are not admins can start sessions again: the settings banner read the admin-only
   organization settings, so it always reported "no usable coding-agent credential" to everyone else
   and kept the New Ticket form disabled.
