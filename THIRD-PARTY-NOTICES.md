@@ -725,7 +725,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | hast-util-whitespace | 3.0.0 | MIT |
 | hastscript | 9.0.1 | MIT |
 | help-me | 5.0.0 | MIT |
-| hono | 4.13.19 | MIT |
+| hono | 4.13.28 | MIT |
 | html-url-attributes | 3.0.1 | MIT |
 | html-void-elements | 3.0.0 | MIT |
 | http-errors | 2.0.1 | MIT |

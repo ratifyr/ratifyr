@@ -73,6 +73,8 @@ DEFAULT_SCAN_IMAGE = "ghcr.io/ratifyr/codescan@sha256:206ce468b5f7188a0ea6add365
 # .github/appscan.digest, built from the same images commit as the codescan image (ci.yml's codescan-pin check).
 DEFAULT_APP_SCAN_IMAGE = "ghcr.io/ratifyr/appscan@sha256:fda7bc65842fa42e857c9b23c9dc1de2faf4b7eaf108fdc201cc22d06837c8af"
 APP_SCAN_LABEL = "org.ratifyr.app-scan"
+# A scanner container's own fresh /tmp, private to it (its root is read-only): the box's and an app scan's.
+PRIVATE_TMP = ("--tmpfs", "/tmp")
 LABEL = "org.ratifyr.scan-box"
 VOLUME_PREFIX = "aidw-scansrc-"
 MOUNT = "/scan"
@@ -252,7 +254,7 @@ async def _start(image: str, pull: str, tag: str, volume: str | None, lifetime_s
         mounts = ["-v", f"{volume}:{MOUNT}:ro", "--tmpfs", f"{TREE}/agent-work:uid={_SCAN_UID},gid={_SCAN_UID},mode=0700"]
     out = await _docker(
         "run", "-d", "--rm", "--name", f"aidw-scanbox-{tag}", "--label", LABEL, "--pull", pull, *_ISOLATION,
-        "--read-only", "--user", _SCAN_UID, "-e", "HOME=/tmp", "--tmpfs", "/tmp", *mounts,
+        "--read-only", "--user", _SCAN_UID, "-e", "HOME=/tmp", *PRIVATE_TMP, *mounts,
         *await scan_data.mount_args(image), "--entrypoint", "/bin/sleep", image, str(lifetime_seconds),
         what="starting the scan box", long=True,
     )

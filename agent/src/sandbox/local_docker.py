@@ -471,12 +471,12 @@ def _app_scan_args(name: str, session_id: str, container_id: str, pull: str, ima
     with the session (terminate finds it by that), in the sandbox's network namespace and nothing else of it,
     no capabilities and no privilege gain, a read-only root with a fresh /tmp, the resource settings (read
     live) and appscan's own user; the input document comes on stdin (`-i`), never in argv."""
-    from .scan_box import APP_SCAN_LABEL  # scan_box imports this module
+    from .scan_box import APP_SCAN_LABEL, PRIVATE_TMP  # scan_box imports this module
 
     return [
         "run", "--rm", "-i", "--name", name, "--label", f"{APP_SCAN_LABEL}={session_id}",
         "--network", f"container:{container_id}", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--read-only", "--tmpfs", "/tmp", "--memory", f"{workflow_config.APP_SCAN_MEMORY_MB}m",
+        "--read-only", *PRIVATE_TMP, "--memory", f"{workflow_config.APP_SCAN_MEMORY_MB}m",
         "--cpus", str(workflow_config.APP_SCAN_CPUS), "--pids-limit", str(workflow_config.APP_SCAN_PIDS_LIMIT),
         "--shm-size", "1g", "--user", _APP_SCAN_UID, "--pull", pull, image, "scan", "--input", "-", "--progress",
     ]
@@ -1514,7 +1514,7 @@ def _demo_app_scan(module: Any, patch: Any) -> None:
     """Self-check of run_app_scan (4D): the docker run argv (every isolation flag, the settings read live, no
     credential) and its stdin; appscan's exits with and without a result; the pull retry; the container
     removed after every attempt."""
-    from .scan_box import APP_SCAN_LABEL, DEFAULT_APP_SCAN_IMAGE
+    from .scan_box import APP_SCAN_LABEL, DEFAULT_APP_SCAN_IMAGE, PRIVATE_TMP
 
     scan, doc, calls = _demo_app_scan_harness(module, patch)
     result = {"schema_version": 1, "summary": {"gating": True, "degraded": []}}
@@ -1528,7 +1528,7 @@ def _demo_app_scan(module: Any, patch: Any) -> None:
     assert name.startswith("aidw-appscan-") and len(name) == len("aidw-appscan-") + 12, name
     assert argv == (
         "run", "--rm", "-i", "--name", name, "--label", f"{APP_SCAN_LABEL}=t", "--network", "container:cid",
-        "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", *PRIVATE_TMP,
         "--memory", "3072m", "--cpus", "3", "--pids-limit", "999", "--shm-size", "1g", "--user", "10001",
         "--pull", "missing", DEFAULT_APP_SCAN_IMAGE, "scan", "--input", "-", "--progress",
     ), argv

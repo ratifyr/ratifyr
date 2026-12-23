@@ -2727,10 +2727,10 @@ def _demo_publish_badges() -> None:
     row = {"work_branch": "ai-dev-workflow/s1"}
     measured = {"code_health": {"category": {"score": 90, "rows": []}, "gating_findings": [], "degraded": []}}
 
-    def run(state: dict[str, Any], measurement: dict[str, Any], token: str | None = "tok", fails: bool = False) -> AsyncMock:
-        """One _publish_badges call with git_ops stubbed; returns the commit stub."""
+    def run(state: dict[str, Any], measurement: dict[str, Any], no_token: bool = False, fails: bool = False) -> AsyncMock:
+        """One _publish_badges call with git_ops stubbed (push token "tok", or none); returns the commit stub."""
         commit = AsyncMock(side_effect=RuntimeError("down") if fails else None, return_value=True)
-        with patch.object(git_ops, "get_push_token", AsyncMock(return_value=token)), \
+        with patch.object(git_ops, "get_push_token", AsyncMock(return_value=None if no_token else "tok")), \
              patch.object(git_ops, "commit_files_to_branch", commit):
             asyncio.run(_publish_badges("t1", state, session_row=row, owner="o", repo="r", measurement=measurement))
         return commit
@@ -2741,7 +2741,7 @@ def _demo_publish_badges() -> None:
     assert "badges/ai-dev-workflow/s1/health.svg" in kwargs["files"] and len(kwargs["files"]) == 12, sorted(kwargs["files"])
     assert not run({"metrics_report": {"metrics": {"readme": {"owned": False}}}}, measured).await_count
     assert not run(owned, {"code_health": {}}).await_count
-    assert not run(owned, measured, token=None).await_count
+    assert not run(owned, measured, no_token=True).await_count
     assert run(owned, measured, fails=True).await_count == 1  # raised inside, swallowed
 
 
