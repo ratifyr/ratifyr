@@ -145,7 +145,8 @@ All notable changes to ratifyr are recorded here. The format follows
 - `AIDW_SANDBOX_IMAGE` and `AIDW_TEMPLATES_DIR` are environment-only: Org Settings can no longer
   change which image or templates a session uses.
 - Agent and frontend images rebuilt on minimal chiselled Ubuntu bases (about 250 MB each); the
-  sandbox is about 6.6 GB unpacked, with OWASP ZAP pinned to 2.17.0.
+  sandbox is about 5.9 GB unpacked (6.6 GB while it carried OWASP ZAP, its Java runtime and
+  Lighthouse, which now run in the appscan container).
 - Image names are `ratifyr-frontend`, `ratifyr-agent` and `ratifyr-sandbox`.
 - The app uses a bundled Noto Sans and builds without network access to Google Fonts.
 
