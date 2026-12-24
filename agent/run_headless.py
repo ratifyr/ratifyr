@@ -99,7 +99,8 @@ def _parse_args() -> argparse.Namespace:
         help="with --thread: reattach the earlier thread's sandbox/volume/work-branch but do NOT "
         "set AIDW_RESUME -- the new requirements submission runs the FULL pipeline again as a "
         "second-or-later ticket (ticket-mode delta against the existing spec/plan/ledger), "
-        "instead of skipping stages the earlier run approved.",
+        "instead of skipping stages the earlier run approved. A thread that finished with a verdict "
+        "also needs --confirm-reopen, or intake refuses to reopen it.",
     )
     parser.add_argument(
         "--reset-e2e",

@@ -89,8 +89,8 @@ def _run_pipeline(branch: str, thread_id: str, requirements: str, fresh_run: boo
         "--greenfield-stack", TECH_STACK,
         "--thread", thread_id,
     ]
-    if fresh_run:
-        cmd.append("--fresh-run")
+    if fresh_run:  # run 1 finished with a verdict: intake refuses to reopen the thread unless confirmed
+        cmd += ["--fresh-run", "--confirm-reopen"]
     # run_headless.py writes its own outcome report as the LAST thing it does -- an unhandled
     # exception anywhere in the astream loop propagates past that write, and the previous
     # invocation's stale report (if any) would otherwise be silently misread as this run's
