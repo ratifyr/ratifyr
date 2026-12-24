@@ -18,12 +18,16 @@ All notable changes to ratifyr are recorded here. The format follows
   production switches set last (`NODE_ENV=production` included), so no file can boot the scan target as
   Development. A file may not set a name only the platform sets (boot mode, trust store, sign-in
   identity, harness switches), and supplies only the names it wires with a placeholder: a literal or
-  empty value still holds the run for a person. A start file the run itself wrote must start each
-  framework the platform knows how to ship the platform's production way, with its build, and no
-  production command may leave its process's folder; a file a person committed before the run is used
-  as written. No agent turn (a draft, a fix, the README writer) may change `.github/workflows`; only the
-  build stage (its draft and its fix) and an end-to-end fix after a platform-detected boot failure may
-  change the start file. The
+  empty value still holds the run for a person. A start file no person wrote (the agent's, a draft, an
+  earlier run's) must match its stack's sample, or run every process in a discovered app's folder and
+  build, start and take its port there exactly as the platform drafts it, with only placeholder wiring
+  in its env and a process for every app the platform knows how to ship; a file a person committed (no
+  change in the tree, last commit not the platform's) is used as written. A drafted process always runs
+  in its app's folder. No agent turn (a draft, a fix, the README writer) may change `.github/workflows`,
+  and those turns restore it as the last commit holds it on every path; only the build stage (its draft
+  and its fix) and an end-to-end fix after a platform-detected boot failure may change the start file.
+  API-only apps are booted and scanned like any other (the signed-out route check, the production
+  routes and ZAP, no screenshots or page checks); end-to-end skips one only when nothing starts. The
   Metrics Report, and so the pull request, shows how the start file differs from its stack's sample and
   whether the run changed it. The app scan's per-framework filters still come from discovery, never
   from the file. The stack

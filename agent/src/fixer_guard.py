@@ -303,10 +303,11 @@ async def begin_turn(provider: Any, thread_id: str, *, app_auth: dict[str, Any],
 
 async def freeze(provider: Any, thread_id: str, *, start_file: bool = False) -> dict | None:
     """Before an agent turn that is not a fixer's (a stage draft, the README writer): WORKFLOWS frozen, and the start
-    file too unless `start_file` (the build stage's draft writes it). None when the guard script fails (logged: the
-    turn then runs unguarded; the GitHub App's workflow permission and e2e's staleness check still stand)."""
+    file too unless `start_file` (the build stage's draft writes it), each as HEAD holds it, so a change an earlier
+    turn left in the tree goes too. None when the guard script fails (logged: the turn then runs unguarded; the
+    GitHub App's workflow permission and start_file.production_gap still stand)."""
     try:
-        return await snapshot(provider, thread_id, [WORKFLOWS, *([] if start_file else [START_FILE])])
+        return await snapshot(provider, thread_id, [WORKFLOWS, *([] if start_file else [START_FILE])], at="HEAD")
     except RuntimeError:
         logger.warning("fixer_guard: no snapshot for %s -- this agent turn runs unguarded", thread_id, exc_info=True)
         return None
@@ -600,7 +601,6 @@ def _demo() -> None:
         os.remove(os.path.join(tmp, START_FILE))
         with patch.object(repo_files, "append_ledger_entry", _ledger):
             _demo_agent_turn(provider, write, read)
-        os.remove(os.path.join(tmp, START_FILE))
 
         # A file the turn creates with a generated-code header (an EF migration's Designer.cs) keeps its
         # tool's pragmas; the same pragma added to an existing hand-written file is reverted.
@@ -689,7 +689,7 @@ def _demo() -> None:
 
 def _demo_agent_turn(provider: Any, write: Any, read: Any) -> None:
     """freeze/thaw around a draft or README turn that writes the start file and a workflow: both restored, except
-    the start file for the build stage's draft; no snapshot, nothing to do."""
+    the start file for the build stage's draft; restored to HEAD; no snapshot, nothing to do."""
     import asyncio
 
     async def turn(build_stage: bool) -> list[str]:
@@ -702,6 +702,9 @@ def _demo_agent_turn(provider: Any, write: Any, read: Any) -> None:
     assert len(asyncio.run(turn(False))) == 2 and read(START_FILE) is None
     assert asyncio.run(turn(True)) == [".github/workflows/y.yml is frozen for this fix (created) -- restored"]
     assert read(START_FILE) is not None and read(".github/workflows/y.yml") is None, "the build stage's draft keeps it"
+    left = asyncio.run(freeze(provider, "t"))
+    assert asyncio.run(thaw(provider, "t", left, stage="readme")) == [f"{START_FILE} is frozen for this fix (created) -- restored"]
+    assert read(START_FILE) is None, "frozen as HEAD holds it: what an earlier turn left in the tree goes too"
     assert asyncio.run(thaw(provider, "t", None, stage="readme")) == []
 
 

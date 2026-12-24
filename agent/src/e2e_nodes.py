@@ -529,18 +529,12 @@ async def _rechecked_tech_stack(
 
 
 async def e2e_gate_check_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
-    """Decides whether e2e runs: skipped when the repo has no UI framework or the app is recorded as not
-    startable (rechecked once when a sandbox exists), otherwise running, with the Playwright layout found and
-    its pin corrected."""
+    """Decides whether e2e runs: skipped when the app is recorded as not startable (rechecked once when a sandbox
+    exists), or when an API-only repository has nothing that starts (no start file and nothing to draft one
+    from); otherwise running, with the Playwright layout found and its pin corrected. An API-only app boots and is
+    scanned like any other (appscan Step 5D): the signed-out route check, then the production routes and ZAP."""
     thread_id = config["configurable"]["thread_id"]
     e2e = dict(state.get("e2e") or default_e2e_state())
-
-    if not tech_stack_has_ui_framework(state):
-        # API-only repos: the ZAP scan of an API-only app (design Task 8) is deferred -- it needs its
-        # own slim boot-and-scan attempt, which can't be validated without a live sandbox. They skip
-        # as before; criterion 13 reads not-applicable for them (exit_criteria._scan_applies).
-        e2e.update(status="skipped", skipped_reason="tech-stack detection found no UI framework in this repository")
-        return {"e2e": e2e}
 
     # B3 (tech-stack startability pivot): preflight_nodes.probe_tech_stack_startability already
     # boot-tested this brownfield repo's candidates once, during tech-stack approval (or since, via
@@ -596,6 +590,10 @@ async def e2e_gate_check_node(state: dict[str, Any], config: RunnableConfig) -> 
     # that had zero startable apps before scaffolding has the exact same staleness problem.
     scan = await app_discovery.collect_evidence(provider, thread_id)
     e2e["app_candidates"] = scan["candidates"]
+    if not tech_stack_has_ui_framework(state) and not await _api_app_starts(provider, thread_id, tech_stack, scan["candidates"]):
+        # Criterion 13 reads not applicable for exactly this case (exit_criteria._scan_applies).
+        e2e.update(status="skipped", skipped_reason=API_NOTHING_STARTS)
+        return {"e2e": e2e, **extra}
     # Fresh stage entry -- e2e_run_node's `dict(state.get("e2e") or default_e2e_state())` PRESERVES
     # the existing e2e dict, so without this explicit reset a second stage entry within the same run
     # (e.g. a remediation-triggered redo) could reuse a launch config proven against now-stale app
@@ -608,6 +606,22 @@ async def e2e_gate_check_node(state: dict[str, Any], config: RunnableConfig) -> 
     e2e["boot_evidence_exhausted"] = False
 
     return {"e2e": e2e, **extra}
+
+
+API_NOTHING_STARTS = (
+    "this API-only repository has nothing that starts: no appscan.json, and no application with a start command "
+    "to draft one from"
+)
+
+
+async def _api_app_starts(
+    provider: Any, thread_id: str, tech_stack: dict[str, Any], candidates: list[dict[str, Any]],
+) -> bool:
+    """Whether an API-only repository has something e2e can boot: a start file (a broken one too: its boot fails
+    "app startup", a fixable item, never a skip), or candidates a draft can be made from (start_file.draft)."""
+    if await repo_files.read_repo_file(provider, thread_id, start_file.PATH) is not None:
+        return True
+    return start_file.draft(candidates, [], tech_stack.get("catalog_stack")) is not None
 
 
 def make_e2e_route_after_gate_check():
@@ -2780,18 +2794,16 @@ async def _attempt_start_file(
     is this attempt's "app startup" failure; (None, "") when nothing can start (the candidates path reports it)."""
     app_file, why = await start_file.read(provider, thread_id)
     e2e["start_file_drafted"] = False
+    stack_id = ((state.get("stages") or {}).get("tech-stack", {}).get("approved_content") or {}).get("catalog_stack")
     if app_file is not None:
-        # A file this run wrote (the agent's, or a draft) boots the way the app ships or not at all; one a person
-        # committed before the run is theirs (start_file.production_gap, changed_since).
-        if await start_file.changed_since(provider, thread_id, state.get("run_baseline_commit")):
-            why = start_file.production_gap(app_file, e2e.get("app_candidates") or [])
+        # A file no person wrote (the agent's, a draft, an earlier run's) boots the way the app ships or not at all;
+        # one a person committed is theirs (start_file.person_authored, production_gap).
+        if not await start_file.person_authored(provider, thread_id):
+            why = start_file.production_gap(app_file, e2e.get("app_candidates") or [], stack_id)
         return (None, f"the start file {start_file.PATH} cannot be used: {why}") if why else (app_file, "")
     if why != "absent":
         return None, f"the start file {start_file.PATH} cannot be used: {why}"
-    tech_stack = (state.get("stages") or {}).get("tech-stack", {}).get("approved_content") or {}
-    drafted = start_file.draft(
-        e2e.get("app_candidates") or [], await _api_env_names(provider, thread_id), tech_stack.get("catalog_stack"),
-    )
+    drafted = start_file.draft(e2e.get("app_candidates") or [], await _api_env_names(provider, thread_id), stack_id)
     e2e["start_file_drafted"] = drafted is not None
     return drafted, ""
 
@@ -3014,9 +3026,33 @@ async def _development_checks(
     provider: Any, thread_id: str, state: dict[str, Any], e2e: dict[str, Any], *,
     port: int, routes: list[str], route_states: dict[str, tuple[str | None, dict[str, Any] | None]],
     excused: dict[str, Any], launch: Any, anonymous: list[str], idp_overrides: dict[str, str], test_auth_enforced: bool,
+    ui_app: bool = True,
 ) -> None:
     """The development boot's checks after the suite verdict: connectivity preflight, wireframe
-    coverage, the spec conventions, the signed-out probe, and the page state at a failure."""
+    coverage, the spec conventions, the signed-out probe, and the page state at a failure. An API-only app
+    (`ui_app` False, appscan 5D) has no page to open: the spec conventions and the signed-out probe only."""
+    if ui_app:
+        await _ui_development_checks(provider, thread_id, e2e, port=port, routes=routes, route_states=route_states, excused=excused)
+    await _record_spec_conventions(provider, thread_id, e2e)
+
+    # Runs only when graph.auth_enforced says the run's sign-in posture is enforce -- the same
+    # predicate that injected the auth prompt segments, so the gate never demands what the prompts
+    # never asked for.
+    if test_auth_enforced:
+        await _run_auth_gate(
+            provider, thread_id, state, e2e, port=port, routes=routes, launch=launch, anonymous=anonymous,
+            idp_overrides=idp_overrides,
+        )
+
+    if ui_app and (e2e["status"] == "failed" or e2e.get("degenerate_screenshots")):
+        await _record_failure_page_state(provider, thread_id, e2e, port=port, routes=routes, route_states=route_states)
+
+
+async def _ui_development_checks(
+    provider: Any, thread_id: str, e2e: dict[str, Any], *, port: int, routes: list[str],
+    route_states: dict[str, tuple[str | None, dict[str, Any] | None]], excused: dict[str, Any],
+) -> None:
+    """The browser half of the development checks: the connectivity preflight and the wireframe coverage."""
     # Connectivity preflight -- see connectivity_preflight_error's own docstring. Reuses the same
     # page-probe helper the reactive diagnostic below uses, just run unconditionally.
     probe_state = await _capture_page_state(
@@ -3030,19 +3066,6 @@ async def _development_checks(
         waiting_ac_ids=_waiting_ac_ids(excused),
     )
     _record_wireframe_coverage(e2e, coverage)
-    await _record_spec_conventions(provider, thread_id, e2e)
-
-    # Runs only when graph.auth_enforced says the run's sign-in posture is enforce -- the same
-    # predicate that injected the auth prompt segments, so the gate never demands what the prompts
-    # never asked for.
-    if test_auth_enforced:
-        await _run_auth_gate(
-            provider, thread_id, state, e2e, port=port, routes=routes, launch=launch, anonymous=anonymous,
-            idp_overrides=idp_overrides,
-        )
-
-    if e2e["status"] == "failed" or e2e.get("degenerate_screenshots"):
-        await _record_failure_page_state(provider, thread_id, e2e, port=port, routes=routes, route_states=route_states)
 
 
 async def _prod_scan_sessions(
@@ -3384,10 +3407,17 @@ async def _suite_and_development_checks(
         return None
 
     parsed = await _parsed_report(provider, thread_id, state, e2e, app_env=app_env, suite_result=suite_result)
-    excused = await _harvest_screenshots(
-        provider, thread_id, e2e, parsed=parsed, screens_dir=screens_dir, routes=routes, port=port, runner=runner,
-        route_states=route_states,
-    )
+    ui_app = tech_stack_has_ui_framework(state)
+    if ui_app:
+        excused = await _harvest_screenshots(
+            provider, thread_id, e2e, parsed=parsed, screens_dir=screens_dir, routes=routes, port=port, runner=runner,
+            route_states=route_states,
+        )
+    else:
+        # API-only (appscan 5D): no screen to picture. The tests excused from the verdict, as the harvest finds them.
+        parsed.pop("screenshot_attachments", None)
+        excused = {**e2e["config_waiting"], **e2e["config_not_applicable"]}
+        e2e.update(screenshots=[], routes=routes, degenerate_screenshots=[])
 
     # `parsed` was already read+computed above (needed there for the screenshot harvest); reused
     # here rather than reading+parsing E2E_REPORT_PATH a second time.
@@ -3396,6 +3426,7 @@ async def _suite_and_development_checks(
     await _development_checks(
         provider, thread_id, state, e2e, port=port, routes=routes, route_states=route_states, excused=excused,
         launch=launch, anonymous=anonymous, idp_overrides=idp_overrides, test_auth_enforced=test_auth_enforced,
+        ui_app=ui_app,
     )
     return anonymous, rules
 
@@ -4885,6 +4916,42 @@ def _demo_gate_check_rechecks_startability() -> None:
     assert broken["e2e"]["skipped_reason"] == stale["not_startable_reason"] and "stages" not in broken, broken
 
 
+def _demo_gate_check_api_only() -> None:
+    """appscan 5D: an API-only app runs e2e when it has a start file or something to draft one from; it skips only
+    when nothing starts. Its development checks open no page (no screenshots, preflight, wireframes, page state)."""
+    import asyncio
+    import inspect
+    from unittest.mock import AsyncMock, patch
+
+    api = [{"name": "Api", "path": "apps/api", "likely_class": "api", "runtime": "dotnet", "framework": "aspnet",
+            "source": "apps/api/Api.csproj", "start_command": "dotnet run"}]
+    state = {"stages": {"tech-stack": {"approved_content": {"frameworks": ["ASP.NET Core"]}}}}
+
+    def gate(file_text: str | None, candidates: list[dict[str, Any]]) -> dict[str, Any]:
+        """The gate check of an API-only repository with `file_text` as its appscan.json and `candidates`."""
+        with (
+            patch(f"{__name__}.tech_stack_has_ui_framework", lambda _s: False),
+            patch.object(sandbox_registry, "get", lambda _t: object()),
+            patch(f"{__name__}.get_sandbox_provider", lambda: object()),
+            patch(f"{__name__}._discover_playwright_layout", AsyncMock(return_value=("e2e", True))),
+            patch(f"{__name__}._correct_playwright_pin", AsyncMock()),
+            patch.object(app_discovery, "collect_evidence", AsyncMock(return_value={"candidates": candidates})),
+            patch.object(repo_files, "read_repo_file", AsyncMock(return_value=file_text)),
+        ):
+            return asyncio.run(e2e_gate_check_node(state, {"configurable": {"thread_id": "t-api"}}))  # type: ignore[arg-type]
+
+    assert gate("{}", [])["e2e"]["status"] == "running", "a start file, even a broken one: boot it (app startup)"
+    assert gate(None, api)["e2e"]["status"] == "running", "a startable API: a draft boots it"
+    skipped = gate(None, [{"name": "lib", "path": "lib", "likely_class": "library"}])["e2e"]
+    assert (skipped["status"], skipped["skipped_reason"]) == ("skipped", API_NOTHING_STARTS), skipped
+    checks = inspect.getsource(_suite_and_development_checks)
+    assert checks.index("if ui_app:") < checks.index("_harvest_screenshots(") and "screenshots=[]" in checks, \
+        "an API-only app harvests no screenshots"
+    dev = inspect.getsource(_development_checks)
+    assert dev.index("if ui_app:") < dev.index("_ui_development_checks(") and "if ui_app and (" in dev, \
+        "nor runs the preflight, the wireframe coverage or the failure page state"
+
+
 def _demo_per_persona_audits() -> None:
     """Task 10: each signed-in screen audit loads its own route's session (A31, A55/R3-9)."""
     import asyncio as _aio
@@ -5066,7 +5133,8 @@ def _run_attempt_source() -> str:
         _widened_routes, _start_test_idp, _boot_development, _boot_from_start_file,
         _boot_supporting_services, _api_env_prefix, _boot_primary_app, _record_app_boot_failure,
         _prepare_suite_run, _run_suite, _audit_route_states, _suite_infra_failure, _parsed_report,
-        _harvest_screenshots, _flag_blank_screenshots, _development_checks, _append_failures, _record_wireframe_coverage,
+        _harvest_screenshots, _flag_blank_screenshots, _development_checks, _ui_development_checks, _append_failures,
+        _record_wireframe_coverage,
         _record_spec_conventions, _spec_violation_entries, _run_auth_gate, _exempt_protected_captures,
         _record_failure_page_state, _production_scans,
     ))
@@ -6924,7 +6992,7 @@ def _demo_waiting_on_config(route_after_run: Any) -> None:
     assert names_at < env_at and "supplied=api_env_names" in run_src[env_at:required_at], run_src[env_at:required_at]
     # The other call is the start-file draft's, which wires the same names to {url:<api>} in the file.
     assert run_src.count("_api_env_names(") == 2 and "for name in api_env_names" in run_src
-    assert run_src.count("start_file.draft(\n        e2e.get(\"app_candidates\") or [], await _api_env_names(provider, thread_id)") == 1
+    assert run_src.count("start_file.draft(e2e.get(\"app_candidates\") or [], await _api_env_names(provider, thread_id), stack_id)") == 1
     exported = [a.split("=", 1)[0] for a in _DEBUG_BOOT_ENV.split()] + ["WEB_ORIGIN"] + [
         _with_port_env("x", 1, rt).split()[1].split("=", 1)[0] for rt in ("node", "dotnet")]
     assert "export WEB_ORIGIN=" in run_src and set(exported) >= {"PORT", "ASPNETCORE_URLS"}, exported
@@ -7930,7 +7998,7 @@ def _demo_start_file_attempt(drafted: dict[str, Any]) -> None:
             return read
         e2e: dict[str, Any] = {"app_candidates": _DEMO_PAIR}
         with patch.object(start_file, "read", fake_read), patch(f"{__name__}._api_env_names", names), \
-                patch.object(start_file, "sample", lambda stack: None), patch.object(start_file, "changed_since", AsyncMock(return_value=True)):
+                patch.object(start_file, "sample", lambda stack: None), patch.object(start_file, "person_authored", AsyncMock(return_value=True)):
             got = asyncio.run(_attempt_start_file(None, "t", state, e2e))
         assert got == (want, why) and e2e["start_file_drafted"] == (read[1] == "absent"), (got, e2e)
     web = drafted["processes"]["web"]
@@ -7939,12 +8007,12 @@ def _demo_start_file_attempt(drafted: dict[str, Any]) -> None:
     async def read_dev_only(_p: Any, _t: str) -> Any:
         """A repository file whose Next app boots its dev server for production."""
         return dev_only, ""
-    with patch.object(start_file, "read", read_dev_only), patch.object(start_file, "changed_since", AsyncMock(return_value=True)):
+    with patch.object(start_file, "read", read_dev_only), patch.object(start_file, "person_authored", AsyncMock(return_value=False)):
         got = asyncio.run(_attempt_start_file(None, "t", state, {"app_candidates": _DEMO_PAIR}))
-    assert got[0] is None and "web must start the way the next app in apps/web ships" in got[1], got
-    with patch.object(start_file, "read", read_dev_only), patch.object(start_file, "changed_since", AsyncMock(return_value=False)):
+    assert got[0] is None and "web must start the way the app in apps/web ships" in got[1], got
+    with patch.object(start_file, "read", read_dev_only), patch.object(start_file, "person_authored", AsyncMock(return_value=True)):
         got = asyncio.run(_attempt_start_file(None, "t", state, {"app_candidates": _DEMO_PAIR}))
-    assert got == (dev_only, ""), "a file a person committed before the run is theirs"
+    assert got == (dev_only, ""), "a file a person committed is theirs"
     assert _attempt_apps({"app_candidates": _DEMO_PAIR}, None, "bad") == ([], None), "a file that cannot be used starts nothing"
     assert _attempt_apps({"app_candidates": _DEMO_PAIR}, drafted, "")[1] == {"name": "web", "path": "apps/web", "likely_class": "web"}
     assert _attempt_apps({"app_candidates": _DEMO_PAIR}, None, "")[1]["path"] == "apps/web", "no file: the candidates"
@@ -8112,6 +8180,7 @@ def _demo() -> None:
     """Self-check of the e2e stage: runs every case group, from the gate check and the run attempt's wiring
     through the boots, probes and scans to the run node's cleanup and the failure record."""
     _demo_gate_check_rechecks_startability()
+    _demo_gate_check_api_only()
     _demo_run_attempt_wiring()
     _demo_agent_boot()
     _demo_production_boot()

@@ -5709,22 +5709,23 @@ def make_draft_node(stage_spec: StageSpec) -> Callable[[GraphState, RunnableConf
 
         frozen = await _draft_freeze(thread_id, stage_spec.key)
         try:
-            response = await call_with_infra_retry(
-                lambda: ainvoke_structured(
-                    model,
-                    prompt_messages,
-                    stage_spec.response_schema,
-                    example=stage_spec.draft_example,
-                    rules=stage_spec.draft_rules,
-                ),
-                label=f"{stage_spec.key}:draft",
-            )
+            try:
+                response = await call_with_infra_retry(
+                    lambda: ainvoke_structured(
+                        model,
+                        prompt_messages,
+                        stage_spec.response_schema,
+                        example=stage_spec.draft_example,
+                        rules=stage_spec.draft_rules,
+                    ),
+                    label=f"{stage_spec.key}:draft",
+                )
+            finally:
+                await _draft_restore(thread_id, stage_spec.key, frozen)
         except (TimeoutError, RuntimeError, ValidationError, ValueError) as exc:
             # Infra-exhausted or unparseable: escalate without consuming cycle_count -- see
             # _escalate_infra for the full reasoning.
-            await _draft_restore(thread_id, stage_spec.key, frozen)
             return await _escalate_infra(thread_id, state, model, exc, pre_draft_update)
-        await _draft_restore(thread_id, stage_spec.key, frozen)
 
         stages = {key: dict(value) for key, value in state["stages"].items()}
         stage = stages[stage_spec.key]
@@ -13629,15 +13630,16 @@ def _demo_roles_and_fix_order() -> None:
     assert 'report.get("minor_sweep")' in _fix_src
 
     # appscan 5C: the build stage's verify fix may change the start file; every draft runs with the workflows frozen,
-    # and the start file too unless it is the build stage's, restored before anything commits (both paths).
+    # and the start file too unless it is the build stage's, restored before anything commits (every path).
     assert 'start_file=stage_spec.key == "minimal-code-to-green"' in _fix_src
     _draft_src = inspect.getsource(make_draft_node)
-    assert _draft_src.count("await _draft_restore(thread_id, stage_spec.key, frozen)") == 2, "restored on both paths"
+    assert re.search(r"finally:\s+await _draft_restore\(thread_id, stage_spec\.key, frozen\)", _draft_src), "restored on every path"
     assert _draft_src.index("_draft_freeze(") < _draft_src.index("call_with_infra_retry(") < _draft_src.index("await _record_draft(")
     _roots_seen: list[list[str]] = []
 
-    async def _fake_snapshot(_p: Any, _t: str, roots: list[str]) -> dict[str, Any]:
-        """Records the roots a draft freezes."""
+    async def _fake_snapshot(_p: Any, _t: str, roots: list[str], *, at: str | None = None) -> dict[str, Any]:
+        """Records the roots a draft freezes (as HEAD holds them)."""
+        assert at == "HEAD", at
         _roots_seen.append(roots)
         return {"tree": "t", "roots": roots}
     with _patch.object(fixer_guard, "snapshot", _fake_snapshot), _patch.object(sandbox_registry, "get", lambda _t: object()), \

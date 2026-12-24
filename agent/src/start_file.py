@@ -34,9 +34,10 @@ _NOISE_WORDS = {"apps", "app", "api", "src", "srv", "service", "services", "serv
 _WIRING_NAMES = frozenset({"PORT", "ASPNETCORE_URLS", "WEB_ORIGIN"})
 # appscan's placeholders: a value naming one is the platform's wiring, never a setting a person supplies.
 _PLACEHOLDER = re.compile(r"\{(?:url:[^}]+|origin:[^}]+|port|out)\}")
-# A production command that leaves the process's folder: a cd anywhere but {out}, or the --prefix / --project
-# switches app_discovery itself reads as "runs from elsewhere" (_drafted_process). The folder is the cwd's to say.
-_LEAVES_FOLDER = re.compile(r"(?:^|&&|;|\|\|)\s*cd\s+(?!\{out\}(?:\s|$))|--prefix\b|--project\b")
+# The only env value a file no person wrote may hold: one URL, origin or port placeholder, a URL path after it at most.
+_WIRING_VALUE = re.compile(r"\{(?:url:[^}]+|origin:[^}]+|port)\}(?:/[A-Za-z0-9._~/-]*)?")
+# A dev command app_discovery runs from the repository root (it names the app's folder itself).
+_ROOT_RELATIVE = re.compile(r"^cd\s|--project\b|--prefix\b")
 
 
 async def read(provider: Any, thread_id: str) -> tuple[dict[str, Any] | None, str]:
@@ -87,16 +88,21 @@ def _candidate_class(candidate: dict[str, Any]) -> str:
     return str(candidate.get("app_class") or candidate.get("likely_class") or "").lower()
 
 
-def _startable(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The candidates with a start command, one per directory (one Next app yields two marker records)."""
-    seen: set[str] = set()
-    found = []
+def _by_folder(candidates: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The startable apps by folder (normalized): one Next app yields two marker records, merged here, the first
+    record's non-empty fields winning. Only folders with a start command. Pure."""
+    found: dict[str, dict[str, Any]] = {}
     for candidate in candidates:
-        path = str(candidate.get("path") or ".")
-        if str(candidate.get("start_command") or "").strip() and path not in seen:
-            seen.add(path)
-            found.append(candidate)
-    return found
+        path = posixpath.normpath(str(candidate.get("path") or "."))
+        merged = found.setdefault(path, {})
+        merged.update({k: v for k, v in candidate.items() if v and not merged.get(k)})
+        merged["path"] = path
+    return {p: c for p, c in found.items() if str(c.get("start_command") or "").strip()}
+
+
+def _startable(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The candidates with a start command, one per folder (_by_folder)."""
+    return list(_by_folder(candidates).values())
 
 
 def _prod_recipe(candidate: dict[str, Any], cwd: str) -> dict[str, Any] | None:
@@ -108,7 +114,7 @@ def _prod_recipe(candidate: dict[str, Any], cwd: str) -> dict[str, Any] | None:
     if framework == "aspnet":
         source = str(candidate.get("source") or "")
         name = source.rsplit("/", 1)[-1]
-        project = (source if cwd == "." else name) if source.endswith(".csproj") else "."
+        project = posixpath.relpath(source, cwd) if source.endswith(".csproj") else "."
         assembly = candidate.get("assembly") or (name.removesuffix(".csproj") if source.endswith(".csproj")
                                                  else str(candidate.get("path") or ".").rsplit("/", 1)[-1])
         return {"build": f"dotnet publish {shlex.quote(project)} -c Release -o {{out}}",
@@ -141,13 +147,16 @@ def _service_for(env_name: str, apis: list[tuple[str, dict[str, Any]]]) -> str:
     return hits[0] if len(hits) == 1 else apis[0][0]
 
 
-def _drafted_process(candidate: dict[str, Any], name: str) -> dict[str, Any]:
-    """One candidate as a start-file process: its dev command from app_discovery, its production recipe, its port
-    variable (ASPNETCORE_URLS for .NET, PORT otherwise: the rule the development boot always used)."""
+def _drafted_process(candidate: dict[str, Any]) -> dict[str, Any]:
+    """One candidate as a start-file process, run in the app's own folder: its dev command from app_discovery (one
+    it runs from the repository root steps back up first), its production recipe, its port variable
+    (ASPNETCORE_URLS for .NET, PORT otherwise: the rule the development boot always used)."""
     command = str(candidate.get("start_command") or "").strip()
-    path = str(candidate.get("path") or ".") or "."
-    root_relative = command.startswith("cd ") or "--project" in command or "--prefix" in command
-    cwd = "." if root_relative else path
+    cwd = posixpath.normpath(str(candidate.get("path") or "."))
+    if cwd != "." and command.startswith(f"cd {cwd} && "):
+        command = command.removeprefix(f"cd {cwd} && ")
+    elif cwd != "." and _ROOT_RELATIVE.search(command):
+        command = f"cd {posixpath.relpath('.', cwd)} && {command}"
     process: dict[str, Any] = {"cwd": cwd, "tier": "ui" if _candidate_class(candidate) == "web" else "api"}
     recipe = _prod_recipe(candidate, cwd)
     process["start"] = {"dev": command, "prod": recipe["start"] if recipe else command}
@@ -173,7 +182,7 @@ def draft(candidates: list[dict[str, Any]], api_env_names: list[str], stack_id: 
     if not startable:
         return None
     names = _process_names(startable)
-    processes = {name: _drafted_process(c, name) for name, c in zip(names, startable)}
+    processes = {name: _drafted_process(c) for name, c in zip(names, startable)}
     _wire(processes, [(n, c) for n, c in zip(names, startable) if processes[n]["tier"] == "api"], api_env_names)
     return appscan_app.load({"$schema": SCHEMA_URL, "processes": processes, "config": []})
 
@@ -219,40 +228,59 @@ def env_names(app: dict[str, Any]) -> list[str]:
     return sorted(names)
 
 
-def production_gap(app: dict[str, Any], candidates: list[dict[str, Any]]) -> str:
-    """Why a file this run wrote cannot boot the way the app ships, "" when it can: a production build or start that
-    leaves its process's folder (_LEAVES_FOLDER), or a process in a folder where app_discovery found a framework the
-    platform knows how to ship (_prod_recipe) that does not start the platform's way, or skips its build. The scan
-    then sees what ships, never a development server. A framework with no recipe keeps its own commands (P9). Pure."""
+def production_gap(app: dict[str, Any], candidates: list[dict[str, Any]], stack_id: str | None = None) -> str:
+    """Why a file no person wrote (person_authored) cannot boot the way the app ships, "" when it can. Its processes
+    are the stack sample's; otherwise each one is the sample's process of that name as it is, or runs in a folder
+    where app_discovery found an app and builds, starts and takes its port there exactly as the platform drafts it
+    (_drafted_process: the production recipe, or a framework's own start when the platform has no recipe, P9) with
+    wiring only in its env (_WIRING_VALUE), and every app with a recipe has its process. The scan then sees what
+    ships, never a development server, a stand-in or a command that runs somewhere else. Pure."""
+    found = sample(stack_id)
+    proven = appscan_app.load(found)["processes"] if found is not None else {}
+    if found is not None and app["processes"] == proven:
+        return ""
+    apps = _by_folder(candidates)
     for name, process in app["processes"].items():
-        start, build = process["start"]["prod"], (process.get("build") or {}).get("prod") or ""
-        if _LEAVES_FOLDER.search(start) or _LEAVES_FOLDER.search(build):
-            return f"process {name}'s production build or start leaves its folder (cd, --prefix, --project): set its cwd instead"
-        cwd = posixpath.normpath(process["cwd"])
-        found = next(((c, r) for c in candidates if posixpath.normpath(str(c.get("path") or ".")) == cwd
-                      and (r := _prod_recipe(c, cwd)) is not None), None)
-        if found is None:
+        if proven.get(name) == process:
             continue
-        candidate, recipe = found
-        if start.split() != recipe["start"].split():
-            return (f"process {name} must start the way the {candidate.get('framework')} app in {cwd} ships: "
-                    f"start.prod {recipe['start']!r}")
-        if recipe["build"] and not build.strip():
-            return f"process {name} must build before it starts: build.prod (for example {recipe['build']!r})"
-    return ""
+        cwd = posixpath.normpath(process["cwd"])
+        if cwd not in apps:
+            return f"process {name} runs in {cwd}, where app discovery found no app: set its cwd to the app's folder"
+        gap = _process_gap(process, _drafted_process(apps[cwd]))
+        if gap:
+            return f"process {name} must {gap}"
+    covered = {posixpath.normpath(p["cwd"]) for p in app["processes"].values()}
+    missing = [p for p, c in apps.items() if p not in covered and _prod_recipe(c, p) is not None]
+    return f"no process starts the {apps[missing[0]].get('framework')} app in {missing[0]}: add one" if missing else ""
 
 
-async def changed_since(provider: Any, thread_id: str, base: str | None) -> bool:
-    """Whether appscan.json differs from commit `base` (the run's baseline): True when it is new or changed, and when
-    `base` is unknown or unreadable (fail closed). A file a person committed before the run is theirs."""
-    if not base:
-        return True
+def _process_gap(process: dict[str, Any], want: dict[str, Any]) -> str:
+    """How a process differs from the platform's draft of its app (`want`), "" when it does not. Pure."""
+    where = f"the app in {want['cwd']}"
+    if process["start"]["prod"].split() != want["start"]["prod"].split():
+        return f"start the way {where} ships: start.prod {want['start']['prod']!r}"
+    build, wanted = (process.get("build") or {}).get("prod") or "", (want.get("build") or {}).get("prod") or ""
+    if build.split() != wanted.split():
+        return f"build the way {where} ships: build.prod {wanted or None!r}"
+    if (process.get("port_env"), process.get("port_format")) != (want.get("port_env"), want.get("port_format")):
+        return f"take its port the platform's way: port_env {want['port_env']!r}"
+    literal = sorted(k for k, v in (process.get("env") or {}).items() if not _WIRING_VALUE.fullmatch(str(v)))
+    return f"not set {', '.join(literal)} to a value: env holds only {{url:}}, {{origin:}} or {{port}} wiring" if literal else ""
+
+
+async def person_authored(provider: Any, thread_id: str) -> bool:
+    """Whether appscan.json is a person's: committed as it stands (no uncommitted or untracked change) by a commit
+    the platform did not make (git_ops' commit identity; the agent cannot commit). Anything else -- the agent's
+    edit, the platform's draft, an earlier run's commit, or a git command that fails -- is the run's (fail closed)."""
+    quoted = shlex.quote(PATH)
     shown = await provider.exec_in_sandbox(
-        thread_id, f"GIT_NO_REPLACE_OBJECTS=1 git show {shlex.quote(f'{base}:{PATH}')}", runs_as="platform",
+        thread_id,
+        f"export GIT_NO_REPLACE_OBJECTS=1; test -z \"$(git status --porcelain -- {quoted})\" && "
+        f"git log -1 --format=%ae -- {quoted}",
+        runs_as="platform",
     )
-    if not shown.ok:
-        return True
-    return await repo_files.read_repo_file(provider, thread_id, PATH) != (shown.stdout or "")
+    author = (shown.stdout or "").strip() if shown.ok else ""
+    return bool(author) and author != git_ops.COMMIT_AUTHOR_EMAIL
 
 
 def development_only(app: dict[str, Any], name: str) -> bool:
@@ -446,21 +474,80 @@ def _demo_documents() -> None:
         got, why = parse(dumps(bad))
         assert got is None and f"only the platform sets {name}" in why, (name, why)
     assert parse(dumps(app))[0] == app, "PORT, ASPNETCORE_URLS and WEB_ORIGIN are the wiring"
+    _demo_production_gap(app)
+
+
+def _demo_production_gap(app: dict[str, Any]) -> None:
+    """production_gap: the draft's own commands pass; a dev server, a changed build, a stand-in folder, a missing
+    app refused; the stack sample passes as it is. Root-relative dev commands run from the app's folder."""
+    from unittest.mock import patch
+
     def web(start: str, build: str | None = "npm run build", cwd: str = "apps/web") -> dict[str, Any]:
         """A one-process file whose web process starts with `start` in production."""
-        process = {"cwd": cwd, "tier": "ui", "start": {"dev": "npm run dev", "prod": start}}
+        process = {"cwd": cwd, "tier": "ui", "start": {"dev": "npm run dev", "prod": start}, "port_env": "PORT"}
         return {"processes": {"web": {**process, **({"build": {"prod": build}} if build else {})}}}
     next_web = [{"path": "apps/web/", "framework": "next", "start_command": "npm run dev"}]
-    assert "web must start the way the next app in apps/web ships: start.prod 'npx next start -p {port}'" in \
+    assert "web must start the way the app in apps/web ships: start.prod 'npx next start -p {port}'" in \
         production_gap(web("npm run dev", None), next_web), "a dev server for production: refused"
     assert "must start the way" in production_gap(web("npm run dev -- -p {port}"), next_web), "any other start too"
-    assert "must build before it starts" in production_gap(web("npx  next start -p {port}", None), next_web)
+    assert "must build the way" in production_gap(web("npx  next start -p {port}", None), next_web), "no build"
+    assert "must build the way" in production_gap(web("npx next start -p {port}", "sh -c 'cd ..'"), next_web)
     assert production_gap(web("npx next start -p {port}"), next_web) == "", "the platform's recipe"
-    assert production_gap(web("npm run dev", None), [{**next_web[0], "framework": "angular"}]) == "", "no recipe: P9"
+    wired = web("npx next start -p {port}")
+    wired["processes"]["web"]["env"] = {"API": "{url:api}/v1", "npm_config_script_shell": "/tmp/x"}
+    assert "must not set npm_config_script_shell to a value" in production_gap(wired, next_web), "values never go in the file"
+    wired["processes"]["web"].update(env={"API": "{url:api}/v1"}, port_env="npm_config_userconfig")
+    assert "must take its port the platform's way" in production_gap(wired, next_web)
+    spa = [{**next_web[0], "framework": "angular"}]
+    assert production_gap(web("npm run dev", None), spa) == "", "no recipe: the app's own start (P9)"
+    assert "must start the way" in production_gap(web("sh -c 'cd ../api && dotnet run'", None), spa), "nor any other"
     for escape in ("cd apps/web && npm run dev", "npm --prefix apps/web run dev", "dotnet run --project apps/api"):
-        assert "leaves its folder" in production_gap(web(escape, None, cwd="."), next_web), escape
-    assert production_gap(app, [*next_web, {"path": "apps/api", "framework": "aspnet", "source": "apps/api/Api.csproj"}]) == "", \
-        "cd {out} is the production start's own"
+        assert "runs in ., where app discovery found no app" in production_gap(web(escape, None, cwd="."), next_web), escape
+    pair = [*next_web, {"path": "apps/api", "framework": "aspnet", "source": "apps/api/Api.csproj", "runtime": "dotnet",
+                        "likely_class": "api", "start_command": "dotnet run"}]
+    assert production_gap(app, pair) == "", "the draft passes its own check; cd {out} is the production start's own"
+    lone_web = {"processes": {"web": app["processes"]["web"]}}
+    assert production_gap(lone_web, pair) == "no process starts the aspnet app in apps/api: add one"
+    with patch.object(template_loader, "load_template", lambda rel: json.dumps(appscan_app._example())):
+        assert production_gap(appscan_app._example(), [], "nextjs-dotnet") == "", "the stack's proven sample"
+        assert production_gap(appscan_app._example(), []) != "", "only for that stack"
+        edited = appscan_app._example()
+        first = next(iter(edited["processes"]))
+        edited["processes"][first] = {**edited["processes"][first], "cwd": "elsewhere"}
+        assert production_gap(edited, [], "nextjs-dotnet") == f"process {first} runs in elsewhere, where app discovery " \
+            "found no app: set its cwd to the app's folder", "a changed process is checked; the sample's others pass"
+    rooted = draft([{"path": "apps/web", "likely_class": "web", "start_command": "npm --prefix apps/web run dev"},
+                    {"path": "apps/api", "likely_class": "api", "runtime": "dotnet", "framework": "aspnet",
+                     "source": "apps/api/src/Api.csproj", "start_command": "cd apps/api && dotnet run"}], [])
+    assert rooted is not None, "two startable apps"
+    assert rooted["processes"]["web"]["cwd"] == "apps/web" and rooted["processes"]["web"]["start"] == \
+        {"dev": "cd ../.. && npm --prefix apps/web run dev", "prod": "cd ../.. && npm --prefix apps/web run dev"}, rooted
+    assert rooted["processes"]["api"]["start"]["dev"] == "dotnet run", "its own cd dropped: it runs there already"
+    assert rooted["processes"]["api"]["build"] == {"prod": "dotnet publish src/Api.csproj -c Release -o {out}"}, rooted
+
+
+def _demo_person_authored() -> None:
+    """person_authored: a person's clean commit only; the platform's commit, a change in the tree, a failure: no."""
+    import asyncio
+    from types import SimpleNamespace
+
+    class _Git:
+        """A sandbox whose git prints `author` (fails when None)."""
+        def __init__(self, author: str | None) -> None:
+            self.author = author
+            self.commands: list[tuple[str, Any]] = []
+
+        async def exec_in_sandbox(self, _thread: str, cmd: str, **kw: Any) -> Any:
+            self.commands.append((cmd, kw.get("runs_as")))
+            return SimpleNamespace(ok=self.author is not None, stdout=f"{self.author or ''}\n", stderr="")
+
+    box = _Git("someone@example.com")
+    assert asyncio.run(person_authored(box, "t")), "a person's commit"
+    cmd, runs_as = box.commands[0]
+    assert runs_as == "platform" and "git status --porcelain -- appscan.json" in cmd and "%ae" in cmd, cmd
+    assert not asyncio.run(person_authored(_Git(git_ops.COMMIT_AUTHOR_EMAIL), "t")), "the platform's commit"
+    assert not asyncio.run(person_authored(_Git(None), "t")), "changed in the tree, or git failed: the run's"
+    assert not asyncio.run(person_authored(_Git(""), "t")), "never committed"
 
 
 def _demo() -> None:
@@ -468,6 +555,7 @@ def _demo() -> None:
     _demo_drafts()
     _demo_commands()
     _demo_documents()
+    _demo_person_authored()
     print("start_file self-check: ok")
 
 

@@ -1069,41 +1069,42 @@ async def readme_write_node(state: dict[str, Any], config: RunnableConfig) -> di
     advisories: list[str] = []
     infra_errors: list[str] = []
     last_usage: dict[str, Any] | None = None
-    for lap in range(1, _README_MAX_LAPS + 1):
-        model = get_chat_model_for_thread(
-            thread_id,
-            "readme",
-            lap_role("draft", run_id, lap),
-            provider=state["provider"],
-            run_id=run_id,
-            model_name=model_config.get_model_name("readme", "draft", state["provider"]),
-            sandbox=sandbox_registry.get(thread_id),
-            agent_mode="autopilot",
-            # A README writer needs to read the repo and write ONE file -- no bash, no skills.
-            available_tools=["builtin:view", "builtin:grep", "builtin:glob", "builtin:edit", "builtin:create", "builtin:apply_patch"],
-        )
-        try:
-            await model.ainvoke(
-                [SystemMessage(content=system_prompt),
-                 HumanMessage(content=render_prompt(human_template, blocking_feedback=_readme_feedback(problems, advisories)))],
-                config={"metadata": {"emit-messages": False}},
+    try:
+        for lap in range(1, _README_MAX_LAPS + 1):
+            model = get_chat_model_for_thread(
+                thread_id,
+                "readme",
+                lap_role("draft", run_id, lap),
+                provider=state["provider"],
+                run_id=run_id,
+                model_name=model_config.get_model_name("readme", "draft", state["provider"]),
+                sandbox=sandbox_registry.get(thread_id),
+                agent_mode="autopilot",
+                # A README writer needs to read the repo and write ONE file -- no bash, no skills.
+                available_tools=["builtin:view", "builtin:grep", "builtin:glob", "builtin:edit", "builtin:create", "builtin:apply_patch"],
             )
-        except (TimeoutError, RuntimeError) as exc:
-            # An infra failure is a LOST LAP, never a merge blocker: it must not land in
-            # `problems` (exit turns those into deterministic blockers) and must not eat the
-            # remaining laps -- e2e_fix documents the 50-minute run one unhandled timeout killed.
-            infra_errors.append(f"lap {lap}: {type(exc).__name__}: {exc}")
-            logger.warning("readme_write: lap %d failed for thread_id=%s -- degrading, never raising", lap, thread_id, exc_info=True)
-            continue
-        finally:
-            # Every lap's model is new; sum them (failed laps spent tokens too).
-            last_usage = merge_usage(last_usage, model._last_usage)  # noqa: SLF001 -- same access every LLM node uses
-        problems, advisories = await readme_gate.check_readme(provider, thread_id)
-        if not problems:
-            break
-        logger.info("readme_write: lap %d left %d hard problem(s) for thread_id=%s", lap, len(problems), thread_id)
-
-    await fixer_guard.thaw(provider, thread_id, frozen, stage="readme")
+            try:
+                await model.ainvoke(
+                    [SystemMessage(content=system_prompt),
+                     HumanMessage(content=render_prompt(human_template, blocking_feedback=_readme_feedback(problems, advisories)))],
+                    config={"metadata": {"emit-messages": False}},
+                )
+            except (TimeoutError, RuntimeError) as exc:
+                # An infra failure is a LOST LAP, never a merge blocker: it must not land in
+                # `problems` (exit turns those into deterministic blockers) and must not eat the
+                # remaining laps -- e2e_fix documents the 50-minute run one unhandled timeout killed.
+                infra_errors.append(f"lap {lap}: {type(exc).__name__}: {exc}")
+                logger.warning("readme_write: lap %d failed for thread_id=%s -- degrading, never raising", lap, thread_id, exc_info=True)
+                continue
+            finally:
+                # Every lap's model is new; sum them (failed laps spent tokens too).
+                last_usage = merge_usage(last_usage, model._last_usage)  # noqa: SLF001 -- same access every LLM node uses
+            problems, advisories = await readme_gate.check_readme(provider, thread_id)
+            if not problems:
+                break
+            logger.info("readme_write: lap %d left %d hard problem(s) for thread_id=%s", lap, len(problems), thread_id)
+    finally:
+        await fixer_guard.thaw(provider, thread_id, frozen, stage="readme")
     metrics["readme"] = {
         "owned": True, "problems": problems, "advisories": advisories,
         **({"infra_errors": infra_errors} if infra_errors else {}),

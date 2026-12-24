@@ -3,7 +3,8 @@ this app. This stack has no proven sample: when the repository has no `appscan.j
 platform drafts it from what it finds and proves it by booting the app). When the repository has one, keep it true
 to the code you write and change only what this app does differently:
 
-- `env` holds wiring only, as placeholders: `{url:<process>}`, `{origin:<process>}`, `{port}` and `{out}`. Never a
+- `env` holds wiring only, as placeholders: `{url:<process>}`, `{origin:<process>}` and `{port}`, a URL path after one
+  at most. Never a
   value, a secret or a setting. A name the platform sets itself (NODE_ENV, ASPNETCORE_ENVIRONMENT and the like) makes
   the file unusable.
 - `config` lists the settings the app reads, by name only, never a value.

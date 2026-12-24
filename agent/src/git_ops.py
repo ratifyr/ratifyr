@@ -28,7 +28,8 @@ from .workflow_persistence import WORKFLOW_DIR
 logger = logging.getLogger(__name__)
 
 _COMMIT_AUTHOR_NAME = "ai-dev-workflow"
-_COMMIT_AUTHOR_EMAIL = "ai-dev-workflow@users.noreply.github.com"
+# Public: start_file.person_authored tells the platform's commits from a person's by it.
+COMMIT_AUTHOR_EMAIL = "ai-dev-workflow@users.noreply.github.com"
 
 # Per-thread push credentials + outcome, agent-memory only (never a container env var -- the
 # clone token is deliberately destroyed after clone, see entrypoint.sh). The token re-arrives on
@@ -422,7 +423,7 @@ def _sync_function() -> str:
     runs it when this sandbox has never seen origin). Needs $b (the branch) and _remote_prelude's
     aidw_git; echoes ONE outcome and returns 0. Only an outcome that integrated origin records it as
     seen (_ORIGIN_SEEN_REF)."""
-    me = f"-c user.name={shlex.quote(_COMMIT_AUTHOR_NAME)} -c user.email={shlex.quote(_COMMIT_AUTHOR_EMAIL)}"
+    me = f"-c user.name={shlex.quote(_COMMIT_AUTHOR_NAME)} -c user.email={shlex.quote(COMMIT_AUTHOR_EMAIL)}"
     seen, o = _ORIGIN_SEEN_REF, _ORIGIN_FETCH_REF
     return (
         "aidw_sync() { "
@@ -433,7 +434,7 @@ def _sync_function() -> str:
         + f'aidw_git fetch --quiet "$rem" "+refs/heads/$b:{o}" 2>&1 || {{ echo fetch-failed; return 0; }}; '
         + f"s=$(git rev-parse {o}); "
         + f"if git merge-base --is-ancestor {o} HEAD; then git update-ref {seen} $s; echo up-to-date; return 0; fi; "
-        + f'if [ -z "$(git log --format=%ce HEAD..{o} | grep -vxF {shlex.quote(_COMMIT_AUTHOR_EMAIL)})" ]; then '
+        + f'if [ -z "$(git log --format=%ce HEAD..{o} | grep -vxF {shlex.quote(COMMIT_AUTHOR_EMAIL)})" ]; then '
         + f"git update-ref {seen} $s; echo own-commits-only; return 0; fi; "
         + f"if git merge-base --is-ancestor HEAD {o}; then "
         + f"if git merge --ff-only --quiet {o}; then git update-ref {seen} $s; echo fast-forwarded; else echo ff-failed; fi; return 0; fi; "
@@ -731,7 +732,7 @@ async def commit_paths(provider: SandboxProvider, thread_id: str, paths: list[st
         # which the RuntimeError below carries (platform exec runs git in the C locale).
         command = _NO_AGENT_GIT + (
             f"git add -- {quoted_paths} && {_refuse_undeclared_gitlinks(quoted_paths)} && "
-            f"git -c user.name={shlex.quote(_COMMIT_AUTHOR_NAME)} -c user.email={shlex.quote(_COMMIT_AUTHOR_EMAIL)} "
+            f"git -c user.name={shlex.quote(_COMMIT_AUTHOR_NAME)} -c user.email={shlex.quote(COMMIT_AUTHOR_EMAIL)} "
             f"commit -m {shlex.quote(provenance.with_trailer(message, token))} --quiet -- {quoted_paths}"
         )
         result = await provider.exec_in_sandbox(thread_id, command, runs_as="platform")
@@ -1098,7 +1099,7 @@ async def commit_all(provider: SandboxProvider, thread_id: str, message: str) ->
         token, _ = await provenance.refresh_anchor(provider, thread_id)
         command = _NO_AGENT_GIT + (
             f"git add -A && {_refuse_undeclared_gitlinks('')} && "
-            f"git -c user.name={shlex.quote(_COMMIT_AUTHOR_NAME)} -c user.email={shlex.quote(_COMMIT_AUTHOR_EMAIL)} "
+            f"git -c user.name={shlex.quote(_COMMIT_AUTHOR_NAME)} -c user.email={shlex.quote(COMMIT_AUTHOR_EMAIL)} "
             f"commit -m {shlex.quote(provenance.with_trailer(message, token))} --quiet"
         )
         result = await provider.exec_in_sandbox(thread_id, command, runs_as="platform")
@@ -1180,7 +1181,7 @@ def _set_aside_script(ref: str, message: str) -> str:
     with HEAD as parent, points `ref` at it, then resets index + tree to HEAD -- tracked edits
     reverted, staged and untracked files removed, ignored files (node_modules/, bin/) kept, the
     bookkeeping folder untouched. `set -e`: any failure exits non-zero before the reset."""
-    ident = f"-c user.name={shlex.quote(_COMMIT_AUTHOR_NAME)} -c user.email={shlex.quote(_COMMIT_AUTHOR_EMAIL)}"
+    ident = f"-c user.name={shlex.quote(_COMMIT_AUTHOR_NAME)} -c user.email={shlex.quote(COMMIT_AUTHOR_EMAIL)}"
     return (
         # `st=$(...)` assignments, not `[ -z "$(...)" ]`: set -e catches a failing git status only
         # in an assignment -- inside a test it would silently read as "clean".
@@ -2095,7 +2096,7 @@ async def _demo_sync_from_origin() -> None:
 
     _ShellProvider = _demo_shell_provider(sh)
 
-    me = f"-c user.name={_COMMIT_AUTHOR_NAME} -c user.email={_COMMIT_AUTHOR_EMAIL}"
+    me = f"-c user.name={_COMMIT_AUTHOR_NAME} -c user.email={COMMIT_AUTHOR_EMAIL}"
     rev_id = "-c user.name=Rev -c user.email=rev@example.test"
 
     async def _row(_t: str) -> dict[str, Any]:

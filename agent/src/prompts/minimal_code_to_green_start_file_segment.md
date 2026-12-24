@@ -11,8 +11,9 @@ this app does differently (a process's folder, its commands, the settings it nee
 the code you write:
 
 - `env` holds wiring only, as placeholders: `{url:<process>}` (the address one process calls another at),
-  `{origin:<process>}` (the browser's origin), `{port}` and `{out}`. Never a value, a secret or a setting. A name the
-  platform sets itself (NODE_ENV, ASPNETCORE_ENVIRONMENT and the like) makes the file unusable.
+  `{origin:<process>}` (the browser's origin) and `{port}`, a URL path after one at most. Never a value, a secret
+  or a setting. A name the platform sets itself (NODE_ENV, ASPNETCORE_ENVIRONMENT and the like) makes the file
+  unusable.
 - `config` lists the settings the app reads, by name only, never a value: `{"name": "<name>", "required_at_startup":
   true}` for one the app cannot start without.
 - A framework with a production server starts it in `start.prod`, with its `build.prod`. `start.prod` equal to
