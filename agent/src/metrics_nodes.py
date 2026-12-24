@@ -1020,6 +1020,7 @@ _README_MAX_LAPS = 3
 
 
 FINISH_COMMIT_MESSAGE = "ai-dev-workflow: start file routes and CI workflow"
+ROUTES_ONLY_MESSAGE = "ai-dev-workflow: start file routes (CI workflow left out: the push credential may not write workflows)"
 
 
 async def start_file_finish_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
@@ -1060,7 +1061,7 @@ async def _commit_finish(provider: Any, thread_id: str, paths: list[str]) -> Non
     logger.warning("start_file_finish: the push credential may not write %s, so the CI workflow was left out (thread_id=%s); "
                    "give it workflow permission (GitHub App: Workflows: Read and write) and run again to add it",
                    start_file.WORKFLOW_PATH, thread_id)
-    await git_ops.commit_paths(provider, thread_id, [p for p in paths if p != start_file.WORKFLOW_PATH], FINISH_COMMIT_MESSAGE)
+    await git_ops.commit_paths(provider, thread_id, [p for p in paths if p != start_file.WORKFLOW_PATH], ROUTES_ONLY_MESSAGE)
 
 
 async def _finish_start_file(provider: Any, thread_id: str, state: dict[str, Any]) -> list[str]:
@@ -2024,8 +2025,9 @@ def _demo_start_file_finish() -> None:
 
     commit, drop = refused(True, [False, True])
     drop.assert_awaited_once_with(None, "t", "a" * 40, start_file.WORKFLOW_PATH)
-    assert [c.args[2] for c in commit.await_args_list] == [[start_file.PATH, start_file.WORKFLOW_PATH], [start_file.PATH]], \
-        "refused only with the workflow: undone, the routes alone"
+    assert [c.args[2:] for c in commit.await_args_list] == [
+        ([start_file.PATH, start_file.WORKFLOW_PATH], FINISH_COMMIT_MESSAGE), ([start_file.PATH], ROUTES_ONLY_MESSAGE)], \
+        "refused only with the workflow: undone, the routes alone, saying so"
     commit, drop = refused(False, [False])
     assert drop.await_count == 0 and commit.await_count == 1, "the push before failed too: the remote, the commit stays"
     commit, drop = refused(True, [True])
