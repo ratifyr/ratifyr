@@ -5112,6 +5112,9 @@ async def intake_node(state: GraphState, config: RunnableConfig) -> dict[str, An
         {"license": license_status["mode"]},
     )
     return {
+        # Past the reopen check (a confirmed reopen, or a thread that never finished): an earlier
+        # refused intake's True must not keep routing this one to END.
+        "reopen_blocked": False,
         **({"provenance": provenance_view} if provenance_view is not None else {}),
         "stages": stages,
         # Resume keeps the run's identity: the ledger's first_seen/last_revised/coded/tested
@@ -11903,6 +11906,13 @@ def _demo_gate_routes() -> None:
     # Unset (the ordinary case for every non-completed thread): falls through to the pre-existing
     # routing untouched.
     assert _route_after_intake({"raw_requirements_text": "build me a widget"}) == "scaffold"
+    # A confirmed reopen after a refused one: the refused intake left reopen_blocked True in the
+    # checkpoint, and only intake's own return clears it (nothing else writes the channel).
+    assert _route_after_intake({"reopen_blocked": False, "raw_requirements_text": "build me a widget"}) == "scaffold"
+    intake_returns = re.findall(r"\n    return \{\n(.*?)\n    \}", inspect.getsource(intake_node), re.S)
+    assert len(intake_returns) == 1 and '"reopen_blocked": False,' in intake_returns[0], (
+        "intake's normal return clears an earlier refused intake's reopen_blocked"
+    )
 
 
 def _demo_gate_pause_replay() -> None:
