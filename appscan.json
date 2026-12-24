@@ -178,5 +178,8 @@
   "anonymous": [
     "/",
     "/third-party-notices.txt"
+  ],
+  "exclude": [
+    "/third-party-notices.txt"
   ]
 }
