@@ -61,11 +61,15 @@ function withCsp(req: NextRequest, answer?: (init: { request: { headers: Headers
   return res;
 }
 
+// A page gets the policy. An API answer keeps its own headers: the routes that serve repository files and reports
+// set a stricter policy of their own (default-src 'none'; sandbox), which the page policy would replace.
+const page = (req: NextRequest) => (req.nextUrl.pathname.startsWith("/api/") ? undefined : withCsp(req));
+
 export default auth((req) => {
   const { pathname } = req.nextUrl;
   if (comingSoonOnly(pathname)) return withCsp(req, (init) => NextResponse.rewrite(new URL("/coming-soon", req.nextUrl), init));
-  if (E2E_MODE) return withCsp(req);
-  if (PUBLIC_PATHS.has(pathname) || pathname.startsWith("/api/auth")) return withCsp(req);
+  if (E2E_MODE) return page(req);
+  if (PUBLIC_PATHS.has(pathname) || pathname.startsWith("/api/auth")) return page(req);
 
   if (!req.auth) {
     if (pathname.startsWith("/api/")) {
@@ -73,7 +77,7 @@ export default auth((req) => {
     }
     return NextResponse.redirect(new URL("/", req.nextUrl.origin));
   }
-  return withCsp(req);
+  return page(req);
 });
 
 export const config = {

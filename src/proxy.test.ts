@@ -62,6 +62,14 @@ describe("Content-Security-Policy", () => {
     expect(csp(run("/select"))).toBeNull(); // the signed-out 307
   });
 
+  it("leaves an API answer's own headers alone", () => {
+    // /api/github/raw and /api/health-reports/* answer with "default-src 'none'; sandbox"; the page policy must not replace it.
+    for (const path of ["/api/github/raw", "/api/health-reports/j1", "/api/auth/session"]) {
+      expect(run(path, { user: {} })).toBeUndefined();
+    }
+    expect(csp(run("/api/sessions"))).toBeNull(); // signed out: the 401
+  });
+
   it("allows eval only in development, for React's dev tools", async () => {
     const { contentSecurityPolicy } = await import("./proxy");
     expect(contentSecurityPolicy("n", true)).toContain("'nonce-n' 'strict-dynamic' 'unsafe-eval'");
