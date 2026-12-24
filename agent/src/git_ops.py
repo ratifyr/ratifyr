@@ -1153,14 +1153,20 @@ async def head_commit(provider: SandboxProvider, thread_id: str) -> str | None:
 async def drop_head_commit(provider: SandboxProvider, thread_id: str, parent: str, path: str) -> bool:
     """Undoes HEAD's commit when its parent is `parent` (never pushed: the caller knows its push failed), keeping
     every other change it made staged and in the tree, and returns `path` to the parent's version (removed when the
-    parent has none). Whether it did; hooks off, like every platform git call."""
+    parent has none). Whether the commit went; hooks off, like every platform git call. The removal runs as the
+    agent: the platform never unlinks in the tree, where a parent directory swapped for a link would aim it at a
+    platform file (fixer_guard._remove)."""
     if not re.fullmatch(r"[0-9a-f]{40}", parent):
         return False
     p = shlex.quote(path)
     result = await provider.exec_in_sandbox(thread_id, _NO_AGENT_GIT + (
         f'[ "$(git rev-parse -q --verify HEAD^)" = {parent} ] && git reset -q --soft {parent} && git reset -q -- {p} && '
-        f"{{ if git cat-file -e HEAD:{p} 2>/dev/null; then git checkout -q -- {p}; else rm -f -- {p}; fi; }}"), runs_as="platform")
-    return bool(result.ok)
+        f"{{ if git cat-file -e HEAD:{p} 2>/dev/null; then git checkout -q -- {p}; else echo absent; fi; }}"), runs_as="platform")
+    if not result.ok:
+        return False
+    if result.stdout.strip() == "absent" and not (await provider.exec_in_sandbox(thread_id, f"rm -f -- {p}", runs_as="agent")).ok:
+        logger.warning("drop_head_commit: %s stays in the tree, uncommitted, for thread_id=%s", path, thread_id)
+    return True
 
 
 async def changed_since(provider: SandboxProvider, thread_id: str, commit: str) -> list[str]:
@@ -2320,8 +2326,18 @@ async def _demo_drop_head_commit() -> None:
     if sh is None or shutil.which("git") is None:
         print("git_ops drop_head_commit self-check: skipped (no sh/git on PATH)")
         return
+    shell = _demo_shell_provider(sh)
+    removals: list[Any] = []
+
+    class _Recording(shell):  # type: ignore[valid-type,misc]
+        """Records who each `rm` runs as."""
+        async def exec_in_sandbox(self, thread_id: str, command: str, **kwargs: Any) -> Any:
+            """Runs command; notes the user of a removal."""
+            if command.startswith("rm "):
+                removals.append(kwargs.get("runs_as"))
+            return await super().exec_in_sandbox(thread_id, command, **kwargs)
     with tempfile.TemporaryDirectory() as repo:
-        provider = _demo_shell_provider(sh)(repo)
+        provider = _Recording(repo)
 
         async def run(command: str) -> str:
             """Runs command in the test repository; asserts it succeeded; its trimmed stdout."""
@@ -2349,6 +2365,7 @@ async def _demo_drop_head_commit() -> None:
         assert await head_commit(provider, "t") != base
         assert await drop_head_commit(provider, "t", base, wf)
         assert await head_commit(provider, "t") == base and not os.path.exists(f"{repo}/{wf}"), "new in the commit: removed"
+        assert removals == ["agent"], "the platform never unlinks in the tree"
         assert await run("git diff --cached --name-only") == "a.json", "the rest stays staged"
         await run(f"{commit} -m routes")
         write(wf, "old\n")
