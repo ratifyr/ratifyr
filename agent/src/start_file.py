@@ -609,7 +609,7 @@ def _demo_production_gap(app: dict[str, Any]) -> None:
     assert "must build the way" in production_gap(web("npx next start -p {port}", "sh -c 'cd ..'"), next_web)
     assert production_gap(web("npx next start -p {port}"), next_web) == "", "the platform's recipe"
     wired = web("npx next start -p {port}")
-    wired["processes"]["web"]["env"] = {"API": "{url:api}/v1", "npm_config_script_shell": "/tmp/x"}
+    wired["processes"]["web"]["env"] = {"API": "{url:api}/v1", "npm_config_script_shell": "/bin/x"}
     assert "must not set npm_config_script_shell to a value" in production_gap(wired, next_web), "values never go in the file"
     wired["processes"]["web"].update(env={"API": "{url:api}/v1"}, port_env="npm_config_userconfig")
     assert "must take its port the platform's way" in production_gap(wired, next_web)
@@ -652,34 +652,34 @@ def _demo_person_authored() -> None:
     """person_authored against a real repository: a person's processes stay theirs through the platform's routes
     commit; the platform's or the agent's process change, a file no person committed, a failing git: the run's."""
     import asyncio
-    import subprocess
     import tempfile
-    from types import SimpleNamespace
 
     from .fixer_guard import _demo_local_sh
 
-    sh = _demo_local_sh()
+    shell = git_ops._demo_shell_provider(_demo_local_sh())
 
-    class _Repo:
-        """A sandbox whose platform exec runs in `root` through a local sh."""
-        def __init__(self, root: str) -> None:
-            self.root = root
-
-        async def exec_in_sandbox(self, _thread: str, cmd: str, **kw: Any) -> Any:
+    class _Repo(shell):  # type: ignore[valid-type,misc]
+        """A sandbox whose platform exec runs in a local directory through a real sh."""
+        async def exec_in_sandbox(self, thread_id: str, cmd: str, **kw: Any) -> Any:
+            """Runs cmd; every person_authored exec is the platform's."""
             assert kw.get("runs_as") == "platform", kw
-            out = subprocess.run([sh, "-c", cmd], cwd=self.root, capture_output=True, text=True)
-            return SimpleNamespace(ok=out.returncode == 0, stdout=out.stdout, stderr=out.stderr, returncode=out.returncode)
+            return await super().exec_in_sandbox(thread_id, cmd, **kw)
 
     with tempfile.TemporaryDirectory() as root:
+        box, theirs = _Repo(root), _demo_lone()
+
+        def run(cmd: str) -> None:
+            """Runs cmd in the repository; asserts it succeeded."""
+            result = asyncio.run(box.exec_in_sandbox("t", cmd, runs_as="platform"))
+            assert result.ok, (cmd, result.stderr)
+
         def commit(app: dict[str, Any], email: str) -> None:
             """Writes `app` as appscan.json and commits it as `email`."""
             with open(f"{root}/{PATH}", "w", encoding="utf-8", newline="\n") as handle:
                 handle.write(dumps(app))
-            subprocess.run([sh, "-c", f"git add {PATH} && git -c user.name=x -c user.email={email} commit -qm c"],
-                           cwd=root, check=True, capture_output=True)
+            run(f"git add {PATH} && git -c user.name=x -c user.email={email} commit -qm c")
 
-        box, theirs = _Repo(root), _demo_lone()
-        subprocess.run([sh, "-c", "git init -q"], cwd=root, check=True)
+        run("git init -q")
         assert not asyncio.run(person_authored(box, "t", theirs)), "no commit at all: the run's"
         drafted = {**theirs, "config": [{"name": "Db"}]}
         commit(drafted, git_ops.COMMIT_AUTHOR_EMAIL)
@@ -692,7 +692,7 @@ def _demo_person_authored() -> None:
         assert not asyncio.run(person_authored(box, "t", moved)), "the agent's change in the tree: the run's"
         commit(moved, git_ops.COMMIT_AUTHOR_EMAIL)
         assert not asyncio.run(person_authored(box, "t", moved)), "the platform's commit of it: the run's too"
-        subprocess.run([sh, "-c", "rm -rf .git"], cwd=root, check=True)
+        run("rm -rf .git")
         assert not asyncio.run(person_authored(box, "t", theirs)), "git fails: the run's"
 
 

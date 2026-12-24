@@ -1557,7 +1557,7 @@ def _demo() -> None:
         s_out = render_html(build_report(replace(base, change={**base.change, "start_file": {
             "stack": "nextjs-dotnet", "differs": diff, "changed": True}}), scope="full"))
         assert "<li>Start file differs from the <code>nextjs-dotnet</code> sample:</li>" in s_out
-        assert re.search(r"<li><code>\+ +(&#34;|&quot;|\")start(&#34;|&quot;|\"): (&#34;|&quot;|\")node &lt;b&gt;x&lt;/b&gt;", s_out), "escaped"
+        assert "node &lt;b&gt;x&lt;/b&gt;" in s_out and "node <b>x</b>" not in s_out, "the diff line is escaped"
         assert "<li><code>appscan.json</code> changed in this run</li>" in s_out
         bare = render_html(build_report(replace(base, change={**base.change, "start_file": {
             "stack": None, "differs": ["no sample for this stack"], "changed": False}}), scope="full"))
