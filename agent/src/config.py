@@ -355,6 +355,12 @@ _SETTINGS: dict[str, _Setting] = {
         "On (default) skips a paid discovery turn per lap once a launch is proven; turn off only if a stale cache is suspected of masking a real app-source change.",
         "true/false",
     ),
+    "AIDW_START_FILE_DIFF_LINES_MAX": _Setting(
+        "int", "AIDW_START_FILE_DIFF_LINES_MAX", "40", "e2e",
+        "Lines of the diff between a repository's appscan.json and its stack sample that the Metrics Report's review row shows.",
+        "Higher shows more of a large difference in the report and the PR; lower keeps the row short (the rest is counted as 'N more').",
+        "lines, positive",
+    ),
     "AIDW_FAKE_IDP_READY_TIMEOUT_SECONDS": _Setting(
         "int", "AIDW_FAKE_IDP_READY_TIMEOUT_SECONDS", "20", "e2e",
         "How long e2e waits for the local test identity provider to answer its discovery document before giving up.",

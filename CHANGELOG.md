@@ -8,6 +8,14 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Added
 
+- **The start file**: the end-to-end stage boots the app from `appscan.json` at the repository root, the
+  checked file every process's build, start, port and readiness come from (appscan's schema). A
+  repository without one gets a draft from what discovery finds (the development commands, the
+  production recipes, the API address and `WEB_ORIGIN` wiring), written to the repository once every
+  process answered. A start file that breaks a rule fails the run's "app startup" check with every
+  problem named. Each process waits for readiness at its declared path and status (any HTTP answer when
+  none is declared), and the production boot runs each process's production build and start with the
+  production switches set last, so no file can boot the scan target as Development.
 - **The scan box**: the full check (Code Health and every live-tree scan) runs in a short-lived
   container of its own, started from the pinned ratifyr/images codescan image, with a read-only copy
   of the code, no network and no credentials. Moving the scan image's digest (`AIDW_SCAN_IMAGE`)

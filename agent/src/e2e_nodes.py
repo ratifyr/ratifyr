@@ -53,7 +53,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from pydantic import Field
 
-from . import agent_sweep, app_config, app_discovery, config_harvest, prod_boot
+from . import agent_sweep, app_config, app_discovery, config_harvest, prod_boot, start_file
 from . import config as workflow_config
 from . import access_rules, fake_idp, fixer_guard, git_ops, sandbox_env, model_config, repo_auth_settings, repo_design_settings, repo_files, repo_test_config, repo_test_users, route_model, run_failure, session_store, spec_ledger
 from . import app_scan
@@ -1725,7 +1725,9 @@ def _config_keys_from_boot_error(log_tail: str) -> list[str]:
     return found
 
 
-async def _wait_ready(provider: Any, thread_id: str, port: int, timeout_seconds: int | None = None) -> bool:
+async def _wait_ready(
+    provider: Any, thread_id: str, port: int, timeout_seconds: int | None = None, ready: dict[str, Any] | None = None,
+) -> bool:
     """True once the port SPEAKS HTTP -- any status code, not necessarily a successful one.
 
     Deliberately not `curl -sf`: -f makes curl exit non-zero on 4xx/5xx, so an API whose routes are
@@ -1738,16 +1740,23 @@ async def _wait_ready(provider: Any, thread_id: str, port: int, timeout_seconds:
     unaffected) -- probe_candidate_boot passes its own, smaller AIDW_TECH_STACK_BOOT_PROBE_TIMEOUT_
     SECONDS instead, since a tech-stack-stage startability check has a different (tighter, per-
     candidate, human-waiting-on-a-tab) budget than e2e's own multi-service boot.
+
+    `ready`: a start-file step's readiness (appscan.launch: {url, status}). Its path is probed, on
+    localhost as always (a dev server bound to localhost may not answer on 127.0.0.1), and a declared
+    status must be the one answered; with none, any HTTP answer counts, as above.
     """
     limit = workflow_config.E2E_APP_READY_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    path = urllib.parse.urlsplit(str((ready or {}).get("url") or "")).path.rstrip("/")
+    want = str((ready or {}).get("status") or "")
     for _ in range(max(1, limit // 3)):
         # A platform HTTP probe (R5): the platform's curl, -q first so no .curlrc is read.
         probe = await provider.exec_in_sandbox(
             thread_id,
-            f"curl -q -s -o /dev/null -m 5 -w '%{{http_code}}' http://localhost:{port} 2>/dev/null || true",
+            f"curl -q -s -o /dev/null -m 5 -w '%{{http_code}}' {shlex.quote(f'http://localhost:{port}{path}')} 2>/dev/null || true",
             runs_as="platform",
         )
-        if (probe.stdout or "").strip() not in ("", "000"):
+        code = (probe.stdout or "").strip()
+        if code == want if want else code not in ("", "000"):
             return True
         await asyncio.sleep(3)
     return False
@@ -1905,6 +1914,7 @@ def _startable_candidates(candidates: list[dict[str, Any]]) -> tuple[list[dict[s
 
 async def _hydrate_proven_launch(
     provider: Any, thread_id: str, state: dict[str, Any], e2e: dict[str, Any], app: dict[str, Any], requested_port: int,
+    *, from_file: bool = False,
 ) -> bool:
     """Task 6 (requirement 4): a FRESH e2e attempt (a rewind, a retry, a resumed run) starts the
     in-memory proven-launch cache cold every time, paying the discovery turn again even when the exact
@@ -1917,8 +1927,9 @@ async def _hydrate_proven_launch(
     manifest-persisted proven-launch cache (an earlier e2e attempt THIS run, or a past run's, that
     got as far as `_cache_proven_launch`). Only when the in-memory cache is itself empty --
     a lap that already proved something THIS attempt always wins, unchanged.
-    Returns whether the hydrated value came from boot evidence."""
-    if not workflow_config.AIDW_E2E_REUSE_PROVEN_LAUNCH or e2e.get("proven_start_command"):
+    Returns whether the hydrated value came from boot evidence. Never with a start file (`from_file`): it
+    names how every process starts, and a hydrated command would only stand in for the route report."""
+    if from_file or not workflow_config.AIDW_E2E_REUSE_PROVEN_LAUNCH or e2e.get("proven_start_command"):
         return False
     boot_evidence_hint = (
         None if is_greenfield_repo(state) or e2e.get("boot_evidence_exhausted")
@@ -1935,6 +1946,7 @@ async def _hydrate_proven_launch(
 
 async def _discover_launch(
     state: dict[str, Any], e2e: dict[str, Any], app: dict[str, Any], *, run_id: Any, thread_id: str, requested_port: int,
+    from_file: bool = False,
 ) -> tuple[Any, int, str, bool]:
     """(launch, port, start_command, used_proven_launch). Skips the paid GHCP proving turn when a
     previous lap THIS stage attempt already proved a start_command/port pair boots and answers (see the
@@ -1988,6 +2000,10 @@ async def _discover_launch(
         start_command = _with_port_env(
             _scanned_launch_command(app), port, str(app.get("runtime") or "")
         )
+    if from_file:
+        # A start file boots every process: the turn's routes are what this attempt keeps, and the
+        # primary process runs on the port chosen for it (the IdP's redirect URIs name it).
+        port = requested_port
     return launch, port, start_command, used_proven_launch
 
 
@@ -2754,6 +2770,167 @@ async def _boot_primary_app(
     return ready
 
 
+async def _attempt_start_file(
+    provider: Any, thread_id: str, state: dict[str, Any], e2e: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str]:
+    """This attempt's start file (appscan Step 5): the repository's appscan.json, read fresh every attempt (a
+    boot-failure fix lap may have changed it); else a draft (start_file.draft: the stack's sample, else the
+    development commands app_discovery found with the production recipes), written once its boot proves it
+    (_boot_from_start_file). Returns (file, ""); (None, why) when the repository's own file cannot be used, which
+    is this attempt's "app startup" failure; (None, "") when nothing can start (the candidates path reports it)."""
+    app_file, why = await start_file.read(provider, thread_id)
+    e2e["start_file_drafted"] = False
+    if app_file is not None:
+        return app_file, ""
+    if why != "absent":
+        return None, f"the start file {start_file.PATH} cannot be used: {why}"
+    tech_stack = (state.get("stages") or {}).get("tech-stack", {}).get("approved_content") or {}
+    drafted = start_file.draft(
+        e2e.get("app_candidates") or [], await _api_env_names(provider, thread_id), tech_stack.get("catalog_stack"),
+    )
+    e2e["start_file_drafted"] = drafted is not None
+    return drafted, ""
+
+
+def _attempt_apps(
+    e2e: dict[str, Any], app_file: dict[str, Any] | None, file_error: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """(startable, app) for this attempt. With a start file: its primary process alone, as the app the suite drives
+    (the file wires its own processes: no supporting-service discovery, no API env names). A file that cannot be
+    used: none (the attempt fails "app startup"). Otherwise app_discovery's candidates (_startable_candidates)."""
+    if file_error:
+        return [], None
+    if app_file is None:
+        return _startable_candidates(e2e.get("app_candidates") or [])
+    name = start_file.primary(app_file)
+    process = app_file["processes"][name]
+    app = {"name": name, "path": process["cwd"], "likely_class": "web" if process["tier"] == "ui" else "api"}
+    return [app], app
+
+
+async def _boot_development(
+    provider: Any, thread_id: str, e2e: dict[str, Any], app_slot: contextlib.AsyncExitStack, *,
+    app_file: dict[str, Any] | None, startable: list[dict[str, Any]], app: dict[str, Any], reserved_ports: set[int],
+    requested_port: int, port: int, start_command: str, base_start_command: str, routes: list[str], launch: Any,
+    used_proven_launch: bool, hydrated_via_boot_evidence: bool, sess_row: dict[str, Any] | None, api_env_names: list[str],
+) -> list[dict[str, Any]] | None:
+    """The development boot, every process up and answering: from the start file (_boot_from_start_file), else the
+    discovered supporting services then the primary app. Returns the production boot's plan on the same ports, or
+    None when a process never answered (`e2e` carries the failure)."""
+    # From the first boot until _finalize_run, this attempt's apps are agent work in flight: the
+    # slot keeps any end-of-turn sweep off them (it waits for the slot), and _finalize_run's own
+    # sweep, after releasing it, is what stops them.
+    await app_slot.enter_async_context(agent_sweep.agent_slot(thread_id, "agent:app"))
+    if app_file is not None:
+        plan = await _boot_from_start_file(
+            provider, thread_id, e2e, app_file, port=port, reserved_ports=reserved_ports, sess_row=sess_row,
+        )
+        if plan is not None and not used_proven_launch:
+            # The route report is what a later lap reuses; the file, not this marker, says how it starts.
+            _cache_proven_launch(e2e, start_file.PATH, port, routes, list(launch.api_routes or []))
+        return plan
+
+    booted = await _boot_supporting_services(
+        provider, thread_id, e2e, startable=startable, app=app, reserved_ports=reserved_ports, requested_port=requested_port,
+    )
+    if booted is None:
+        return None
+    booted_services, tiers = booted
+    # Boot order is no longer meaningful after the retry pass, but url ORDER still is: service_urls
+    # keeps the single-service fallback below pointing at the one service a repo actually has.
+    service_urls = [url for _candidate, url in booted_services]
+    # Persisted for the auth gate below (API probes go to the service that owns them -- a Blazor
+    # UI port would 404 every /api/* probe, a false pass) and for the exit report.
+    e2e["service_urls"] = service_urls
+
+    api_prefix = _api_env_prefix(api_env_names, booted_services, service_urls)
+    start_command = f"{api_prefix}{start_command}"
+    ready = await _boot_primary_app(
+        provider, thread_id, e2e, start_command=start_command, base_start_command=base_start_command, port=port,
+        routes=routes, launch=launch, used_proven_launch=used_proven_launch,
+    )
+    if not ready:
+        await _record_app_boot_failure(
+            provider, thread_id, e2e, port=port, used_proven_launch=used_proven_launch,
+            hydrated_via_boot_evidence=hydrated_via_boot_evidence, sess_row=sess_row,
+        )
+        return None
+    tiers.append((app, port, api_prefix, start_command))
+    return _production_plan(tiers)
+
+
+async def _boot_from_start_file(
+    provider: Any, thread_id: str, e2e: dict[str, Any], app_file: dict[str, Any], *,
+    port: int, reserved_ports: set[int], sess_row: dict[str, Any] | None,
+) -> list[dict[str, Any]] | None:
+    """Every process of the start file booted for development in its dependency order (start_file.steps), each on
+    a verified-free port -- the primary on `port`, the one AUTH_URL and the IdP's redirect URIs name -- with the
+    development switches set last (start_file.dev_command), and waited for at its `ready` path and status. The
+    file's own env wires the processes ({url:x}, {origin:x}). A drafted file is written once every process
+    answered. Returns the production plan on the same ports (_start_file_plan), or None when a process never
+    answered: the primary's failure is "app readiness" (_record_app_boot_failure), another's "<name> readiness"."""
+    primary = start_file.primary(app_file)
+    ports = {primary: port}
+    for name in app_file["processes"]:
+        if name != primary:
+            ports[name] = await _pick_free_port(provider, thread_id, 0, reserved_ports)
+            reserved_ports.add(ports[name])
+    steps = start_file.steps(app_file, "dev", ports, PROD_OUT_ROOT)
+    # For the auth gate (API probes go to the process that owns them) and the exit report.
+    e2e["service_urls"] = [s["url"] for s in steps if s["name"] != primary]
+    head, tail = workflow_config.E2E_BOOT_FAILURE_LOG_HEAD_CHARS, workflow_config.E2E_BOOT_FAILURE_LOG_TAIL_CHARS
+    for index, step in enumerate(steps, start=1):
+        is_primary = step["name"] == primary
+        log = workflow_config.E2E_APP_LOG_PATH if is_primary else f"agent-work/e2e-service-{index}.log"
+        await _boot_process(provider, thread_id, start_file.dev_command(step, _DEBUG_BOOT_ENV), log,
+                            "e2e-app" if is_primary else f"e2e-service-{index}")
+        if await _wait_ready(provider, thread_id, step["port"], ready=step["ready"]):
+            continue
+        if is_primary:
+            await _record_app_boot_failure(provider, thread_id, e2e, port=step["port"], used_proven_launch=False,
+                                           hydrated_via_boot_evidence=False, sess_row=sess_row)
+            return None
+        log_tail = await _boot_log_tail(provider, thread_id, log, head, tail)
+        e2e.update(status="failed", total=0, passed=0, screenshots=[], failed_tests=[{
+            "title": f"{step['name']} readiness",
+            "error": (f"the {step['tier']} process {step['name']} of {start_file.PATH} ({step['cwd']}) never answered "
+                      f"at {step['ready']['url']} within {workflow_config.E2E_APP_READY_TIMEOUT_SECONDS}s, so the app "
+                      f"would be exercised against a dead backend -- log tail:\n{log_tail}"),
+        }])
+        return None
+    if e2e.get("start_file_drafted"):
+        try:
+            await start_file.write(provider, thread_id, app_file, "ai-dev-workflow: start file (drafted)")
+        except Exception:  # noqa: BLE001 -- the boot stands; the next attempt drafts it again
+            logger.warning("e2e: the drafted start file could not be written for thread_id=%s", thread_id, exc_info=True)
+    return _start_file_plan(app_file, ports)
+
+
+def _start_file_plan(app_file: dict[str, Any], ports: dict[str, int]) -> list[dict[str, Any]]:
+    """The production boot of the start file on the development boot's ports, in its order: per process its build
+    (its out dir cleared first) and start with the production switches set last (P21), its log, its readiness, its
+    tier and whether it is the primary -- the shape _production_plan gives. A process with no production start of
+    its own (start_file.development_only) boots its development command, labelled "development" (P9). Pure."""
+    prod = start_file.steps(app_file, "prod", ports, PROD_OUT_ROOT)
+    dev = {s["name"]: s for s in start_file.steps(app_file, "dev", ports, PROD_OUT_ROOT)}
+    primary = start_file.primary(app_file)
+    plan: list[dict[str, Any]] = []
+    for index, step in enumerate(prod, start=1):
+        name = step["name"]
+        entry = {"candidate": {"path": step["cwd"], "name": name}, "port": step["port"], "tier": step["tier"],
+                 "primary": name == primary, "ready": step["ready"], "log": f"agent-work/e2e-prod-{index}.log"}
+        if start_file.development_only(app_file, name):
+            plan.append({**entry, "boot": "development", "build": None, "env": _DEBUG_BOOT_ENV,
+                         "start": start_file.dev_command(dev[name], _DEBUG_BOOT_ENV)})
+            continue
+        built = start_file.build_command(step, _PROD_BOOT_ENV)
+        inner = f"rm -rf {shlex.quote(f'{PROD_OUT_ROOT}/{name}')} && ({built})" if built else ""
+        plan.append({**entry, "boot": "production", "env": _PROD_BOOT_ENV,
+                     "build": f"env {_PROD_BOOT_ENV} sh -c {shlex.quote(inner)} > {shlex.quote(entry['log'])} 2>&1" if built else None,
+                     "start": start_file.boot_command(step, _PROD_BOOT_ENV)})
+    return plan
+
+
 async def _prepare_suite_run(provider: Any, thread_id: str, e2e: dict[str, Any]) -> tuple[str, str] | None:
     """(runner, config_dir) once the browsers are aliased and the previous attempt's results are gone,
     or None when no playwright runner resolves (`e2e` carries the escalation)."""
@@ -3154,7 +3331,7 @@ async def _boot_env_and_hold(
 
 async def _attempt_boot_env(
     provider: Any, thread_id: str, e2e: dict[str, Any], *, app: dict[str, Any], startable: list[dict[str, Any]],
-    sess_row: dict[str, Any] | None, idp_overrides: dict[str, str],
+    sess_row: dict[str, Any] | None, idp_overrides: dict[str, str], app_file: dict[str, Any] | None = None,
 ) -> tuple[list[str], Any, Any]:
     """This attempt's boot env: the names the app reads to find its backend (only when there is one), the
     repo's config list written with the platform's values last, and the hold a setting the app needs to start
@@ -3162,7 +3339,9 @@ async def _attempt_boot_env(
     # The env names the app reads to find its backend, exported below once the supporting services are
     # up (only when there is one). Found now, before the env is written: this boot supplies them, so a
     # listed one is never blank for it (I3).
-    api_env_names = await _api_env_names(provider, thread_id) if any(a is not app for a in startable) else []
+    # With a start file, the names its processes' env sets (the file's wiring supplies them).
+    api_env_names = (start_file.env_names(app_file) if app_file is not None
+                     else await _api_env_names(provider, thread_id) if any(a is not app for a in startable) else [])
 
     # A platform-owned identity name only ever comes from the platform. Always written, empty or not:
     # every boot below gets exactly this env, never an earlier lap's.
@@ -3249,7 +3428,8 @@ async def _e2e_run_attempt(
     # fallback: _finalize_run re-stamps it with the commit of the tree the app actually ran on.
     e2e["commit"] = await git_ops.head_commit(provider, thread_id)
 
-    startable, app = _startable_candidates(e2e.get("app_candidates") or [])
+    app_file, file_error = await _attempt_start_file(provider, thread_id, state, e2e)
+    startable, app = _attempt_apps(e2e, app_file, file_error)
 
     # Tree housekeeping as the agent: the platform never writes through a path the agent can
     # redirect (R5), and the agent may change these anyway.
@@ -3264,7 +3444,8 @@ async def _e2e_run_attempt(
     if app is None:
         e2e.update(
             status="failed", total=0, passed=0, screenshots=[],
-            failed_tests=[{"title": "app startup", "error": "no application with a start_command was found for e2e to exercise"}],
+            failed_tests=[{"title": "app startup",
+                           "error": file_error or "no application with a start_command was found for e2e to exercise"}],
         )
         return await _finalize_run(provider, thread_id, e2e, app_slot)
 
@@ -3288,9 +3469,11 @@ async def _e2e_run_attempt(
         provider, thread_id, int(app.get("port") or 0), reserved_ports
     )
     reserved_ports.add(requested_port)
-    hydrated_via_boot_evidence = await _hydrate_proven_launch(provider, thread_id, state, e2e, app, requested_port)
+    hydrated_via_boot_evidence = await _hydrate_proven_launch(
+        provider, thread_id, state, e2e, app, requested_port, from_file=app_file is not None,
+    )
     launch, port, start_command, used_proven_launch = await _discover_launch(
-        state, e2e, app, run_id=run_id, thread_id=thread_id, requested_port=requested_port,
+        state, e2e, app, run_id=run_id, thread_id=thread_id, requested_port=requested_port, from_file=app_file is not None,
     )
     # `port` can differ from `requested_port` (a cache hit or a GHCP report naming a different one),
     # so it must join `reserved_ports` too -- otherwise a supporting service picked below could be
@@ -3334,42 +3517,19 @@ async def _e2e_run_attempt(
 
     api_env_names, app_env, hold = await _attempt_boot_env(
         provider, thread_id, e2e, app=app, startable=startable, sess_row=sess_row, idp_overrides=idp_overrides,
+        app_file=app_file,
     )
     if hold:
         return await _hold_for_config(provider, thread_id, state, e2e, app_slot, hold)
 
-    # From the first boot until _finalize_run, this attempt's apps are agent work in flight: the
-    # slot keeps any end-of-turn sweep off them (it waits for the slot), and _finalize_run's own
-    # sweep, after releasing it, is what stops them.
-    await app_slot.enter_async_context(agent_sweep.agent_slot(thread_id, "agent:app"))
-
-    booted = await _boot_supporting_services(
-        provider, thread_id, e2e, startable=startable, app=app, reserved_ports=reserved_ports, requested_port=requested_port,
+    plan = await _boot_development(
+        provider, thread_id, e2e, app_slot, app_file=app_file, startable=startable, app=app,
+        reserved_ports=reserved_ports, requested_port=requested_port, port=port, start_command=start_command,
+        base_start_command=base_start_command, routes=routes, launch=launch, used_proven_launch=used_proven_launch,
+        hydrated_via_boot_evidence=hydrated_via_boot_evidence, sess_row=sess_row, api_env_names=api_env_names,
     )
-    if booted is None:
+    if plan is None:
         return await _finalize_run(provider, thread_id, e2e, app_slot)
-    booted_services, tiers = booted
-    # Boot order is no longer meaningful after the retry pass, but url ORDER still is: service_urls
-    # keeps the single-service fallback below pointing at the one service a repo actually has.
-    service_urls = [url for _candidate, url in booted_services]
-    # Persisted for the auth gate below (API probes go to the service that owns them -- a Blazor
-    # UI port would 404 every /api/* probe, a false pass) and for the exit report.
-    e2e["service_urls"] = service_urls
-
-    api_prefix = _api_env_prefix(api_env_names, booted_services, service_urls)
-    start_command = f"{api_prefix}{start_command}"
-    ready = await _boot_primary_app(
-        provider, thread_id, e2e, start_command=start_command, base_start_command=base_start_command, port=port,
-        routes=routes, launch=launch, used_proven_launch=used_proven_launch,
-    )
-
-    if not ready:
-        await _record_app_boot_failure(
-            provider, thread_id, e2e, port=port, used_proven_launch=used_proven_launch,
-            hydrated_via_boot_evidence=hydrated_via_boot_evidence, sess_row=sess_row,
-        )
-        return await _finalize_run(provider, thread_id, e2e, app_slot)
-    tiers.append((app, port, api_prefix, start_command))
 
     prepared = await _prepare_suite_run(provider, thread_id, e2e)
     if prepared is None:
@@ -3389,7 +3549,7 @@ async def _e2e_run_attempt(
     # signed-out probe, the page-state probe). The production boot (P2, P3, P9) replaces the dev app
     # on the same ports; the appscan checks measure it.
     hold, saved = await _production_boot_checks(
-        provider, thread_id, state, e2e, app_slot, tiers=tiers, idp_overrides=idp_overrides,
+        provider, thread_id, state, e2e, app_slot, plan=plan, idp_overrides=idp_overrides,
         api_env_names=api_env_names, sess_row=sess_row, personas=personas, config_dir=config_dir,
         runner=runner, routes=routes, anonymous=anonymous,
     )
@@ -3892,7 +4052,7 @@ async def _boot_production_tiers(
     for index, t in enumerate(plan, start=1):
         record["log"] = t["log"]
         await _boot_process(provider, thread_id, t["start"], t["log"], f"e2e-prod-{index}", env=t["env"])
-        if not await _wait_ready(provider, thread_id, t["port"]):
+        if not await _wait_ready(provider, thread_id, t["port"], ready=t.get("ready")):
             log_tail = await _boot_log_tail(provider, thread_id, t["log"], head, tail)
             _prod_boot_failed(
                 e2e, record,
@@ -3947,8 +4107,8 @@ def _production_boot_record(plan: list[dict[str, Any]], e2e: E2EState) -> dict[s
     what _fix_log_path reads. Pure."""
     return {
         "status": "failed", "error": None,
-        "tiers": [{"path": str(t["candidate"].get("path") or "."), "port": t["port"], "boot": t["boot"], "log": t["log"]}
-                  for t in plan],
+        "tiers": [{"path": str(t["candidate"].get("path") or "."), "port": t["port"], "boot": t["boot"], "log": t["log"],
+                   **({"tier": t["tier"]} if t.get("tier") else {})} for t in plan],
         # What _fix_log_path reads: this phase's log, and how many failures the dev checks left.
         "log": None, "failures_before": len(e2e.get("failed_tests") or []),
     }
@@ -3956,13 +4116,13 @@ def _production_boot_record(plan: list[dict[str, Any]], e2e: E2EState) -> dict[s
 
 async def _production_boot_checks(
     provider: Any, thread_id: str, state: dict[str, Any], e2e: E2EState, app_slot: contextlib.AsyncExitStack, *,
-    tiers: list[tuple[dict[str, Any], int, str, str]], idp_overrides: dict[str, str], api_env_names: list[str],
+    plan: list[dict[str, Any]], idp_overrides: dict[str, str], api_env_names: list[str],
     sess_row: dict[str, Any] | None, personas: list[dict[str, Any]], config_dir: str, runner: str,
     routes: list[str], anonymous: list[str],
 ) -> tuple[str | None, set[str]]:
     """The production boot (design 2026-10-24), after every development-boot check: stop the dev app,
     write the app env again and hold on a blank required value (P22: before the build, which reads it),
-    build each tier (_production_plan), boot each on its development port (P2: AUTH_URL and the IdP's
+    build each tier (`plan`: _production_plan's, or _start_file_plan's), boot each on its development port (P2: AUTH_URL and the IdP's
     redirect URIs stay valid), and sign the personas in afresh (P3). Returns (the config hold's reason,
     else None -- the caller holds; the persona sessions saved on this boot, which _production_scans loads);
     everything else lands on `e2e`. The appscan checks of this boot (Lighthouse, the UI probe, the route
@@ -3972,7 +4132,6 @@ async def _production_boot_checks(
     then measures no Lighthouse (None, never the development boot's score) and no UI probe, and
     e2e["prod_boot"] says why. A build whose lock wait ran out never ran -- a platform fault: cannot_verify, never a fix lap.
     The apps booted here run until _finalize_run, held by the attempt's app slot."""
-    plan = _production_plan(tiers)
     record = _production_boot_record(plan, e2e)
     e2e["prod_boot"] = record
 
@@ -3996,7 +4155,7 @@ async def _production_boot_checks(
     if not await _boot_production_tiers(provider, thread_id, e2e, record, plan):
         return None, set()
     record["status"] = "booted"
-    primary = plan[-1]  # the app the suite drives: booted last
+    primary = next((t for t in plan if t.get("primary")), plan[-1])  # the app the suite drives: marked, else booted last
     record["log"] = primary["log"]  # what a sign-in or Lighthouse failure points the fixer at
 
     saved = await _production_sign_in(
@@ -4177,7 +4336,8 @@ def _prod_scan_target_rows(
     targets: list[dict[str, Any]] = []
     for tier in booted:
         tier_path = str(tier.get("path") or ".")
-        is_api = class_by_path.get(tier_path) in ("api", "azure_function")
+        # A start-file tier says what it is; a discovered one, its candidate's class.
+        is_api = tier["tier"] == "api" if tier.get("tier") else class_by_path.get(tier_path) in ("api", "azure_function")
         credential = None
         if is_api and bearer:
             credential = {"kind": "bearer", "header_value": bearer}
@@ -4872,7 +5032,8 @@ def _run_attempt_source() -> str:
     """_e2e_run_attempt as the steps it runs, its helpers inlined where they are called."""
     return _inlined_source(_e2e_run_attempt, (
         _attempt_boot_env, _boot_env_and_hold, _suite_and_development_checks,
-        _startable_candidates, _hydrate_proven_launch, _discover_launch, _widened_routes, _start_test_idp,
+        _attempt_start_file, _attempt_apps, _startable_candidates, _hydrate_proven_launch, _discover_launch,
+        _widened_routes, _start_test_idp, _boot_development, _boot_from_start_file,
         _boot_supporting_services, _api_env_prefix, _boot_primary_app, _record_app_boot_failure,
         _prepare_suite_run, _run_suite, _audit_route_states, _suite_infra_failure, _parsed_report,
         _harvest_screenshots, _flag_blank_screenshots, _development_checks, _append_failures, _record_wireframe_coverage,
@@ -5173,7 +5334,7 @@ class _ProdBootFixture:
             async with contextlib.AsyncExitStack() as slot:
                 await slot.enter_async_context(agent_sweep.agent_slot(self.tid, "agent:app"))  # the dev boot's apps
                 hold, self.saved = await _production_boot_checks(
-                    sbx, self.tid, {"run_id": "r1"}, e2e, slot, tiers=self.tiers(primary), idp_overrides={"AUTH_URL": "http://localhost:3100"},
+                    sbx, self.tid, {"run_id": "r1"}, e2e, slot, plan=_production_plan(self.tiers(primary)), idp_overrides={"AUTH_URL": "http://localhost:3100"},
                     api_env_names=["API_BASE_URL"], sess_row={"owner": "o", "repo": "r"}, personas=self.personas,
                     config_dir="apps/web", runner="global", routes=["/", "/admin"], anonymous=["/"],
                 )
@@ -5478,7 +5639,7 @@ def _demo_production_boot_crash(fx: _ProdBootFixture) -> None:
         await slot.enter_async_context(agent_sweep.agent_slot(tid, "agent:app"))
         e2e = {**default_e2e_state(), "suite": False}
         await _production_boot_checks(
-            crashing, tid, {}, e2e, slot, tiers=tiers(), idp_overrides={"AUTH_URL": "http://localhost:3100"},
+            crashing, tid, {}, e2e, slot, plan=_production_plan(tiers()), idp_overrides={"AUTH_URL": "http://localhost:3100"},
             api_env_names=["API_BASE_URL"], sess_row=None, personas=[], config_dir="", runner="global",
             routes=["/"], anonymous=[],
         )
@@ -6729,9 +6890,11 @@ def _demo_waiting_on_config(route_after_run: Any) -> None:
     # names (listable: production needs them) are found before the env is written and passed to it --
     # the very list exported later; the fixed names (the port, WEB_ORIGIN, the debug switches) are the
     # harness's, never listed at all (config_names._PLATFORM_HARNESS_NAMES).
-    names_at = run_src.index("api_env_names = await _api_env_names(provider, thread_id)")
+    names_at = run_src.index("else await _api_env_names(provider, thread_id) if any(a is not app for a in startable)")
     assert names_at < env_at and "supplied=api_env_names" in run_src[env_at:required_at], run_src[env_at:required_at]
-    assert run_src.count("_api_env_names(") == 1 and "for name in api_env_names" in run_src
+    # The other call is the start-file draft's, which wires the same names to {url:<api>} in the file.
+    assert run_src.count("_api_env_names(") == 2 and "for name in api_env_names" in run_src
+    assert run_src.count("start_file.draft(\n        e2e.get(\"app_candidates\") or [], await _api_env_names(provider, thread_id)") == 1
     exported = [a.split("=", 1)[0] for a in _DEBUG_BOOT_ENV.split()] + ["WEB_ORIGIN"] + [
         _with_port_env("x", 1, rt).split()[1].split("=", 1)[0] for rt in ("node", "dotnet")]
     assert "export WEB_ORIGIN=" in run_src and set(exported) >= {"PORT", "ASPNETCORE_URLS"}, exported
@@ -7708,6 +7871,179 @@ def _demo_failure_record() -> None:
     assert kept == [True, False, True], kept
 
 
+_DEMO_PAIR = [
+    {"name": "web", "path": "apps/web", "likely_class": "web", "runtime": "node", "framework": "next", "start_command": "npm run dev"},
+    {"name": "Api", "path": "apps/api", "likely_class": "api", "runtime": "dotnet", "framework": "aspnet",
+     "source": "apps/api/Api.csproj", "start_command": "dotnet run"},
+]
+
+
+def _demo_start_file_attempt(drafted: dict[str, Any]) -> None:
+    """The attempt's start file: the repository's; a draft when it has none; none (with why) when it cannot be
+    used; and the app the suite drives in each case."""
+    import asyncio
+    from unittest.mock import patch
+
+    from appscan import app as appscan_app
+
+    state = {"stages": {"tech-stack": {"approved_content": {"catalog_stack": "nextjs-dotnet"}}}}
+
+    async def names(_p: Any, _t: str) -> list[str]:
+        """The backend names the UI reads."""
+        return ["API_BASE_URL"]
+
+    cases = (((appscan_app._example(), ""), appscan_app._example(), ""), ((None, "absent"), drafted, ""),
+             ((None, "appscan.json: processes.web: x"), None, "the start file appscan.json cannot be used: appscan.json: processes.web: x"))
+    for read, want, why in cases:
+        async def fake_read(_p: Any, _t: str, read: Any = read) -> Any:
+            """The read this case gives."""
+            return read
+        e2e: dict[str, Any] = {"app_candidates": _DEMO_PAIR}
+        with patch.object(start_file, "read", fake_read), patch(f"{__name__}._api_env_names", names), \
+                patch.object(start_file, "sample", lambda stack: None):
+            got = asyncio.run(_attempt_start_file(None, "t", state, e2e))
+        assert got == (want, why) and e2e["start_file_drafted"] == (read[1] == "absent"), (got, e2e)
+    assert _attempt_apps({"app_candidates": _DEMO_PAIR}, None, "bad") == ([], None), "a file that cannot be used starts nothing"
+    assert _attempt_apps({"app_candidates": _DEMO_PAIR}, drafted, "")[1] == {"name": "web", "path": "apps/web", "likely_class": "web"}
+    assert _attempt_apps({"app_candidates": _DEMO_PAIR}, None, "")[1]["path"] == "apps/web", "no file: the candidates"
+
+
+def _demo_start_file_plan(drafted: dict[str, Any]) -> None:
+    """The production plan from the start file: builds and starts with the production switches last, the
+    primary and tiers marked, a static SPA booted as development; the record and the scan rows keep the tier."""
+    plan = _start_file_plan(drafted, {"api": 3101, "web": 3100})
+    api, web = plan
+    assert (api["candidate"]["name"], web["candidate"]["name"]) == ("api", "web") and web["primary"] and not api["primary"]
+    assert api["tier"] == "api" and web["tier"] == "ui" and api["boot"] == web["boot"] == "production" and api["env"] == _PROD_BOOT_ENV
+    assert api["build"].startswith(f"env {_PROD_BOOT_ENV} sh -c ") and api["build"].endswith(" > agent-work/e2e-prod-1.log 2>&1")
+    inner = shlex.split(api["build"])[len(_PROD_BOOT_ENV.split()) + 3]
+    assert inner.startswith(f"rm -rf {PROD_OUT_ROOT}/api && (cd apps/api && export WEB_ORIGIN=http://localhost:3100"), inner
+    assert inner.index("ASPNETCORE_URLS=http://127.0.0.1:3101") < inner.index("ASPNETCORE_ENVIRONMENT=Production") < inner.index("dotnet publish"), inner
+    assert api["start"].endswith(f"&& cd {PROD_OUT_ROOT}/api && dotnet Api.dll") and "export DOTNET_ENVIRONMENT=Production" in api["start"]
+    assert web["start"].endswith("&& npx next start -p 3100") and "export API_BASE_URL=http://127.0.0.1:3101" in web["start"]
+    spa = start_file.draft([{"path": ".", "likely_class": "web", "framework": "angular", "start_command": "npm start"}], [])
+    assert spa is not None
+    (only,) = _start_file_plan(spa, {"web": 3100})
+    assert only["boot"] == "development" and only["build"] is None and only["env"] == _DEBUG_BOOT_ENV, only
+    assert only["start"].endswith("&& npm start") and "ASPNETCORE_ENVIRONMENT=Development" in only["start"], only
+    record = _production_boot_record(plan, {})
+    assert [t["tier"] for t in record["tiers"]] == ["api", "ui"] and record["tiers"][1]["path"] == "apps/web"
+    rows = _prod_scan_target_rows([{"path": ".", "port": 1, "tier": "api"}], {".": "web"}, {}, "c=1", "b")
+    assert rows[0]["tier"] == "api" and rows[0]["credential"] == {"kind": "bearer", "header_value": "b"}, "the file's tier wins"
+
+
+class _DemoFileBoot:
+    """The development boot from a start file with the processes on `dead` ports never answering: records each
+    boot (command, log, name) and each start-file write."""
+
+    def __init__(self, dead: set[int]) -> None:
+        """No boots or writes yet; ports 3101, 3102, ... for the processes besides the primary."""
+        self.dead, self.booted, self.written = dead, [], []
+        self.ports = iter(range(3101, 3110))
+
+    async def pick(self, _p: Any, _t: str, _want: int, _reserved: Any = None) -> int:
+        """The next free port."""
+        return next(self.ports)
+
+    async def proc(self, _p: Any, _t: str, command: str, log: str, name: str, env: str = _DEBUG_BOOT_ENV) -> None:
+        """A boot, recorded."""
+        self.booted.append((command, log, name))
+
+    async def ready(self, _p: Any, _t: str, port: int, timeout_seconds: Any = None, ready: Any = None) -> bool:
+        """Readiness at the step's own URL: every port but a dead one answers."""
+        assert ready["url"] == f"http://127.0.0.1:{port}/", ready
+        return port not in self.dead
+
+    async def failure(self, _p: Any, _t: str, e2e: dict[str, Any], **kw: Any) -> None:
+        """The primary's readiness failure, as _record_app_boot_failure records it."""
+        e2e["failed_tests"] = [{"title": "app readiness", "error": f"port {kw['port']}"}]
+
+    async def write(self, _p: Any, _t: str, app: Any, message: str) -> None:
+        """A start-file write, recorded."""
+        self.written.append(message)
+
+    def run(self, drafted: dict[str, Any], draft_flag: bool) -> tuple[Any, dict[str, Any]]:
+        """(the plan or None, e2e) of one boot."""
+        import asyncio
+        from unittest.mock import patch
+
+        async def tail(*_a: Any) -> str:
+            """A log tail."""
+            return "boom"
+
+        e2e = {"start_file_drafted": draft_flag}
+        with patch(f"{__name__}._pick_free_port", self.pick), patch(f"{__name__}._boot_process", self.proc), \
+                patch(f"{__name__}._wait_ready", self.ready), patch(f"{__name__}._boot_log_tail", tail), \
+                patch(f"{__name__}._record_app_boot_failure", self.failure), patch.object(start_file, "write", self.write):
+            got = asyncio.run(_boot_from_start_file(None, "t", e2e, drafted, port=3100, reserved_ports=set(), sess_row=None))
+        return got, e2e
+
+
+def _demo_start_file_dev_boot(drafted: dict[str, Any]) -> None:
+    """The development boot from the start file: the api on its own port before the web on the chosen one, each
+    with the debug switches last; a draft written only once everything answered; a dead process named."""
+    box = _DemoFileBoot(set())
+    got, e2e = box.run(drafted, True)
+    assert got == _start_file_plan(drafted, {"web": 3100, "api": 3101}) and e2e["service_urls"] == ["http://127.0.0.1:3101"], e2e
+    assert [(log, name) for _c, log, name in box.booted] == [("agent-work/e2e-service-1.log", "e2e-service-1"),
+                                                             (workflow_config.E2E_APP_LOG_PATH, "e2e-app")], box.booted
+    switches = " && ".join(f"export {pair}" for pair in _DEBUG_BOOT_ENV.split())
+    assert box.booted[0][0] == ("cd apps/api && export WEB_ORIGIN=http://localhost:3100 && export ASPNETCORE_URLS=http://127.0.0.1:3101 "
+                                f"&& {switches} && dotnet run"), box.booted[0][0]
+    assert box.written == ["ai-dev-workflow: start file (drafted)"], "a draft is written once everything answered"
+    own = _DemoFileBoot(set())
+    own.run(drafted, False)
+    assert own.written == [], "the repository's own file is never rewritten"
+    dead_api = _DemoFileBoot({3101})
+    got, e2e = dead_api.run(drafted, True)
+    assert got is None and len(dead_api.booted) == 1 and dead_api.written == [], "a dead api stops the boot before the web"
+    assert e2e["failed_tests"][0]["title"] == "api readiness" and "boom" in e2e["failed_tests"][0]["error"], e2e
+    dead_web = _DemoFileBoot({3100})
+    got, e2e = dead_web.run(drafted, True)
+    assert got is None and e2e["failed_tests"] == [{"title": "app readiness", "error": "port 3100"}] and dead_web.written == []
+
+
+def _demo_wait_ready_path() -> None:
+    """Readiness: any HTTP answer at the root with no declared readiness; the declared path and status otherwise,
+    always on localhost."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    class _Curl:
+        """Answers every readiness probe with `code`, recording the command."""
+
+        def __init__(self, code: str) -> None:
+            """No probes yet."""
+            self.code, self.commands = code, []
+
+        async def exec_in_sandbox(self, _t: str, command: str, **_kw: Any) -> Any:
+            """The probe's answer."""
+            self.commands.append(command)
+            return SimpleNamespace(stdout=self.code)
+
+    healthz = {"url": "http://127.0.0.1:3100/healthz", "status": 200}
+    with patch.object(workflow_config, "E2E_APP_READY_TIMEOUT_SECONDS", 3):  # one probe each (one 3 s wait on a miss)
+        probe = _Curl("404")
+        assert asyncio.run(_wait_ready(probe, "t", 3100)) and "http://localhost:3100 " in probe.commands[0], "any answer, no path"
+        probe = _Curl("404")
+        assert not asyncio.run(_wait_ready(probe, "t", 3100, ready=healthz))
+        assert "http://localhost:3100/healthz " in probe.commands[0], probe.commands
+        assert asyncio.run(_wait_ready(_Curl("200"), "t", 3100, ready=healthz))
+
+
+def _demo_start_file_boot() -> None:
+    """appscan Step 5: the attempt's start file, the development boot and the production plan from it, and
+    readiness by path and status."""
+    drafted = start_file.draft(_DEMO_PAIR, ["API_BASE_URL"])
+    assert drafted is not None
+    _demo_start_file_attempt(drafted)
+    _demo_start_file_plan(drafted)
+    _demo_start_file_dev_boot(drafted)
+    _demo_wait_ready_path()
+    print("e2e_nodes start-file boot self-check: ok")
+
+
 def _demo() -> None:
     """Self-check of the e2e stage: runs every case group, from the gate check and the run attempt's wiring
     through the boots, probes and scans to the run node's cleanup and the failure record."""
@@ -7715,6 +8051,7 @@ def _demo() -> None:
     _demo_run_attempt_wiring()
     _demo_agent_boot()
     _demo_production_boot()
+    _demo_start_file_boot()
     _demo_ui_probe()
     _demo_app_scan()
     _demo_app_logs_masked()
