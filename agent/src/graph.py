@@ -4289,6 +4289,7 @@ def _reset_stage_mechanics(stage: dict[str, Any]) -> None:
     next run already there. Shared with the rewind-to-stage reset below (root-caused 2026-09-12),
     which needs the identical treatment applied to a stage regardless of its current status."""
     stage["verify_cycle_count"] = 0
+    stage["infra_retry_count"] = 0
     stage["audits_completed"] = 0
     stage["last_verification"] = None
     stage["reviewer_feedback"] = None
@@ -11909,6 +11910,11 @@ def _demo_gate_routes() -> None:
     # A confirmed reopen after a refused one: the refused intake left reopen_blocked True in the
     # checkpoint, and only intake's own return clears it (nothing else writes the channel).
     assert _route_after_intake({"reopen_blocked": False, "raw_requirements_text": "build me a widget"}) == "scaffold"
+    # Both lap budgets start at zero every run: ticket 2 on thread ec65e9ec re-entered mctg with
+    # ticket 1's infra retry spent, so its first infra verdict escalated (2/2).
+    _mechanics = {"verify_cycle_count": 2, "infra_retry_count": 1}
+    _reset_stage_mechanics(_mechanics)
+    assert _mechanics["verify_cycle_count"] == 0 and _mechanics["infra_retry_count"] == 0, _mechanics
     intake_returns = re.findall(r"\n    return \{\n(.*?)\n    \}", inspect.getsource(intake_node), re.S)
     assert len(intake_returns) == 1 and '"reopen_blocked": False,' in intake_returns[0], (
         "intake's normal return clears an earlier refused intake's reopen_blocked"

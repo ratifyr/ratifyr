@@ -268,7 +268,36 @@ _OUTBOUND_CALL_MARKERS = (
 )
 
 
-def frontend_reimplements_backend(route_handler_texts: dict[str, str]) -> list[str]:
+# A local import a route handler names: relative, or the `@/` / `~/` source alias.
+_LOCAL_IMPORT = re.compile(r"""(?:\bfrom|\bimport|\brequire\()\s*\(?\s*["'](\.{1,2}/[^"']+|[@~]/[^"']+)["']""")
+_MODULE_TAIL = re.compile(r"(?:/index)?\.(?:[cm]?[jt]sx?)$")
+
+
+def _calls_out(text: str, *, needs_http_call: bool = False) -> bool:
+    """`text` names an outbound target (_OUTBOUND_CALL_MARKERS); with needs_http_call, it also makes an HTTP
+    call (a helper module that only reads `process.env` for a database is no proxy). Pure."""
+    lowered = text.lower()
+    return any(m in lowered for m in _OUTBOUND_CALL_MARKERS) and (
+        not needs_http_call or any(m in lowered for m in _HTTP_CALL_MARKERS))
+
+
+def _imported_texts(path: str, text: str, modules: dict[str, str]) -> list[str]:
+    """The texts of the modules `path` imports by a relative or `@/`/`~/` specifier, found among `modules`.
+    An alias resolves under the handler's package (the folder holding its app/ or pages/ tree), with or
+    without src/. Pure."""
+    by_stem = {_MODULE_TAIL.sub("", p): t for p, t in modules.items()}
+    package = re.match(r"(.*?/)?(?:src/)?(?:app|pages)/", path)
+    root = (package.group(1) or "") if package else ""
+    found: list[str] = []
+    for spec in _LOCAL_IMPORT.findall(text):
+        stem = _MODULE_TAIL.sub("", spec)
+        candidates = ([posixpath.normpath(posixpath.join(posixpath.dirname(path), stem))] if stem.startswith(".")
+                      else [f"{root}src/{stem[2:]}", f"{root}{stem[2:]}"])
+        found += [by_stem[c] for c in candidates if c in by_stem]
+    return found
+
+
+def frontend_reimplements_backend(route_handler_texts: dict[str, str], modules: dict[str, str] | None = None) -> list[str]:
     """Frontend-owned API routes that implement state themselves instead of calling the backend.
 
     Returns the offending paths (empty when fine). Only meaningful when a separate hosted backend
@@ -285,13 +314,18 @@ def frontend_reimplements_backend(route_handler_texts: dict[str, str]) -> list[s
     The distinguishing signal is deliberately narrow, to keep a legitimate BFF/proxy layer passing:
     a route handler that forwards to the backend contains an OUTBOUND call (an absolute URL, or a
     base URL from `process.env`). One that contains no outbound call at all is not a proxy -- it is
-    a second implementation of the same state.
+    a second implementation of the same state. A handler that forwards through a helper it imports
+    (`callApi` in `@/lib/api`, which fetches `${process.env.API_BASE_URL}${path}`) is a proxy too: a
+    module among `modules` it imports that makes an HTTP call to an outbound target counts (one level;
+    4I and 5H's ticket 2 failed a real proxy for want of it).
     """
     offenders: list[str] = []
     for path, contents in (route_handler_texts or {}).items():
-        lowered = contents.lower()
-        if any(marker in lowered for marker in _OUTBOUND_CALL_MARKERS):
+        if _calls_out(contents):
             continue  # forwards somewhere -- a proxy/BFF, which is a legitimate design
+        # ponytail: one import level; a helper behind a helper is not followed
+        if any(_calls_out(t, needs_http_call=True) for t in _imported_texts(path, contents, modules or {})):
+            continue
         offenders.append(path)
     return sorted(offenders)
 
@@ -577,7 +611,7 @@ async def _frontend_calls_backend(
     # failed every Entra-enforced Next.js app whose real data calls DO reach the API (run 0252e287).
     route_handlers = _frontend_route_handlers(frontend_texts)
     log.passed(CHECK_FRONTEND_CALLS_BACKEND)
-    self_implemented = frontend_reimplements_backend(route_handlers)
+    self_implemented = frontend_reimplements_backend(route_handlers, frontend_texts)
     if self_implemented and len(self_implemented) == len(route_handlers):
         log.infra(
             CHECK_NO_DUPLICATE_BACKEND,
@@ -2756,6 +2790,29 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.ga
         absolute = {"r.ts": "await fetch('http://127.0.0.1:5080/counter')"}
         assert frontend_reimplements_backend(absolute) == []
         assert frontend_reimplements_backend({}) == []
+        # A proxy through a helper it imports (4I's and 5H ticket 2's notes app): the handler names no
+        # outbound target itself; `@/lib/api` fetches the API's base URL from process.env.
+        via_helper = {"apps/web/src/app/api/notes/[id]/route.ts": (
+            'import { callApi } from "@/lib/api";\n'
+            "export async function DELETE(_r: Request, { params }: any) {\n"
+            "  const res = await callApi(`/notes/${(await params).id}`, { method: 'DELETE' });\n"
+            "  return new Response(res.body, { status: res.status });\n}\n")}
+        helper = {"apps/web/src/lib/api.ts": (
+            'export const API = process.env.API_BASE_URL || "http://localhost:5080";\n'
+            "export async function callApi(p: string, init: RequestInit = {}) { return fetch(`${API}${p}`, init); }\n")}
+        assert frontend_reimplements_backend(via_helper) == list(via_helper), "without the module it is unproven"
+        assert frontend_reimplements_backend(via_helper, {**via_helper, **helper}) == []
+        assert frontend_reimplements_backend(via_helper, {"apps/web/lib/api.ts": helper["apps/web/src/lib/api.ts"]}) == [], (
+            "`@/` without a src/ folder")
+        relative = {"apps/web/src/app/api/notes/route.ts": "import { callApi } from '../../../lib/api.ts';\nawait callApi('/notes');"}
+        assert frontend_reimplements_backend(relative, helper) == []
+        # A helper that reads process.env but makes no HTTP call (a database) is a second store, not a proxy;
+        # neither is a same-named helper in another package, nor the counter store above.
+        db_store = {"apps/web/src/lib/api.ts": "import Database from 'better-sqlite3';\nexport const db = new Database(process.env.DATABASE_URL);"}
+        assert frontend_reimplements_backend(via_helper, db_store) == list(via_helper)
+        assert frontend_reimplements_backend(via_helper, {"apps/admin/src/lib/api.ts": helper["apps/web/src/lib/api.ts"]}) == list(via_helper)
+        assert frontend_reimplements_backend(self_implemented, {
+            "apps/web/src/lib/counter-store.ts": "let n = 0; export const getCounterStore = () => ({ get: () => n });"}) == list(self_implemented)
 
         # Aggregation (the fix): a draft with TWO independent structural problems at once -- a really
         # hosted backend with no OpenTelemetry signal, AND a frontend that calls its own route handler
