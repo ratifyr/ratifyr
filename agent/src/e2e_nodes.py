@@ -4210,6 +4210,8 @@ async def _production_boot_checks(
     e2e["prod_boot"] says why. A build whose lock wait ran out never ran -- a platform fault: cannot_verify, never a fix lap.
     The apps booted here run until _finalize_run, held by the attempt's app slot."""
     record = _production_boot_record(plan, e2e)
+    for tier in record["tiers"]:  # a person's start command may carry a literal value the run registered as secret
+        tier.update({"file_commands": _masked(thread_id, tier["file_commands"])} if "file_commands" in tier else {})
     e2e["prod_boot"] = record
 
     if not await _stop_development_boot(provider, thread_id, e2e, record, app_slot, plan):
@@ -5446,10 +5448,14 @@ class _ProdBootFixture:
         return _prepare
 
     def run(self, sbx: _ProdBootSbx, primary: dict[str, Any] | None = None, required_blank: set[str] = frozenset(),
-            dev_failed: bool = True, sweep: Any = None) -> tuple[str | None, dict[str, Any], int]:
-        """Runs the production boot step on `sbx` from a failed dev lap (unless told otherwise); returns the
-        skip reason, the e2e state and the sandbox's call count."""
+            dev_failed: bool = True, sweep: Any = None, file_commands: str = "") -> tuple[str | None, dict[str, Any], int]:
+        """Runs the production boot step on `sbx` from a failed dev lap (unless told otherwise), the primary tier
+        started by the start file's `file_commands` when given; returns the skip reason, the e2e state and the
+        sandbox's call count."""
         import asyncio as _aio
+
+        plan = _production_plan(self.tiers(primary))
+        plan[-1].update({"file_commands": file_commands} if file_commands else {})
 
         self.events.clear()
         self.saved = set()
@@ -5461,7 +5467,7 @@ class _ProdBootFixture:
             async with contextlib.AsyncExitStack() as slot:
                 await slot.enter_async_context(agent_sweep.agent_slot(self.tid, "agent:app"))  # the dev boot's apps
                 hold, self.saved = await _production_boot_checks(
-                    sbx, self.tid, {"run_id": "r1"}, e2e, slot, plan=_production_plan(self.tiers(primary)), idp_overrides={"AUTH_URL": "http://localhost:3100"},
+                    sbx, self.tid, {"run_id": "r1"}, e2e, slot, plan=plan, idp_overrides={"AUTH_URL": "http://localhost:3100"},
                     api_env_names=["API_BASE_URL"], sess_row={"owner": "o", "repo": "r"}, personas=self.personas,
                     config_dir="apps/web", runner="global", routes=["/", "/admin"], anonymous=["/"],
                 )
@@ -5639,6 +5645,12 @@ def _demo_production_boot_sign_in(fx: _ProdBootFixture) -> None:
     assert entry["title"] == PROD_SIGN_IN_FAILED and "Nora" in entry["error"] and secret not in entry["error"], entry
     assert "<redacted>" in entry["error"] and events[-1] == "signin" and fx.saved == set(files[:1]), (entry, events)
     assert _fix_log_path(e2e) == "agent-work/e2e-prod-2.log", e2e["prod_boot"]
+    assert "kind" not in entry and start_file.PATH not in entry["error"], "a recipe boot: the start file stays frozen"
+    # The start file booted it: the item names the file's command, masked in the item and in the record alike.
+    _, e2e, _ = run(_Sbx(saved=files[:1]), dev_failed=False, file_commands=f"web: start `serve --token {secret}`")
+    (entry,) = e2e["failed_tests"]
+    assert entry["kind"] == BOOT_FAILURE and "web: start `serve --token <redacted>`" in entry["error"], entry
+    assert secret not in json.dumps(e2e["prod_boot"]) and "<redacted>" in e2e["prod_boot"]["tiers"][-1]["file_commands"], e2e
     # The dev sessions could not be removed: a sign-in failure, and no session passes for a fresh one.
     _, e2e, _ = run(_Sbx(rm_rc=1))
     (entry,) = new_entries(e2e)
