@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import posixpath
 import re
 import shlex
 from typing import Any
@@ -22,13 +23,17 @@ from typing import Any
 from appscan import app as appscan_app
 from appscan import launch as appscan_launch
 
-from . import config, git_ops, repo_files, template_loader
+from . import config, config_names, git_ops, repo_files, template_loader
 
 PATH = "appscan.json"
 SCHEMA_URL = "https://raw.githubusercontent.com/ratifyr/images/main/appscan/src/appscan/schema/app-1.json"
 _API_CLASSES = ("api", "service", "azure_function")
 # Words every service in a monorepo shares: they say nothing about which service an env name asks for.
 _NOISE_WORDS = {"apps", "app", "api", "src", "srv", "service", "services", "server", "backend", "web"}
+# Harness names a process may still set: they are the wiring itself (its port, the CORS origin it allows).
+_WIRING_NAMES = frozenset({"PORT", "ASPNETCORE_URLS", "WEB_ORIGIN"})
+# appscan's placeholders: a value naming one is the platform's wiring, never a setting a person supplies.
+_PLACEHOLDER = re.compile(r"\{(?:url:[^}]+|origin:[^}]+|port|out)\}")
 
 
 async def read(provider: Any, thread_id: str) -> tuple[dict[str, Any] | None, str]:
@@ -41,13 +46,26 @@ async def read(provider: Any, thread_id: str) -> tuple[dict[str, Any] | None, st
 
 
 def parse(raw: str) -> tuple[dict[str, Any] | None, str]:
-    """`raw` loaded and checked: (file, "") or (None, why). Pure."""
+    """`raw` loaded and checked: (file, "") or (None, why). Beyond appscan's rules, no process may set a name only
+    the platform sets (_platform_owned): its export lands after the launcher's env, so it would win. Pure."""
     try:
-        return appscan_app.load(json.loads(raw)), ""
+        app = appscan_app.load(json.loads(raw))
     except json.JSONDecodeError as exc:
         return None, f"{PATH}: not JSON ({exc.msg}, line {exc.lineno})"
     except appscan_app.AppError as exc:
         return None, f"{PATH}: {exc}"
+    owned = sorted({n for p in app["processes"].values() for n in [*(p.get("env") or {}), p.get("port_env") or ""]
+                    if n and _platform_owned(n)})
+    if owned:
+        return None, f"{PATH}: only the platform sets {', '.join(owned)}; remove it from the processes' env and port_env"
+    return app, ""
+
+
+def _platform_owned(name: str) -> bool:
+    """A name only the platform sets: reserved (boot mode, trust store, code injection), a sign-in identity setting,
+    or one of its harness switches other than the wiring (_WIRING_NAMES). Pure."""
+    return (config_names.is_reserved_env_name(name) or config_names.is_platform_identity_env(name)
+            or (config_names.is_platform_harness_env(name) and name not in _WIRING_NAMES))
 
 
 def sample(stack_id: str | None) -> dict[str, Any] | None:
@@ -189,9 +207,27 @@ def primary(app: dict[str, Any]) -> str:
 
 
 def env_names(app: dict[str, Any]) -> list[str]:
-    """Every variable the file's processes set (their env and port variables): what its wiring supplies. Pure."""
-    names = {k for p in app["processes"].values() for k in [*(p.get("env") or {}), *([p["port_env"]] if "port_env" in p else [])]}
+    """What the file's wiring supplies: each port variable, and each env name whose value names a placeholder
+    ({url:x}, {origin:x}, {port}, {out}). A literal or empty value supplies nothing (values never go in the file),
+    so a config name the app needs still holds the run until a person sets it. Pure."""
+    processes = app["processes"].values()
+    names = {p["port_env"] for p in processes if "port_env" in p}
+    names |= {k for p in processes for k, v in (p.get("env") or {}).items() if _PLACEHOLDER.search(str(v))}
     return sorted(names)
+
+
+def production_gap(app: dict[str, Any], candidates: list[dict[str, Any]]) -> str:
+    """Why the file cannot boot the way the app ships: a process it marks development-only (development_only) in a
+    directory where app_discovery found a framework the platform builds for production (_prod_recipe), so the
+    scan would never see what ships; "" when there is none. A framework with no recipe keeps P9. Pure."""
+    for name, process in app["processes"].items():
+        cwd = posixpath.normpath(process["cwd"])
+        known = next((c for c in candidates if posixpath.normpath(str(c.get("path") or ".")) == cwd
+                      and _prod_recipe(c, cwd) is not None), None) if development_only(app, name) else None
+        if known is not None:
+            return (f"process {name} starts its development command for production, but {cwd} holds a "
+                    f"{known.get('framework')} app with a production server: give it start.prod (and build.prod)")
+    return ""
 
 
 def development_only(app: dict[str, Any], name: str) -> bool:
@@ -340,6 +376,8 @@ def _demo_commands() -> None:
     assert dev_command(api_step, "X=1").count(") && (cd apps/api && ") == 1, "build, then start, each from the root"
     assert primary(app) == "web" and primary(lone) == "api"
     assert env_names(app) == ["API_BASE_URL", "ASPNETCORE_URLS", "PORT", "WEB_ORIGIN"], env_names(app)
+    literal = {"processes": {"api": {**lone["processes"]["api"], "env": {"DB": "", "MODE": "x", "SELF": "{url:api}"}}}}
+    assert env_names(literal) == ["PORT", "SELF"], "a literal or empty value supplies nothing: the hold still asks"
     assert primary({"processes": {"a": {"tier": "api"}, "b": {"tier": "ui"}}}) == "b", "no mark: the first ui"
 
 
@@ -377,6 +415,17 @@ def _demo_documents() -> None:
     assert asyncio.run(read(_Box(None), "t")) == (None, "absent")
     assert asyncio.run(read(_Box(dumps(app)), "t")) == (app, "")
     assert asyncio.run(read(_Box('{"processes": {}}'), "t"))[0] is None
+    for name in ("NODE_ENV", "FLASK_DEBUG", "AzureAd__ClientSecret", "NODE_OPTIONS", "E2E_USER"):
+        env = {**app["processes"]["web"].get("env", {}), name: "x"}
+        bad = {**app, "processes": {**app["processes"], "web": {**app["processes"]["web"], "env": env}}}
+        got, why = parse(dumps(bad))
+        assert got is None and f"only the platform sets {name}" in why, (name, why)
+    assert parse(dumps(app))[0] == app, "PORT, ASPNETCORE_URLS and WEB_ORIGIN are the wiring"
+    dev_only = {"processes": {"web": {"cwd": "apps/web", "tier": "ui", "start": {"dev": "npm run dev", "prod": "npm run dev"}}}}
+    next_web = [{"path": "apps/web/", "framework": "next", "start_command": "npm run dev"}]
+    assert "web starts its development command for production" in production_gap(dev_only, next_web)
+    assert production_gap(dev_only, [{**next_web[0], "framework": "angular"}]) == "", "no recipe: P9 stands"
+    assert production_gap(app, next_web) == "", "a production start of its own"
 
 
 def _demo() -> None:

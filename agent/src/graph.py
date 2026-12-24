@@ -5246,6 +5246,37 @@ def _draft_content_dict(content: Any, previous: Any) -> Any:
     return content
 
 
+async def _draft_freeze(thread_id: str, stage_key: str) -> dict[str, Any] | None:
+    """Before a draft turn: `.github/workflows/**` frozen for every stage (D1), the start file for every stage but
+    the build stage, which writes it (appscan Step 5C). The snapshot, or None with no sandbox or when the guard
+    script fails (logged: the draft then runs unguarded; the fixers' guards and the report gate still stand)."""
+    if sandbox_registry.get(thread_id) is None:
+        return None
+    roots = [fixer_guard.WORKFLOWS, *([] if stage_key == "minimal-code-to-green" else [fixer_guard.START_FILE])]
+    try:
+        return await fixer_guard.snapshot(get_sandbox_provider(), thread_id, roots)
+    except RuntimeError:
+        logger.warning("draft guard: no snapshot for %s (%s) -- this draft runs unguarded", thread_id, stage_key, exc_info=True)
+        return None
+
+
+async def _draft_restore(thread_id: str, stage_key: str, snap: dict[str, Any] | None) -> None:
+    """After that turn, before anything commits: the frozen roots back to the snapshot, one ledger row when the turn
+    changed any."""
+    if snap is None:
+        return
+    provider = get_sandbox_provider()
+    try:
+        violations = await fixer_guard.restore_frozen(provider, thread_id, snap)
+    except RuntimeError:
+        logger.warning("draft guard: the restore failed for %s (%s)", thread_id, stage_key, exc_info=True)
+        return
+    if violations:
+        await repo_files.append_ledger_entry(
+            provider, thread_id, {"stage": stage_key, "node": "draft_guard", "guardrail_violations": violations},
+        )
+
+
 def make_draft_node(stage_spec: StageSpec) -> Callable[[GraphState, RunnableConfig], Any]:
     # The helpers below are draft_node's own steps, lifted out for complexity only: each is one
     # block of the node in its original order, closing over stage_spec exactly as the node does.
@@ -5677,6 +5708,7 @@ def make_draft_node(stage_spec: StageSpec) -> Callable[[GraphState, RunnableConf
         prompt_messages = await _draft_prompt_messages(thread_id, state, prompt_state)
         await _mark_drafting(thread_id, state, config)
 
+        frozen = await _draft_freeze(thread_id, stage_spec.key)
         try:
             response = await call_with_infra_retry(
                 lambda: ainvoke_structured(
@@ -5691,7 +5723,9 @@ def make_draft_node(stage_spec: StageSpec) -> Callable[[GraphState, RunnableConf
         except (TimeoutError, RuntimeError, ValidationError, ValueError) as exc:
             # Infra-exhausted or unparseable: escalate without consuming cycle_count -- see
             # _escalate_infra for the full reasoning.
+            await _draft_restore(thread_id, stage_spec.key, frozen)
             return await _escalate_infra(thread_id, state, model, exc, pre_draft_update)
+        await _draft_restore(thread_id, stage_spec.key, frozen)
 
         stages = {key: dict(value) for key, value in state["stages"].items()}
         stage = stages[stage_spec.key]
@@ -6918,7 +6952,10 @@ def make_verify_fix_node(stage_spec: StageSpec) -> Callable[[GraphState, Runnabl
                 logger.warning("%s: unit run before the minor sweep failed -- sweep unguarded", stage_spec.key, exc_info=True)
                 sweep_before = None
         # One suppression vocabulary for every fixer (fixer_guard.begin_turn / end_turn below).
-        guard = await fixer_guard.begin_turn(get_sandbox_provider(), thread_id, app_auth=get_app_auth(state)) if sandbox_registry.get(thread_id) is not None else None
+        # The build stage writes the start file (start_file 5B), so its fix may change it; no other stage's may.
+        guard = await fixer_guard.begin_turn(
+            get_sandbox_provider(), thread_id, app_auth=get_app_auth(state), start_file=stage_spec.key == "minimal-code-to-green",
+        ) if sandbox_registry.get(thread_id) is not None else None
         fix_messages = [SystemMessage(content=system_prompt), *policy_segments(state, kind="fixer"), *(design_segments(state) if stage_spec.key in DESIGN_FIX_STAGES else []), HumanMessage(content=rendered)]
         fix_response = await model.ainvoke(
             fix_messages,
@@ -13591,6 +13628,24 @@ def _demo_roles_and_fix_order() -> None:
                                          "fixer_guard.end_turn(", "adversarial_gate.guard_minor_sweep(", "commit_all(")]
     assert -1 < _order[0] < _order[1] < _order[2] < _order[3] < _order[4] < _order[5], _order
     assert 'report.get("minor_sweep")' in _fix_src
+
+    # appscan 5C: the build stage's verify fix may change the start file; every draft runs with the workflows frozen,
+    # and the start file too unless it is the build stage's, restored before anything commits (both paths).
+    assert 'start_file=stage_spec.key == "minimal-code-to-green"' in _fix_src
+    _draft_src = inspect.getsource(make_draft_node)
+    assert _draft_src.count("await _draft_restore(thread_id, stage_spec.key, frozen)") == 2, "restored on both paths"
+    assert _draft_src.index("_draft_freeze(") < _draft_src.index("call_with_infra_retry(") < _draft_src.index("await _record_draft(")
+    _roots_seen: list[list[str]] = []
+
+    async def _fake_snapshot(_p: Any, _t: str, roots: list[str], **_kw: Any) -> dict[str, Any]:
+        """Records the roots a draft freezes."""
+        _roots_seen.append(roots)
+        return {"tree": "t", "roots": roots}
+    with _patch.object(fixer_guard, "snapshot", _fake_snapshot), _patch.object(sandbox_registry, "get", lambda _t: object()), \
+            _patch(f"{__name__}.get_sandbox_provider", lambda: None):
+        asyncio.run(_draft_freeze("t", "ac-to-tests"))
+        asyncio.run(_draft_freeze("t", "minimal-code-to-green"))
+    assert _roots_seen == [[fixer_guard.WORKFLOWS, fixer_guard.START_FILE], [fixer_guard.WORKFLOWS]], _roots_seen
 
 
 if __name__ == "__main__":

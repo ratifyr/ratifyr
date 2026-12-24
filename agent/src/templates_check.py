@@ -41,6 +41,8 @@ SENTINEL = "DO NOT MODIFY THIS FILE DURING FEATURE WORK"
 STAMP_RE = re.compile(r"aidw-template-version:\s*\d+")
 # Read by fixed path (preflight_nodes, graph.py's ac-to-tests prompt).
 REQUIRED_FILES = ("agents-md/AGENTS.md", "github/copilot-instructions.md", "playwright/playwright.config.ts")
+# A stack's sample under samples/<id>/ (start_file.sample, the start-file finish): both files or neither.
+SAMPLE_FILES = ("appscan.json", "ci.yml")
 # A stack's optional `runtimes`: majors (strings) of the runtimes the sandbox can install at all --
 # bootstrap.sh installs .NET (global.json, dotnet-install.sh), Node (mise) and Python 3 (uv) on demand,
 # nothing else. A key outside this table, or a value that is not a major, is a refusal; a well-formed
@@ -102,6 +104,7 @@ def _check_stacks(root: Path, stacks: list[object], warnings: list[str]) -> list
             found.append(f"{where}: duplicate id {sid!r}")
         else:
             ids.add(sid)
+            found += _check_sample(root, where, sid)
         if not isinstance(ui, bool):
             found.append(f"{where}: ui must be true or false")
         if "runtimes" in entry:
@@ -120,6 +123,15 @@ def _check_stacks(root: Path, stacks: list[object], warnings: list[str]) -> list
         else:
             titles[title] = file
     return found
+
+
+def _check_sample(root: Path, where: str, sid: str) -> list[str]:
+    """A stack's sample is both samples/<id>/appscan.json and samples/<id>/ci.yml, or neither (the stacks repo's
+    validate.py rule): the start file seeds a repository's appscan.json, the workflow its CI."""
+    have = [rel for rel in SAMPLE_FILES if (root / "samples" / sid / rel).is_file()]
+    if len(have) == 1:
+        return [f"{where}: samples/{sid}/ has {have[0]} alone; a sample is {' and '.join(SAMPLE_FILES)}, or neither"]
+    return []
 
 
 def check(root: Path, warnings: list[str] | None = None) -> list[str]:
@@ -259,6 +271,7 @@ def _demo() -> None:
             "minor, not major": (lambda r: write(r, "stacks.json", manifest([{**two[0], "runtimes": {"node": "26.1"}}])), "must be a major version"),
             "python 2": (lambda r: write(r, "stacks.json", manifest([{**two[0], "runtimes": {"python": "2.7"}}])), "must be a major version"),
             "empty runtimes": (lambda r: write(r, "stacks.json", manifest([{**two[0], "runtimes": {}}])), "non-empty object"),
+            "half a sample": (lambda r: write(r, "samples/acme-portal/ci.yml", "x\n"), "has ci.yml alone"),
         }
         for name, (breaker, expected) in breaks.items():
             broken = Path(tmp) / name.replace(" ", "-")
@@ -273,6 +286,11 @@ def _demo() -> None:
         (many / "node/guidance.md").unlink()
         (many / "python/mypy.ini").unlink()
         assert len(check(many)) == 2, check(many)
+        sampled = Path(tmp) / "sampled"
+        shutil.copytree(good, sampled)
+        for rel in SAMPLE_FILES:
+            write(sampled, f"samples/acme-portal/{rel}", "x\n")
+        assert check(sampled) == [], "both sample files"
         _demo_runtimes(good, Path(tmp) / "runtimes", write, manifest, two[0])
 
     _demo_baked_lock()

@@ -26,6 +26,7 @@ from langchain_core.runnables import RunnableConfig
 
 from . import config as workflow_config
 from . import agent_sweep, exit_criteria, git_ops, model_config, repo_files, repo_scan, spec_ledger, test_inventory, workflow_persistence
+from . import start_file
 from .gates import readme_gate
 from .gates.remediation_gate import accounted_for
 from .schemas import presence_values as _presence_values
@@ -768,7 +769,7 @@ def _measurement_dict(
     section: dict[str, Any], e2e: dict[str, Any], e2e_current: bool, sign_in_changed: list[str] | None,
     session_row: dict[str, Any], lighthouse: Any, change: Any, supply_chain: Any, carried_over_ac_ids: list[str],
     scan: Any, degraded: list[str], manifest_problems: list[str], readme: dict[str, Any],
-    productivity: dict[str, Any], voided: str | None,
+    productivity: dict[str, Any], voided: str | None, start: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """state["report_measurement"]: everything report_gate judges this lap on. Pure."""
     duplication = (section.get("metrics") or {}).get("duplication") or {}
@@ -801,6 +802,8 @@ def _measurement_dict(
         "readme_problems": list(readme.get("problems") or []) if readme.get("owned") else [],
         "screenshots": len(e2e.get("screenshots") or []),
         "productivity": productivity,
+        # appscan 5C: how the start file differs from its stack sample, and whether this run changed it.
+        "start_file": start,
         **({"voided": voided} if voided else {}),
     }
 
@@ -839,6 +842,26 @@ def _metrics_attempt(prior_repo_scan: dict[str, Any], run_id: Any, lap: Any) -> 
     prior_gate = prior_repo_scan.get("metrics_gate") or {}
     same_lap = prior_gate.get("run_id") == run_id and prior_gate.get("lap") == lap
     return (int(prior_gate.get("attempt") or 0) if same_lap else 0) + 1
+
+
+async def _start_file_measure(provider: Any, thread_id: str, state: dict[str, Any]) -> dict[str, Any] | None:
+    """measurement["start_file"] (appscan Step 5C): the approved stack, how appscan.json differs from that stack's
+    sample (start_file.differs_from_sample) and whether this run changed it (None without a run baseline or when
+    git fails: not measured). None when the repository has no usable start file."""
+    app, _why = await start_file.read(provider, thread_id)
+    if app is None:
+        return None
+    stack = _approved_tech_stack(state).get("catalog_stack")
+    base = state.get("run_baseline_commit")
+    changed = None
+    if base:
+        # Platform exec, replace objects ignored (R154), as _e2e_current: the PR's review row must not be hidden.
+        result = await provider.exec_in_sandbox(
+            thread_id, f"GIT_NO_REPLACE_OBJECTS=1 git diff --name-only {shlex.quote(base)} HEAD -- {shlex.quote(start_file.PATH)}",
+            runs_as="platform",
+        )
+        changed = bool((result.stdout or "").strip()) if result.ok else None
+    return {"stack": stack, "differs": start_file.differs_from_sample(app, start_file.sample(stack)), "changed": changed}
 
 
 def _approved_tech_stack(state: dict[str, Any]) -> dict[str, Any]:
@@ -913,6 +936,7 @@ async def metrics_compute_node(state: dict[str, Any], config: RunnableConfig) ->
     traceability_rows = await _build_traceability_matrix(provider, thread_id, ledger_entries, scan_report.get("ac_execution"))
     supply_chain = await _supply_chain_delta(provider, thread_id)
     change = await _change_summary(provider, thread_id, state.get("run_baseline_commit"))
+    start = await _start_file_measure(provider, thread_id, state)
     # Manifest completion (T6's exit_nodes.complete_manifest, moved out of verify_exit_readiness)
     # runs HERE, before the gate judges criterion 12 on it; the tech stack comes from state.
     tech_stack = _approved_tech_stack(state)
@@ -940,7 +964,7 @@ async def metrics_compute_node(state: dict[str, Any], config: RunnableConfig) ->
         change=change, supply_chain=supply_chain, carried_over_ac_ids=_undelivered_ac_ids(ledger_entries), scan=scan,
         degraded=degraded, manifest_problems=manifest_problems, readme=readme,
         productivity=productivity_context,
-        voided=voided,
+        voided=voided, start=start,
     )
     # Delivery from T6's one rule (the same counts criterion 9 and Framework's Delivery row use);
     # None when the run has no requested criteria, its suites were not evaluated (Delivery not
@@ -1802,6 +1826,41 @@ def _demo_badge_line() -> None:
     print("metrics_nodes badge line self-check: all assertions passed")
 
 
+def _demo_start_file_measure() -> None:
+    """_start_file_measure: None without a file; the stack, the sample diff and whether this run changed it."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    app = {"processes": {"web": {"cwd": ".", "tier": "ui", "start": {"prod": "npm start"}}}, "config": []}
+    seen: list[str] = []
+
+    class _Box:
+        """A sandbox whose git diff names appscan.json."""
+        async def exec_in_sandbox(self, _t: str, cmd: str, **_kw: Any) -> Any:
+            seen.append(cmd)
+            return SimpleNamespace(ok=True, stdout="appscan.json\n", stderr="")
+
+    state = {"run_baseline_commit": "b" * 40, "stages": {"tech-stack": {"approved_content": {"catalog_stack": "nextjs-flask"}}}}
+
+    async def read_none(_p: Any, _t: str) -> Any:
+        """No start file."""
+        return None, "absent"
+
+    async def read_app(_p: Any, _t: str) -> Any:
+        """A valid start file."""
+        return app, ""
+    with patch.object(start_file, "read", read_none):
+        assert asyncio.run(_start_file_measure(_Box(), "t", state)) is None
+    with patch.object(start_file, "read", read_app), patch.object(start_file, "sample", lambda stack: app if stack == "nextjs-flask" else None):
+        got = asyncio.run(_start_file_measure(_Box(), "t", state))
+        assert got == {"stack": "nextjs-flask", "differs": [], "changed": True}, got
+        assert seen[-1].startswith("GIT_NO_REPLACE_OBJECTS=1 git diff --name-only ") and seen[-1].endswith(" HEAD -- appscan.json")
+        assert asyncio.run(_start_file_measure(_Box(), "t", {}))["changed"] is None, "no baseline: not measured"
+    print("metrics_nodes start-file self-check: all assertions passed")
+
+
 if __name__ == "__main__":
     _demo()
     _demo_badge_line()
+    _demo_start_file_measure()

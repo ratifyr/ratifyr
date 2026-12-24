@@ -91,6 +91,19 @@
 {% else %}
 <li>Carried over: {{ r.change.carried_over }} not delivered</li>
 {% endif %}
+{% if r.change.start_file %}
+{% if r.change.start_file.no_sample %}
+<li>Start file: this stack has no sample, so review <code>appscan.json</code> as written</li>
+{% elif r.change.start_file.differs %}
+<li>Start file differs from the {% if r.change.start_file.stack %}<code>{{ r.change.start_file.stack }}</code> {% endif %}sample:</li>
+{% for line in r.change.start_file.differs %}
+<li><code>{{ line }}</code></li>
+{% endfor %}
+{% endif %}
+{% if r.change.start_file.changed %}
+<li><code>appscan.json</code> changed in this run</li>
+{% endif %}
+{% endif %}
 </ul>
 {% endif %}
 <h3>Scores</h3>

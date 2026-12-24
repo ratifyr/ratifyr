@@ -227,6 +227,8 @@ def _change(change: dict, measurement: dict, counts: Any, spec: dict, ci: Any) -
         "carried_over_ac_ids": (
             list(measurement["carried_over_ac_ids"]) if measurement.get("carried_over_ac_ids") is not None else None
         ),
+        # appscan 5C: {stack, differs, changed} (metrics_nodes._start_file_measure); None without a start file.
+        "start_file": measurement.get("start_file"),
     }
 
 
@@ -443,7 +445,7 @@ def _demo() -> None:
         assert inputs.change == {
             "files": 7, "additions": 120, "deletions": 9, "commits": 3, "delivered": (2, 3),
             "delivered_stories": ["US-0001 Add a note"], "new_dependencies": ["zod@3.0.0", "@auth/core@0.1.0"],
-            "carried_over_ac_ids": ["US-0009.1"],
+            "carried_over_ac_ids": ["US-0009.1"], "start_file": None,
         }
         assert inputs.risks == [
             "Quarantined flaky test: t1 flakes", "Quarantined flaky test: t2 flakes",

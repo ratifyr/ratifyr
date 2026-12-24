@@ -15,7 +15,18 @@ All notable changes to ratifyr are recorded here. The format follows
   process answered. A start file that breaks a rule fails the run's "app startup" check with every
   problem named. Each process waits for readiness at its declared path and status (any HTTP answer when
   none is declared), and the production boot runs each process's production build and start with the
-  production switches set last, so no file can boot the scan target as Development.
+  production switches set last (`NODE_ENV=production` included), so no file can boot the scan target as
+  Development. A file may not set a name only the platform sets (boot mode, trust store, sign-in
+  identity, harness switches), may not run a framework the platform knows how to ship in development
+  mode for production, and supplies only the names it wires with a placeholder: a literal or empty value
+  still holds the run for a person. No draft or fix turn may change `.github/workflows`; only the build
+  stage (its draft and its fix) and an end-to-end fix after a boot failure may change the start file. The
+  Metrics Report, and so the pull request, shows how the start file differs from its stack's sample and
+  whether the run changed it. The app scan's per-framework filters still come from discovery, never
+  from the file. The stack
+  templates move to ratifyr/stacks v1.3.0, whose nextjs-dotnet, nextjs-fastapi and nextjs-flask stacks
+  carry a proven sample (`samples/<id>/appscan.json` and `ci.yml`); the agent refuses a templates
+  checkout where a stack has one sample file without the other.
 - **The scan box**: the full check (Code Health and every live-tree scan) runs in a short-lived
   container of its own, started from the pinned ratifyr/images codescan image, with a read-only copy
   of the code, no network and no credentials. Moving the scan image's digest (`AIDW_SCAN_IMAGE`)

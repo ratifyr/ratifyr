@@ -2781,7 +2781,9 @@ async def _attempt_start_file(
     app_file, why = await start_file.read(provider, thread_id)
     e2e["start_file_drafted"] = False
     if app_file is not None:
-        return app_file, ""
+        # A process the file runs in development although the platform knows its production server: refused.
+        why = start_file.production_gap(app_file, e2e.get("app_candidates") or [])
+        return (None, f"the start file {start_file.PATH} cannot be used: {why}") if why else (app_file, "")
     if why != "absent":
         return None, f"the start file {start_file.PATH} cannot be used: {why}"
     tech_stack = (state.get("stages") or {}).get("tech-stack", {}).get("approved_content") or {}
@@ -2913,6 +2915,9 @@ def _start_file_plan(app_file: dict[str, Any], ports: dict[str, int]) -> list[di
     its own (start_file.development_only) boots its development command, labelled "development" (P9). Pure."""
     prod = start_file.steps(app_file, "prod", ports, PROD_OUT_ROOT)
     dev = {s["name"]: s for s in start_file.steps(app_file, "dev", ports, PROD_OUT_ROOT)}
+    # NODE_ENV=production as prod_boot's Next recipe set it, on every process: the file names no framework, and the
+    # switch is inert outside Node.
+    switches = f"{_PROD_BOOT_ENV} NODE_ENV=production"
     primary = start_file.primary(app_file)
     plan: list[dict[str, Any]] = []
     for index, step in enumerate(prod, start=1):
@@ -2923,11 +2928,11 @@ def _start_file_plan(app_file: dict[str, Any], ports: dict[str, int]) -> list[di
             plan.append({**entry, "boot": "development", "build": None, "env": _DEBUG_BOOT_ENV,
                          "start": start_file.dev_command(dev[name], _DEBUG_BOOT_ENV)})
             continue
-        built = start_file.build_command(step, _PROD_BOOT_ENV)
+        built = start_file.build_command(step, switches)
         inner = f"rm -rf {shlex.quote(f'{PROD_OUT_ROOT}/{name}')} && ({built})" if built else ""
-        plan.append({**entry, "boot": "production", "env": _PROD_BOOT_ENV,
-                     "build": f"env {_PROD_BOOT_ENV} sh -c {shlex.quote(inner)} > {shlex.quote(entry['log'])} 2>&1" if built else None,
-                     "start": start_file.boot_command(step, _PROD_BOOT_ENV)})
+        plan.append({**entry, "boot": "production", "env": switches,
+                     "build": f"env {switches} sh -c {shlex.quote(inner)} > {shlex.quote(entry['log'])} 2>&1" if built else None,
+                     "start": start_file.boot_command(step, switches)})
     return plan
 
 
@@ -3921,6 +3926,13 @@ async def _ui_probe_measured(
 # fact (sandbox/provider.py's GIT_WORK_TREE), not a tunable.
 PROD_OUT_ROOT = "/workspace/repo/out/ratifyr-prod"
 PROD_BOOT_FAILED = "production boot failed"
+
+
+def boot_failure(failed_tests: list[dict[str, Any]] | None) -> bool:
+    """Whether this lap's failures include a boot failure -- "app startup", "app readiness", "<process> readiness"
+    or PROD_BOOT_FAILED -- the one case an e2e fix lap may change the start file (fixer_guard.START_FILE). Pure."""
+    titles = [str(f.get("title") or "") for f in failed_tests or []]
+    return any(t in ("app startup", PROD_BOOT_FAILED) or t.endswith(" readiness") for t in titles)
 PROD_SIGN_IN_FAILED = "production boot sign-in"
 
 
@@ -4306,9 +4318,16 @@ _PROD_ROUTES_FEEDBACK_MAX = 12  # blocking routes named in the one failed_tests 
 
 
 def _candidate_maps(e2e: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
-    """(class by path, framework by path) over the run's app candidates."""
-    class_by_path = {str(c.get("path") or "."): _candidate_class(c) for c in (e2e.get("app_candidates") or [])}
-    fw_by_path = {str(c.get("path") or "."): str(c.get("framework") or "").strip().lower() for c in (e2e.get("app_candidates") or [])}
+    """(class by path, framework by path) over the run's app candidates, paths normalized (a start file's cwd may
+    read "./apps/web"). The framework always comes from discovery, never from the agent-written start file: it
+    scopes appscan's per-framework ZAP filters. A path's first named framework wins (one Next app is two records)."""
+    class_by_path: dict[str, str] = {}
+    fw_by_path: dict[str, str] = {}
+    for c in e2e.get("app_candidates") or []:
+        path = posixpath.normpath(str(c.get("path") or "."))
+        class_by_path[path] = _candidate_class(c)
+        if framework := str(c.get("framework") or "").strip().lower():
+            fw_by_path.setdefault(path, framework)
     return class_by_path, fw_by_path
 
 
@@ -4335,7 +4354,7 @@ def _prod_scan_target_rows(
     """One target per production-booted tier: {base_url, tier: ui|api, credential, framework, log}."""
     targets: list[dict[str, Any]] = []
     for tier in booted:
-        tier_path = str(tier.get("path") or ".")
+        tier_path = posixpath.normpath(str(tier.get("path") or "."))
         # A start-file tier says what it is; a discovered one, its candidate's class.
         is_api = tier["tier"] == "api" if tier.get("tier") else class_by_path.get(tier_path) in ("api", "azure_function")
         credential = None
@@ -4569,7 +4588,10 @@ async def e2e_fix_node(state: dict[str, Any], config: RunnableConfig) -> dict[st
     # The suite's real worker count, so a fix lap doesn't add retries against parallel specs that never run.
     extra = [_e2e_execution_model_segment_message(), *policy_segments(state, kind="fixer"), *design_segments(state)]
     # One suppression vocabulary for every fixer (fixer_guard.begin_turn / end_turn below).
-    guard = await fixer_guard.begin_turn(provider, thread_id, app_auth=get_app_auth(state))
+    # The start file is the fixer's to change only when this lap failed to boot (start_file 5C).
+    guard = await fixer_guard.begin_turn(
+        provider, thread_id, app_auth=get_app_auth(state), start_file=boot_failure(e2e.get("failed_tests")),
+    )
     timed_out = ""
     try:
         await model.ainvoke([SystemMessage(content=E2E_FIX_SYSTEM_PROMPT), *extra, HumanMessage(content=prompt)])
@@ -7903,6 +7925,15 @@ def _demo_start_file_attempt(drafted: dict[str, Any]) -> None:
                 patch.object(start_file, "sample", lambda stack: None):
             got = asyncio.run(_attempt_start_file(None, "t", state, e2e))
         assert got == (want, why) and e2e["start_file_drafted"] == (read[1] == "absent"), (got, e2e)
+    web = drafted["processes"]["web"]
+    dev_only = {**drafted, "processes": {**drafted["processes"], "web": {**web, "build": {}, "start": {"dev": web["start"]["dev"], "prod": web["start"]["dev"]}}}}
+
+    async def read_dev_only(_p: Any, _t: str) -> Any:
+        """A repository file whose Next app boots its dev server for production."""
+        return dev_only, ""
+    with patch.object(start_file, "read", read_dev_only):
+        got = asyncio.run(_attempt_start_file(None, "t", state, {"app_candidates": _DEMO_PAIR}))
+    assert got[0] is None and "web starts its development command for production" in got[1], got
     assert _attempt_apps({"app_candidates": _DEMO_PAIR}, None, "bad") == ([], None), "a file that cannot be used starts nothing"
     assert _attempt_apps({"app_candidates": _DEMO_PAIR}, drafted, "")[1] == {"name": "web", "path": "apps/web", "likely_class": "web"}
     assert _attempt_apps({"app_candidates": _DEMO_PAIR}, None, "")[1]["path"] == "apps/web", "no file: the candidates"
@@ -7914,9 +7945,11 @@ def _demo_start_file_plan(drafted: dict[str, Any]) -> None:
     plan = _start_file_plan(drafted, {"api": 3101, "web": 3100})
     api, web = plan
     assert (api["candidate"]["name"], web["candidate"]["name"]) == ("api", "web") and web["primary"] and not api["primary"]
-    assert api["tier"] == "api" and web["tier"] == "ui" and api["boot"] == web["boot"] == "production" and api["env"] == _PROD_BOOT_ENV
-    assert api["build"].startswith(f"env {_PROD_BOOT_ENV} sh -c ") and api["build"].endswith(" > agent-work/e2e-prod-1.log 2>&1")
-    inner = shlex.split(api["build"])[len(_PROD_BOOT_ENV.split()) + 3]
+    switches = f"{_PROD_BOOT_ENV} NODE_ENV=production"
+    assert api["tier"] == "api" and web["tier"] == "ui" and api["boot"] == web["boot"] == "production" and api["env"] == switches
+    assert api["build"].startswith(f"env {switches} sh -c ") and api["build"].endswith(" > agent-work/e2e-prod-1.log 2>&1")
+    assert web["start"].index("export NODE_ENV=production") > web["start"].index("export API_BASE_URL="), "set last"
+    inner = shlex.split(api["build"])[len(switches.split()) + 3]
     assert inner.startswith(f"rm -rf {PROD_OUT_ROOT}/api && (cd apps/api && export WEB_ORIGIN=http://localhost:3100"), inner
     assert inner.index("ASPNETCORE_URLS=http://127.0.0.1:3101") < inner.index("ASPNETCORE_ENVIRONMENT=Production") < inner.index("dotnet publish"), inner
     assert api["start"].endswith(f"&& cd {PROD_OUT_ROOT}/api && dotnet Api.dll") and "export DOTNET_ENVIRONMENT=Production" in api["start"]
@@ -7926,10 +7959,20 @@ def _demo_start_file_plan(drafted: dict[str, Any]) -> None:
     (only,) = _start_file_plan(spa, {"web": 3100})
     assert only["boot"] == "development" and only["build"] is None and only["env"] == _DEBUG_BOOT_ENV, only
     assert only["start"].endswith("&& npm start") and "ASPNETCORE_ENVIRONMENT=Development" in only["start"], only
+    _demo_start_file_targets(plan)
+
+
+def _demo_start_file_targets(plan: list[dict[str, Any]]) -> None:
+    """The start file's production boot record and scan targets: the file's tier wins, the framework is discovery's."""
     record = _production_boot_record(plan, {})
     assert [t["tier"] for t in record["tiers"]] == ["api", "ui"] and record["tiers"][1]["path"] == "apps/web"
     rows = _prod_scan_target_rows([{"path": ".", "port": 1, "tier": "api"}], {".": "web"}, {}, "c=1", "b")
     assert rows[0]["tier"] == "api" and rows[0]["credential"] == {"kind": "bearer", "header_value": "b"}, "the file's tier wins"
+    # The framework (appscan's Next.js ZAP filters) comes from discovery by path, even for a file's "./apps/web/".
+    found = [{"path": "apps/web", "framework": ""}, {"path": "apps/web/", "framework": "next"}, {"path": "apps/api", "framework": "aspnet"}]
+    classes, frameworks = _candidate_maps({"app_candidates": found})
+    rows = _prod_scan_target_rows([{**t, "path": f"./{t['path']}/"} for t in record["tiers"]], classes, frameworks, "", None)
+    assert [r["framework"] for r in rows] == ["aspnet", "next"], rows
 
 
 class _DemoFileBoot:
@@ -8041,6 +8084,12 @@ def _demo_start_file_boot() -> None:
     _demo_start_file_plan(drafted)
     _demo_start_file_dev_boot(drafted)
     _demo_wait_ready_path()
+    for title in ("app startup", "app readiness", "api readiness", PROD_BOOT_FAILED):
+        assert boot_failure([{"title": "suite > test"}, {"title": title}]), title
+    assert not boot_failure([{"title": "US-0001-1 signs in"}, {"title": PROD_ROUTES_FAILED}]) and not boot_failure(None)
+    import inspect
+    fix_src = inspect.getsource(e2e_fix_node)
+    assert 'start_file=boot_failure(e2e.get("failed_tests"))' in fix_src, "the e2e fixer may change the start file only after a boot failure"
     print("e2e_nodes start-file boot self-check: ok")
 
 

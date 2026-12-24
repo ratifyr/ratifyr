@@ -61,6 +61,7 @@ STORIES_MAX = 3
 STORY_CHARS = 80
 NEW_DEPS_MAX = 3
 DEP_CHARS = 60
+START_FILE_LINE_CHARS = 120  # one line of the start file's diff from its stack sample (start_file caps the count)
 # Top issues (spec 3.1 rows 7-8, 3 x 120) are codescan.scores.TOP_ISSUES x ISSUE_CHARS: T4 caps Code
 # Health's into its cached section, and App Health's use the same two constants -- one cap, never redefined.
 RISKS_MAX = 3
@@ -515,6 +516,26 @@ def _change_view(change: dict, stories: list[str], deps_sorted: list[str] | None
             **_capped(deps_sorted, NEW_DEPS_MAX, DEP_CHARS, code=True),
         },
         "carried_over": len(carried) if carried is not None else None,
+        "start_file": _start_file_view(change.get("start_file")),
+    }
+
+
+def _start_file_view(found: dict | None) -> dict | None:
+    """The start file's review rows (appscan Step 5C; the PR body is this report): its stack, how it differs from
+    that stack's sample (start_file.differs_from_sample's capped lines, each clipped; no_sample when the stack has
+    none) and whether this run changed it. None when nothing was measured, or it equals its sample and this run left
+    it alone."""
+    if not found:
+        return None
+    lines = list(found.get("differs") or [])
+    no_sample = lines == ["no sample for this stack"]
+    if not lines and not found.get("changed"):
+        return None
+    return {
+        "stack": _plain(found.get("stack") or "", DEP_CHARS),
+        "no_sample": no_sample,
+        "differs": [] if no_sample else [_code(line, START_FILE_LINE_CHARS) for line in lines],
+        "changed": bool(found.get("changed")),
     }
 
 
@@ -1530,6 +1551,20 @@ def _demo() -> None:
         stored_before = build_report(base, scope="full")
         stored_before.pop("generator")
         assert render_html(stored_before) == no_gen, "a report stored before the footer renders as before"
+
+        # appscan 5C: the start file's review rows -- the diff from the sample, no sample, changed in this run.
+        diff = ["--- sample", "+++ appscan.json", "-  \"start\": \"npm run dev\"", "+  \"start\": \"node <b>x</b>\""]
+        s_out = render_html(build_report(replace(base, change={**base.change, "start_file": {
+            "stack": "nextjs-dotnet", "differs": diff, "changed": True}}), scope="full"))
+        assert "<li>Start file differs from the <code>nextjs-dotnet</code> sample:</li>" in s_out
+        assert re.search(r"<li><code>\+ +(&#34;|&quot;|\")start(&#34;|&quot;|\"): (&#34;|&quot;|\")node &lt;b&gt;x&lt;/b&gt;", s_out), "escaped"
+        assert "<li><code>appscan.json</code> changed in this run</li>" in s_out
+        bare = render_html(build_report(replace(base, change={**base.change, "start_file": {
+            "stack": None, "differs": ["no sample for this stack"], "changed": False}}), scope="full"))
+        assert "this stack has no sample, so review <code>appscan.json</code> as written" in bare and "changed in this run" not in bare
+        same = build_report(replace(base, change={**base.change, "start_file": {"stack": "s", "differs": [], "changed": False}}), scope="full")
+        assert same["change"]["start_file"] is None and "Start file" not in render_html(same), "equal to its sample: no row"
+        assert build_report(base, scope="full")["change"]["start_file"] is None
 
         print("metrics_report self-check: ok")
     _s08()

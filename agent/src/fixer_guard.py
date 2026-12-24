@@ -45,6 +45,13 @@ from .gates.write_scope_checks import _is_test_path, is_runner_support_path
 
 logger = logging.getLogger(__name__)
 
+# appscan's start file (start_file.PATH): how every boot builds and starts the app. Only the build stage
+# (mctg's verify fix) and an e2e fix lap whose failures include a boot failure may change it.
+START_FILE = "appscan.json"
+# CI: no agent turn may add or change a workflow. The only workflow the platform pushes is its own
+# (appscan Step 5E), and the GitHub App's "Workflows: Read and write" exists for that file alone.
+WORKFLOWS = ".github/workflows/**"
+
 # A throwaway index for every git read/write here, removed when the script exits.
 _TEMP_INDEX = 'set -e\nexport GIT_INDEX_FILE="$(mktemp -u)"\ntrap \'rm -f "$GIT_INDEX_FILE"\' EXIT\n'
 # Separates the name-status listing from the added lines in one exec. Never starts with "+".
@@ -273,9 +280,11 @@ async def restore_and_check(
     return violations
 
 
-async def begin_turn(provider: Any, thread_id: str, *, app_auth: dict[str, Any]) -> dict | None:
+async def begin_turn(provider: Any, thread_id: str, *, app_auth: dict[str, Any], start_file: bool = False) -> dict | None:
     """Before any other fixer's turn: the root .gitignore frozen (the platform's own
-    ignore_generated_files entries land there, as for report_fix) and, under preserve with no admin
+    ignore_generated_files entries land there, as for report_fix), `.github/workflows/**` frozen (WORKFLOWS),
+    the start file frozen unless `start_file` (START_FILE: the caller passes True only for the build stage's
+    fix and a boot-failure e2e fix lap) and, under preserve with no admin
     auth-change acknowledgment, the app's own sign-in files (access_policy.sign_in_evidence_files, the
     list exit's tamper check compares too, R107, R133) -- `app_auth` is the run's
     graph.get_app_auth(state), required so no fixer can leave it out -- plus the pre-turn working tree
@@ -283,7 +292,8 @@ async def begin_turn(provider: Any, thread_id: str, *, app_auth: dict[str, Any])
     reverted, as the fixer's. None when a guard script fails (logged): the turn then runs unguarded
     rather than costing that fixer its lap; report_fix's guard and the final report gate still stand."""
     try:
-        snap = await snapshot(provider, thread_id, [".gitignore", *access_policy.sign_in_evidence_files(app_auth)])
+        frozen = [".gitignore", WORKFLOWS, *([] if start_file else [START_FILE])]
+        snap = await snapshot(provider, thread_id, [*frozen, *access_policy.sign_in_evidence_files(app_auth)])
         snap["base"] = (await _sh(provider, thread_id, _TEMP_INDEX + "git read-tree HEAD\ngit add -A\ngit write-tree\n")).strip()
     except RuntimeError:
         logger.warning("fixer_guard: no pre-turn snapshot for %s -- this fixer turn runs unguarded", thread_id, exc_info=True)
@@ -526,7 +536,7 @@ def _demo() -> None:
             """A begin_turn/end_turn pair where the fixer adds a coverage suppression and a real fix over
             uncommitted pre-turn work; returns the violations."""
             guard = await begin_turn(provider, "t", app_auth={})
-            assert guard is not None and guard["roots"] == [".gitignore"] and guard["base"], guard
+            assert guard is not None and guard["roots"] == [".github/workflows", ".gitignore", "appscan.json"] and guard["base"], guard
             write("apps/web/src/util.ts", "export const util = 4; /* c8 ignore next */\n")  # the fixer's suppression
             write("apps/web/src/app.ts", "export const app = 5;\n")                         # the fixer's real fix
             return await end_turn(provider, "t", guard, stage="e2e")
@@ -540,6 +550,26 @@ def _demo() -> None:
         assert read("apps/web/src/app.ts") == b"export const app = 5;\n", "a legitimate fix is kept"
         assert len(violations) == 1 and "apps/web/src/util.ts: added suppression 'c8 ignore'" in violations[0], violations
         assert ledger == [{"stage": "e2e", "node": "fixer_guard", "guardrail_violations": violations}], ledger
+
+        # The start file and CI: a turn that may not change the start file has it restored; with
+        # start_file=True it is kept; a workflow is never kept.
+        async def scenario_start_file(allowed: bool) -> list[str]:
+            """A turn that writes appscan.json and adds a workflow; returns the violations."""
+            guard = await begin_turn(provider, "t", app_auth={}, start_file=allowed)
+            write(START_FILE, '{"processes": {}}\n')
+            write(".github/workflows/x.yml", "on: push\n")
+            return await end_turn(provider, "t", guard, stage="e2e")
+
+        with patch.object(git_ops, "ensure_gitignore", AsyncMock()), patch.object(git_ops, "ignore_generated_files", AsyncMock()), \
+                patch.object(repo_files, "append_ledger_entry", _ledger):
+            frozen_out = asyncio.run(scenario_start_file(False))
+            assert read(START_FILE) is None and read(".github/workflows/x.yml") is None, "both restored (absent before)"
+            kept_out = asyncio.run(scenario_start_file(True))
+        assert sorted(frozen_out) == [".github/workflows/x.yml is frozen for this fix (created) -- restored",
+                                      "appscan.json is frozen for this fix (created) -- restored"], frozen_out
+        assert kept_out == [".github/workflows/x.yml is frozen for this fix (created) -- restored"], kept_out
+        assert read(START_FILE) == b'{"processes": {}}\n', "a boot-failure lap keeps its start-file fix"
+        os.remove(os.path.join(tmp, START_FILE))
 
         # A file the turn creates with a generated-code header (an EF migration's Designer.cs) keeps its
         # tool's pragmas; the same pragma added to an existing hand-written file is reverted.

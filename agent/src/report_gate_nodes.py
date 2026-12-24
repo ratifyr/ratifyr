@@ -65,7 +65,9 @@ _FIX_TOOLS = [
 # What a report fix lap may not change besides the approved test files. The root .gitignore too:
 # code_health derives its "not application code" prefixes from it, so a fixer adding `src/legacy/`
 # there would hide code from Code Health (T8, ruling 16).
-_FROZEN_ROOTS = (f"{WORKFLOW_DIR}/**", ".gitignore")
+# The start file and CI too (fixer_guard.START_FILE, WORKFLOWS): no report fix changes how the app boots
+# or what CI runs.
+_FROZEN_ROOTS = (f"{WORKFLOW_DIR}/**", ".gitignore", fixer_guard.START_FILE, fixer_guard.WORKFLOWS)
 # A Stop hook that fails open during the turn appends its record to the frozen .ai-dev-workflow/:
 # kept, and no violation (T8's allow_append; report.json's hook_fail_opens).
 _ALLOW_APPEND = frozenset({repo_files.HOOK_FAIL_OPENS_PATH})
@@ -1089,7 +1091,7 @@ def _demo() -> None:
         # build_commands emptied: lap N replays the persisted toolchain like lap 1, no discovery turn.
         assert lost["rebuild"][REPORT_REBUILD_KEY]["fix_cycle_count"] == 0 and lost["rebuild"][REPORT_REBUILD_KEY]["build_commands"] == [], lost
         assert lost["e2e"]["attempt"] == 0 and fix_calls["commit"] == ["ai-dev-workflow: report fix lap 1"]
-        assert fix_calls["snap"][-1] == ["tests/a.spec.ts", ".ai-dev-workflow/**", ".gitignore"], fix_calls["snap"]
+        assert fix_calls["snap"][-1] == ["tests/a.spec.ts", ".ai-dev-workflow/**", ".gitignore", "appscan.json", ".github/workflows/**"], fix_calls["snap"]
         assert "semgrep finding in app.py" in fix_calls["prompt"][-1] and "tests/a.spec.ts" in fix_calls["prompt"][-1]
         def _s03_e2e_measured_an_older_tree_l_rest() -> None:
             """Checks the report-fix prompt describes `detail`, and that a guardrail violation sets the lap aside."""
@@ -1152,11 +1154,11 @@ def _demo() -> None:
             assert segments and segments[0].startswith("ENTERPRISE AUTHENTICATION REQUIREMENT"), segments
             assert segments[-2].startswith("AUTHORIZATION GUARDRAILS FOR FIXES"), segments
             assert segments[-1].startswith("APP CONFIGURATION"), "a fixer gets the repo's config names last (graph.policy_segments)"
-            assert fix_calls["snap"][-1] == ["tests/a.spec.ts", ".ai-dev-workflow/**", ".gitignore"], "enforce freezes no sign-in file"
+            assert fix_calls["snap"][-1] == ["tests/a.spec.ts", ".ai-dev-workflow/**", ".gitignore", "appscan.json", ".github/workflows/**"], "enforce freezes no sign-in file"
             edited = _fix({**fix_state, "app_auth": preserve_auth, "report_gate": enforced["report_gate"]},
                           fail=False, violations=["middleware.ts is frozen for this fix (edited) -- restored"])
             assert fix_calls["segments"][-1][0].startswith("EXISTING SIGN-IN IS PRESERVED"), fix_calls["segments"][-1]
-            assert fix_calls["snap"][-1] == ["tests/a.spec.ts", ".ai-dev-workflow/**", ".gitignore", "middleware.ts"], fix_calls["snap"]
+            assert fix_calls["snap"][-1] == ["tests/a.spec.ts", ".ai-dev-workflow/**", ".gitignore", "appscan.json", ".github/workflows/**", "middleware.ts"], fix_calls["snap"]
             assert "- the sign-in files this repository keeps unchanged: middleware.ts" in fix_calls["prompt"][-1], fix_calls["prompt"][-1]
         _s03_e2e_measured_an_older_tree_l_rest()
     _s03_e2e_measured_an_older_tree_l()
@@ -1167,7 +1169,7 @@ def _demo() -> None:
         assert edited["report_gate"]["laps"] == 8 and fix_calls["aside"][-1] == "refs/aidw/report-fix/r1-8", fix_calls["aside"]
         acked_auth = {**preserve_auth, "auth_change_ack": {"acknowledged_by": "alice", "acknowledged_at": "2026-10-06T00:00:00+00:00"}}
         _fix({**fix_state, "app_auth": acked_auth, "report_gate": edited["report_gate"]}, fail=False, violations=[])
-        assert fix_calls["snap"][-1] == ["tests/a.spec.ts", ".ai-dev-workflow/**", ".gitignore"], "an acknowledged sign-in change is the fixer's"
+        assert fix_calls["snap"][-1] == ["tests/a.spec.ts", ".ai-dev-workflow/**", ".gitignore", "appscan.json", ".github/workflows/**"], "an acknowledged sign-in change is the fixer's"
         assert "sign-in files this repository keeps unchanged" not in fix_calls["prompt"][-1]
 
         # The brief is masked before the model sees it: a 6b item's e2e error carrying a thread secret.
