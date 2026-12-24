@@ -8026,10 +8026,10 @@ REBUILD_FOR_ADVERSARIAL_COMPLIANCE = rebuild.RebuildSpec(
     # tree and sends what fails to report_fix -- one fixer for scan findings, not two. The
     # provenance re-check stays: the gate reads no spec ledger, and stages up to here write tests.
     provenance_gate=True,
-    # Into readme_write (W7), which chains to metrics_compute -- the README leg runs BEFORE the
-    # final measurement so the report covers the finished tree, README included. Escalate paths
-    # route straight to metrics_compute and deliberately skip it.
-    next_node="readme_write",
+    # Into start_file_finish (appscan 5E: the start file's routes and the CI workflow), then readme_write (W7),
+    # which chains to metrics_compute -- both run BEFORE the final measurement so the report covers the finished
+    # tree, README included. Escalate paths route straight to metrics_compute and deliberately skip them.
+    next_node="start_file_finish",
     next_stage_key="metrics-exit",
 )
 
@@ -8501,7 +8501,7 @@ def _wire_brownfield(builder: StateGraph) -> None:
 def _wire_p14(builder: StateGraph) -> None:
     """Wires the final measurement and the final report gate (spec 2026-10-08 §6.2):
 
-        readme_write -> metrics_compute -> report_gate -> metrics-exit_draft  (all met, or no lap left)
+        start_file_finish -> readme_write -> metrics_compute -> report_gate -> metrics-exit_draft  (all met, or no lap left)
                                                        -> report_fix -> r_report -> e2e_gate_check
                                                           -> [e2e] -> metrics_compute  (a fix lap)
                                                        -> metrics_compute  (measured commit moved)
@@ -8511,12 +8511,14 @@ def _wire_p14(builder: StateGraph) -> None:
     metrics_compute retries itself once on a degraded scanner in the first lap. Every escalation in
     the pipeline routes into metrics_compute as well, so the report always describes the final
     tree. Verification status: NOT exercised against a real sandbox."""
+    builder.add_node("start_file_finish", metrics_nodes.start_file_finish_node)
     builder.add_node("readme_write", metrics_nodes.readme_write_node)
     builder.add_node("metrics_compute", metrics_nodes.metrics_compute_node)
     builder.add_node("report_gate", report_gate_nodes.report_gate_node)
     builder.add_node("report_fix", report_gate_nodes.report_fix_node)
     # The README leg (W7) fronts the metrics pass -- REBUILD_FOR_ADVERSARIAL_COMPLIANCE's
     # next_node lands here, and the final measurement then covers the committed README.
+    builder.add_edge("start_file_finish", "readme_write")
     builder.add_edge("readme_write", "metrics_compute")
     builder.add_conditional_edges(
         "metrics_compute",
@@ -8927,6 +8929,7 @@ REQUIRED_PIPELINE_NODES = (
     "test_hardening_run_tests",  # runs the suite N x to find flakes
     "e2e_gate_check",
     "e2e_run",  # boots the app, drives playwright, harvests screenshots
+    "start_file_finish",  # appscan 5E: the start file's routes and the CI workflow, committed before the final scan
     "readme_write",  # standard-readme leg -- runs before the final scan so it covers the README
     "metrics_compute",  # the final measurement -> state["report_measurement"]
     "report_gate",  # judges every exit criterion; routes to a fix lap or to metrics-exit
@@ -10416,6 +10419,10 @@ def _demo_report_gate_wiring() -> None:
     (gate,) = builder.branches["report_gate"].values()
     assert set(gate.ends.values()) == {"metrics-exit_draft", "report_fix", "metrics_compute", "e2e_gate_check"}, gate.ends
     assert ("report_fix", "r_report_rebuild") in builder.edges
+    # appscan 5E: compliance -> start_file_finish -> readme_write -> metrics_compute.
+    (r_compliance,) = builder.branches[f"{REBUILD_FOR_ADVERSARIAL_COMPLIANCE.key}_rebuild"].values()
+    assert r_compliance.ends["next"] == "start_file_finish", r_compliance.ends
+    assert {("start_file_finish", "readme_write"), ("readme_write", "metrics_compute")} <= builder.edges
     (r_report,) = builder.branches["r_report_rebuild"].values()
     assert r_report.ends["next"] == "e2e_gate_check", r_report.ends
     assert REBUILD_FOR_REPORT.next_stage_key == ""

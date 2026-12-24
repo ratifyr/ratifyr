@@ -1019,6 +1019,75 @@ _README_MARKER = "<!-- Managed by ai-dev-workflow -->"
 _README_MAX_LAPS = 3
 
 
+FINISH_COMMIT_MESSAGE = "ai-dev-workflow: start file routes and CI workflow"
+
+
+async def start_file_finish_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
+    """appscan 5E, between the compliance audit and the README writer (escalations skip both): the start file gets
+    the approved plan's routes and signed-out allowlist, and the repository its CI workflow
+    (start_file.WORKFLOW_PATH, from the stack's sample; a workflow without ratifyr's marker line is a person's and
+    stays as written), in one commit before the final measurement. Never raises: neither decides a verdict."""
+    thread_id = config["configurable"]["thread_id"]
+    if sandbox_registry.get(thread_id) is None:
+        return {}
+    provider = get_sandbox_provider()
+    try:
+        await git_ops.commit_paths(provider, thread_id, await _finish_start_file(provider, thread_id, state), FINISH_COMMIT_MESSAGE)
+    except Exception:  # noqa: BLE001 -- the routes and the workflow never decide a verdict
+        logger.warning("start_file_finish: the routes or the CI workflow were not written for thread_id=%s", thread_id, exc_info=True)
+    return {}
+
+
+async def _finish_start_file(provider: Any, thread_id: str, state: dict[str, Any]) -> list[str]:
+    """Writes start_file_finish_node's files; returns the paths it wrote ([] when the repository has no usable
+    start file: the workflow launches the app from it)."""
+    from . import session_store  # local: heavy / import back here
+
+    app, _why = await start_file.read(provider, thread_id)
+    if app is None:
+        return []
+    paths = [start_file.PATH] if await _write_routes(provider, thread_id, state, app) else []
+    stack = (((state.get("stages") or {}).get("tech-stack") or {}).get("approved_content") or {}).get("catalog_stack")
+    row = await session_store.get_session(thread_id) or {}
+    text = start_file.render_workflow(stack, app, str(row.get("source_branch") or "main"), await _person_config_names(thread_id, row))
+    existing = await repo_files.read_repo_file(provider, thread_id, start_file.WORKFLOW_PATH)
+    if text and existing is not None and not start_file.managed(existing):
+        logger.info("start_file_finish: %s is a person's workflow, left as written (thread_id=%s)", start_file.WORKFLOW_PATH, thread_id)
+    elif text and text != existing:
+        await repo_files.write_repo_file(provider, thread_id, start_file.WORKFLOW_PATH, text)
+        paths.append(start_file.WORKFLOW_PATH)
+    return paths
+
+
+async def _write_routes(provider: Any, thread_id: str, state: dict[str, Any], app: dict[str, Any]) -> bool:
+    """Saves the start file with the approved plan's access rules as its routes and the signed-out allowlist as
+    its anonymous list (app_scan.start_file_lists); whether that changed it. A plan without rules changes nothing."""
+    from . import app_scan
+    from .graph import get_app_auth  # lazy: graph imports this module
+
+    rules = (((state.get("stages") or {}).get("plan") or {}).get("approved_content") or {}).get("access_rules")
+    if not isinstance(rules, list):
+        return False
+    routed = start_file.with_routes(app, *app_scan.start_file_lists(rules, get_app_auth(state).get("anonymous_routes")))
+    if routed == app:
+        return False
+    await start_file.save(provider, thread_id, routed)
+    return True
+
+
+async def _person_config_names(thread_id: str, row: dict[str, Any]) -> set[str]:
+    """The env names a person added or set in the repository's config list in ratifyr: the only names the CI
+    workflow takes repository secrets for (start_file.render_workflow). Unreadable: none (fail closed)."""
+    from . import config_names, repo_test_config
+
+    try:
+        entries = await repo_test_config.get_config(str(row.get("owner") or ""), str(row.get("repo") or ""))
+    except Exception:  # noqa: BLE001 -- unreadable: no secret is passed, the workflow names them for a person
+        logger.warning("start_file_finish: the config list is unreadable for thread_id=%s", thread_id, exc_info=True)
+        return set()
+    return {config_names.config_key_to_env(e["key"]) for e in entries if e.get("source") == "user" or e.get("updated_by")}
+
+
 async def readme_write_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
     """The README leg of metrics-exit (W7): an LLM writes/updates the repo's README.md per
     standard-readme, checked by gates/readme_gate between laps, committed BEFORE metrics_compute
@@ -1864,7 +1933,63 @@ def _demo_start_file_measure() -> None:
     print("metrics_nodes start-file self-check: all assertions passed")
 
 
+def _demo_start_file_finish() -> None:
+    """start_file_finish_node: the plan's routes and the workflow in one commit; a person's workflow stays; no
+    start file, no write; a failing commit never raises; no sandbox, nothing."""
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+
+    from . import graph, repo_test_config, session_store
+
+    app = {"processes": {"web": {"cwd": ".", "tier": "ui", "start": {"prod": "npm start"}}}, "config": []}
+    rules = [{"id": "R1", "origin": "ui", "method": "GET", "route": "/", "access": "anonymous", "roles": []}]
+    state = {"stages": {"plan": {"approved_content": {"access_rules": rules}},
+                        "tech-stack": {"approved_content": {"catalog_stack": "nextjs-flask"}}}}
+
+    def finish(file: Any, workflow: str | None, commit: Any = None) -> tuple[dict[str, Any], list[Any], Any]:
+        """Runs the node over a repository with start file `file` and workflow `workflow`; returns (update,
+        files written, the commit mock)."""
+        written: list[Any] = []
+
+        async def save(_p: Any, _t: str, doc: dict[str, Any]) -> None:
+            written.append((start_file.PATH, doc))
+
+        async def write(_p: Any, _t: str, path: str, text: str) -> None:
+            written.append((path, text))
+        commit = commit or AsyncMock()
+        with patch.object(sandbox_registry, "get", lambda _t: object()), patch(f"{__name__}.get_sandbox_provider", lambda: None), \
+                patch.object(start_file, "read", AsyncMock(return_value=(file, "" if file else "absent"))), \
+                patch.object(start_file, "save", save), patch.object(repo_files, "write_repo_file", write), \
+                patch.object(repo_files, "read_repo_file", AsyncMock(return_value=workflow)), \
+                patch.object(start_file, "render_workflow", lambda stack, doc, branch, allowed: f"# ratifyr-managed: x\n# {stack} {branch} {sorted(allowed)}\n"), \
+                patch.object(session_store, "get_session", AsyncMock(return_value={"source_branch": "trunk", "owner": "o", "repo": "r"})), \
+                patch.object(repo_test_config, "get_config", AsyncMock(return_value=[
+                    {"key": "Db:Conn", "source": "user"}, {"key": "SET_LATER", "source": "detected", "updated_by": "ada"},
+                    {"key": "AGENT_CHOSE", "source": "ai"}, {"key": "SCANNED", "source": "detected"}])), \
+                patch.object(graph, "get_app_auth", lambda _s: {"anonymous_routes": ["/", "/health"]}), \
+                patch.object(git_ops, "commit_paths", commit):
+            update = asyncio.run(start_file_finish_node(state, {"configurable": {"thread_id": "t"}}))  # type: ignore[arg-type]
+        return update, written, commit
+
+    update, written, commit = finish(app, None)
+    routed = {**app, "routes": [{"path": "/", "method": "GET", "tier": "ui", "access": "anonymous"}], "anonymous": ["/", "/health"]}
+    assert update == {} and written == [(start_file.PATH, routed), (
+        start_file.WORKFLOW_PATH, "# ratifyr-managed: x\n# nextjs-flask trunk ['Db__Conn', 'SET_LATER']\n")], written
+    commit.assert_awaited_once_with(None, "t", [start_file.PATH, start_file.WORKFLOW_PATH], FINISH_COMMIT_MESSAGE)
+    _, written, _ = finish(routed, "name: theirs\n")
+    assert written == [], "routes already written, and a person's workflow stays"
+    _, written, _ = finish(routed, "# ratifyr-managed: old\n")
+    assert [p for p, _ in written] == [start_file.WORKFLOW_PATH], "ratifyr's own workflow is rewritten"
+    _, written, commit = finish(None, None)
+    assert written == [] and commit.await_args.args[2] == [], "no start file: nothing to launch from"
+    assert finish(app, None, AsyncMock(side_effect=RuntimeError("git commit failed")))[0] == {}, "never raises"
+    with patch.object(sandbox_registry, "get", lambda _t: None):
+        assert asyncio.run(start_file_finish_node(state, {"configurable": {"thread_id": "t"}})) == {}  # type: ignore[arg-type]
+    print("metrics_nodes start-file finish self-check: all assertions passed")
+
+
 if __name__ == "__main__":
     _demo()
     _demo_badge_line()
     _demo_start_file_measure()
+    _demo_start_file_finish()

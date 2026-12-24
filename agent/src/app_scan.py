@@ -162,6 +162,18 @@ def _rule_route(rule: Any) -> dict[str, Any] | None:
             "roles": [str(role) for role in rule.get("roles") or []]}
 
 
+def start_file_lists(rules: Any, anonymous: Any) -> tuple[list[dict[str, Any]], list[str]]:
+    """appscan.json's `routes` and `anonymous` (appscan 5E): each plan access rule _rule_route accepts, in the start
+    file's shape (path, method, tier, access, roles: no source, touched or credential), and each anonymous-allowlist
+    pattern the schema takes. What a scan of the repository outside ratifyr (its CI workflow) checks. Pure."""
+    routes = []
+    for rule in rules if isinstance(rules, list) else []:
+        entry = _rule_route(rule)
+        if entry and _sendable(entry["path"]):
+            routes.append({k: entry[k] for k in ("path", "method", "tier", "access", "roles") if entry.get(k)})
+    return routes, [p for p in anonymous if _sendable(p)] if isinstance(anonymous, list) else []
+
+
 def input_credentials(states: dict[str, dict[str, Any]], bearer: str | None) -> list[dict[str, Any]]:
     """One ui credential per saved persona session ({persona slug: storage state}, the widest first: the ui
     tier's default, which the route check and ZAP send), and the api tier's bearer (_mint_persona_bearer) when
@@ -389,6 +401,11 @@ def _demo_routes() -> list[dict[str, Any]]:
                    ("/api/x", "api", "api", "POST", False, "default"), ("/About", "rule", "ui", "GET", False, None),
                    ("/api/orders", "rule_write", "api", "POST", False, "default")], got
     assert (routes[3]["access"], routes[4]["access"], routes[4]["roles"]) == ("anonymous", "roles", ["admin"]), routes
+    lists = start_file_lists([*_RULES, {"route": "relative"}], ["/", "/public/**", "x", 3])
+    assert lists == ([{"path": "/About", "method": "GET", "tier": "ui", "access": "anonymous"},
+                      {"path": "/api/orders", "method": "POST", "tier": "api", "access": "roles", "roles": ["admin"]}],
+                     ["/", "/public/**"]), lists
+    assert start_file_lists(None, None) == ([], []), "a plan without rules: nothing"
     unseated = input_routes(ui_routes=["/x"], launch_routes=[], api_routes=[], rules=[], touched=set(), personas_by_route={})
     assert unseated == [{"path": "/x", "method": "GET", "tier": "ui", "source": "spec", "touched": False}], unseated
     return routes

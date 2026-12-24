@@ -1098,7 +1098,7 @@ async def commit_all(provider: SandboxProvider, thread_id: str, message: str) ->
         # `git add -A` takes the record and the re-emitted anchor with everything else (design T).
         token, _ = await provenance.refresh_anchor(provider, thread_id)
         command = _NO_AGENT_GIT + (
-            f"git add -A && {_refuse_undeclared_gitlinks('')} && "
+            f"git add -A && {_UNSTAGE_WORKFLOWS} && {_refuse_undeclared_gitlinks('')} && "
             f"git -c user.name={shlex.quote(_COMMIT_AUTHOR_NAME)} -c user.email={shlex.quote(COMMIT_AUTHOR_EMAIL)} "
             f"commit -m {shlex.quote(provenance.with_trailer(message, token))} --quiet"
         )
@@ -1119,6 +1119,14 @@ async def commit_all(provider: SandboxProvider, thread_id: str, message: str) ->
         return
     raise RuntimeError(f"git commit -A failed: {result.stderr or result.stdout}")
 
+
+# Run after commit_all's `git add -A`: its commit never takes a change under .github/workflows. No agent turn may
+# change CI (fixer_guard), the platform's own workflow (start_file.WORKFLOW_PATH) is committed by name (commit_paths),
+# and a change a failed restore left behind stays in the tree, never in a commit or a push.
+_UNSTAGE_WORKFLOWS = (
+    "{ if git rev-parse -q --verify HEAD >/dev/null; then git reset -q -- .github/workflows; "
+    "else git rm -r -q --cached --ignore-unmatch -- .github/workflows; fi; }"
+)
 
 # Everything except the pipeline's own bookkeeping (state.json, ledger, manifest): that folder is
 # written by the pipeline and committed by its next persist -- never a model's work in progress.
@@ -1751,6 +1759,16 @@ async def _demo_set_aside() -> None:
             write("apps/web/later.ts", "later\n")
             await commit_all(provider, "t-gitlink", "unrelated change beside an existing gitlink")
             assert await last_commit_subject(provider, "t-gitlink", "^unrelated change") == "unrelated change beside an existing gitlink"
+            # CI is never in commit_all's commit: a person's workflow edited and a new one stay in the tree.
+            write(".github/workflows/ci.yml", "on: push\n")
+            await sh_(f"git add .github && {commit} -m 'a person adds CI'")
+            write(".github/workflows/ci.yml", "# edited\n")
+            write(".github/workflows/new.yml", "on: push\n")
+            write("apps/web/next.ts", "next\n")
+            await commit_all(provider, "t-gitlink", "work beside a CI change")
+            assert await sh_("git show --name-only --format= HEAD") == "apps/web/next.ts", "only the work"
+            assert {" M .github/workflows/ci.yml", "?? .github/workflows/new.yml"} <= set(
+                (await provider.exec_in_sandbox("t", "git status --porcelain", runs_as="platform")).stdout.splitlines())
 
     print("git_ops set-aside self-check: all assertions passed")
 

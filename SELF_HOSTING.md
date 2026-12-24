@@ -44,7 +44,10 @@ install apps; a personal access token is for automated tests only.
    Leave **Expire user authorization tokens** on: the agent refreshes tokens during long runs.
    Clear **Webhook → Active**; ratifyr uses no webhooks.
 3. Under **Permissions**, grant repository **Contents: Read and write**, **Pull requests: Read and
-   write** and **Metadata: Read-only**, and organization **Members: Read-only**.
+   write**, **Workflows: Read and write** and **Metadata: Read-only**, and organization **Members:
+   Read-only**. Workflows lets ratifyr push the one CI workflow it writes, `.github/workflows/ratifyr.yml`;
+   no agent may change any other workflow, and the platform never commits one. An App installed before
+   this permission was added asks each installation to accept it once.
 4. Create the App, then **Install App** on your account or organization and choose the repositories
    ratifyr may work on.
 5. Copy the **Client ID**, and generate a **client secret**. These become `AUTH_GITHUB_ID` and

@@ -14,6 +14,7 @@ Self-check: `cd agent && uv run python -m src.start_file`.
 from __future__ import annotations
 
 import difflib
+import importlib.metadata
 import json
 import posixpath
 import re
@@ -24,6 +25,7 @@ from appscan import app as appscan_app
 from appscan import launch as appscan_launch
 
 from . import config, config_names, git_ops, repo_files, template_loader
+from .sandbox import scan_box
 
 PATH = "appscan.json"
 SCHEMA_URL = "https://raw.githubusercontent.com/ratifyr/images/main/appscan/src/appscan/schema/app-1.json"
@@ -36,6 +38,13 @@ _WIRING_NAMES = frozenset({"PORT", "ASPNETCORE_URLS", "WEB_ORIGIN"})
 _PLACEHOLDER = re.compile(r"\{(?:url:[^}]+|origin:[^}]+|port|out)\}")
 # The only env value a file no person wrote may hold: one URL, origin or port placeholder, a URL path after it at most.
 _WIRING_VALUE = re.compile(r"\{(?:url:[^}]+|origin:[^}]+|port)\}(?:/[A-Za-z0-9._~/-]*)?")
+# The repository's CI workflow (appscan 5E), rendered from the stack sample's ci.yml. A workflow whose lines hold no
+# WORKFLOW_MARKER (the samples' first line) is a person's, and ratifyr never rewrites it.
+WORKFLOW_PATH = ".github/workflows/ratifyr.yml"
+WORKFLOW_MARKER = "# ratifyr-managed:"
+# A config name the workflow passes from a repository secret of the same name (GitHub's rule for secret names).
+_SECRET_NAME = re.compile(r"(?!GITHUB_)[A-Za-z_][A-Za-z0-9_]*", re.IGNORECASE)
+_ACTION_PIN = re.compile(r"(ratifyr/images/(?:codescan|appscan))@[0-9a-f]{40}")
 # A dev command app_discovery runs from the repository root (it names the app's folder itself).
 _ROOT_RELATIVE = re.compile(r"^cd\s|--project\b|--prefix\b")
 
@@ -365,6 +374,86 @@ def differs_from_sample(app: dict[str, Any], found: dict[str, Any] | None) -> li
     return lines if len(lines) <= cap else [*lines[:cap], f"{len(lines) - cap} more"]
 
 
+def managed(workflow: str) -> bool:
+    """Whether a workflow file is ratifyr's own (it holds WORKFLOW_MARKER), so a later run may rewrite it. Pure."""
+    return any(line.startswith(WORKFLOW_MARKER) for line in workflow.splitlines())
+
+
+def _images_commit() -> str | None:
+    """The ratifyr/images commit ratifyr's appscan package was installed from (its direct_url.json), or None for
+    a local editable install."""
+    try:
+        info = json.loads(importlib.metadata.distribution("ratifyr-appscan").read_text("direct_url.json") or "{}")
+    except (importlib.metadata.PackageNotFoundError, ValueError):
+        return None
+    commit = str((info.get("vcs_info") or {}).get("commit_id") or "")
+    return commit if re.fullmatch(r"[0-9a-f]{40}", commit) else None
+
+
+def _with_secrets(lines: list[str], at: int, names: list[str]) -> None:
+    """Passes each of `names` to the step whose `- uses:` line is `lines[at]` from the repository secret of that
+    name, in its `env` (added, or extended when the step has one). In place."""
+    indent = " " * (len(lines[at]) - len(lines[at].lstrip()) + 2)
+    end = next((i for i in range(at + 1, len(lines))
+                if lines[i].strip() and len(lines[i]) - len(lines[i].lstrip()) < len(indent)), len(lines))
+    env = next((i for i in range(at + 1, end) if lines[i].rstrip() == f"{indent}env:"), None)
+    block = [f"{indent}  {n}: ${{{{ secrets.{n} }}}}\n" for n in names]
+    if env is None:
+        lines[at + 1:at + 1] = [f"{indent}env:\n", *block]
+    else:
+        lines[env + 1:env + 1] = block
+
+
+def render_workflow(stack_id: str | None, app: dict[str, Any], branch: str, allowed: set[str]) -> str | None:
+    """The repository's CI workflow: samples/<stack>/ci.yml with its push branch set to `branch` (the default
+    branch), its scanner actions and images pinned to the ones ratifyr itself runs (_pinned), and each config name
+    the app needs at startup passed to the appscan step from the repository secret of that name (_secret_names; a
+    missing secret stops the launch naming it), every other such name named in a comment above the step for a
+    person to add by hand. None without a sample, or for one with no appscan step. Pure but for reading the
+    sample."""
+    if not stack_id or not re.fullmatch(r"[a-z0-9-]+", stack_id):
+        return None
+    try:
+        lines = template_loader.load_template(f"samples/{stack_id}/ci.yml").splitlines(keepends=True)
+    except OSError:
+        return None
+    at = next((i for i, line in enumerate(lines) if re.match(r"\s*- uses: ratifyr/images/appscan@", line)), None)
+    if at is None:
+        return None
+    names, left = _secret_names(app, stack_id, allowed)
+    if names:
+        _with_secrets(lines, at, names)
+    if left:
+        indent = lines[at][:len(lines[at]) - len(lines[at].lstrip())]
+        lines.insert(at, f"{indent}# Not passed from repository secrets (no person set them in ratifyr): {', '.join(left)}. "
+                         "Add each to this step's env by hand.\n")
+    return _pinned("".join(lines), branch)
+
+
+def _secret_names(app: dict[str, Any], stack_id: str, allowed: set[str]) -> tuple[list[str], list[str]]:
+    """(the config names the app needs at startup that the workflow passes from repository secrets, the rest). A
+    name passes only when a person set it in ratifyr (`allowed`) or the stack sample's own config lists it, and
+    never one only the platform sets: the file's config is agent-written, and a name it chose must not hand any
+    repository secret to the app CI builds. Pure but for reading the sample."""
+    needed = [c["name"] for c in app.get("config") or [] if c.get("required_at_startup")]
+    trusted = allowed | {c.get("name") for c in (sample(stack_id) or {}).get("config") or []}
+    names = [n for n in needed if n in trusted and _SECRET_NAME.fullmatch(n) and not _platform_owned(n)]
+    return names, [n for n in needed if n not in names]
+
+
+def _pinned(text: str, branch: str) -> str:
+    """A rendered workflow with `branch` for the sample's push branch, and the scanner actions and images ratifyr
+    itself runs: the images commit its appscan package came from (_images_commit) and scan_box's published images.
+    Pure but for reading the installed package's metadata."""
+    text = text.replace("branches: [main]", f"branches: [{json.dumps(branch)}]")
+    commit = _images_commit()
+    if commit:
+        text = _ACTION_PIN.sub(rf"\1@{commit}", text)
+    for key, image in (("CODESCAN_IMAGE", scan_box.DEFAULT_SCAN_IMAGE), ("APPSCAN_IMAGE", scan_box.DEFAULT_APP_SCAN_IMAGE)):
+        text = re.sub(rf"(?m)^(\s*{key}:).*$", rf"\g<1> {image}", text)
+    return text
+
+
 def with_routes(app: dict[str, Any], routes: list[dict[str, Any]], anonymous: list[str]) -> dict[str, Any]:
     """The file with its `routes` and `anonymous` lists replaced; processes and config untouched. Pure."""
     return {**app, "routes": routes, "anonymous": anonymous}
@@ -375,9 +464,14 @@ def dumps(app: dict[str, Any]) -> str:
     return json.dumps(app, indent=2) + "\n"
 
 
+async def save(provider: Any, thread_id: str, app: dict[str, Any]) -> None:
+    """The platform writes the (checked) file; the caller commits it."""
+    await repo_files.write_repo_file(provider, thread_id, PATH, dumps(appscan_app.load(app)))
+
+
 async def write(provider: Any, thread_id: str, app: dict[str, Any], message: str) -> None:
     """The platform writes the (checked) file and commits it alone with `message`."""
-    await repo_files.write_repo_file(provider, thread_id, PATH, dumps(appscan_app.load(app)))
+    await save(provider, thread_id, app)
     await git_ops.commit_paths(provider, thread_id, [PATH], message)
 
 
@@ -602,12 +696,42 @@ def _demo_person_authored() -> None:
         assert not asyncio.run(person_authored(box, "t", theirs)), "git fails: the run's"
 
 
+def _demo_workflow() -> None:
+    """render_workflow over the stacks' nextjs-dotnet sample: its marker, the default branch, every action pinned
+    to a commit, the images ratifyr runs, and secrets only for the config names the app needs at startup; no
+    sample, no workflow; managed tells ratifyr's file from a person's."""
+    from unittest.mock import patch
+
+    app = {**_demo_pair(), "config": [{"name": "Db__Conn", "required_at_startup": True}, {"name": "Optional"},
+                                       {"name": "GITHUB_TOKEN", "required_at_startup": True},
+                                       {"name": "DEPLOY_KEY", "required_at_startup": True}]}
+    with patch(f"{__name__}._images_commit", lambda: "c" * 40):
+        text = render_workflow("nextjs-dotnet", app, "trunk", {"Db__Conn", "GITHUB_TOKEN"})
+    assert text is not None and managed(text) and not managed("name: ci\non: push\n"), "ratifyr's file only"
+    assert "branches: [\"trunk\"]" in text and "branches: [main]" not in text, "the default branch"
+    uses = [line.split("uses:", 1)[1].strip() for line in text.splitlines() if "uses:" in line]
+    assert uses and all(re.fullmatch(r"\S+@[0-9a-f]{40}( #.*)?", u) for u in uses), uses
+    assert f"ratifyr/images/appscan@{'c' * 40}" in text and f"ratifyr/images/codescan@{'c' * 40}" in text, "re-pinned"
+    assert f"CODESCAN_IMAGE: {scan_box.DEFAULT_SCAN_IMAGE}" in text and f"APPSCAN_IMAGE: {scan_box.DEFAULT_APP_SCAN_IMAGE}" in text
+    secrets = set(re.findall(r"\$\{\{ secrets\.(\w+) \}\}", text))
+    assert secrets == {"Db__Conn"}, "only names a person set that the app needs at startup, never GITHUB_ ones"
+    assert "# Not passed from repository secrets (no person set them in ratifyr): GITHUB_TOKEN, DEPLOY_KEY." in text, \
+        "a name the agent chose reaches no secret: it is named for a person instead"
+    assert "        env:\n          Db__Conn: ${{ secrets.Db__Conn }}\n" in text, "on the appscan step"
+    import yaml  # noqa: PLC0415 -- the self-check's own parse of the rendered file
+    steps = yaml.safe_load(text)["jobs"]["scan"]["steps"]
+    step = next(st for st in steps if str(st.get("uses", "")).startswith("ratifyr/images/appscan@"))
+    assert step["env"] == {"Db__Conn": "${{ secrets.Db__Conn }}"} and step["id"] == "app", step
+    assert render_workflow(None, app, "main", set()) is None and render_workflow("no-such-stack", app, "main", set()) is None
+
+
 def _demo() -> None:
-    """Self-check: the drafts, the commands, the documents."""
+    """Self-check: the drafts, the commands, the documents, the workflow."""
     _demo_drafts()
     _demo_commands()
     _demo_documents()
     _demo_person_authored()
+    _demo_workflow()
     print("start_file self-check: ok")
 
 

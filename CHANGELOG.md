@@ -28,7 +28,14 @@ All notable changes to ratifyr are recorded here. The format follows
   and those turns restore it as the last commit holds it on every path; only the build stage (its draft
   and its fix) and an end-to-end fix after a platform-detected boot failure may change the start file.
   API-only apps are booted and scanned like any other (the signed-out route check, the production
-  routes and ZAP, no screenshots or page checks); end-to-end skips one only when nothing starts. The
+  routes and ZAP, no screenshots or page checks); end-to-end skips one only when nothing starts. Before
+  the final measurement the run writes the approved plan's routes and the signed-out allowlist into the
+  start file, and the repository's CI workflow, `.github/workflows/ratifyr.yml`, from its stack's
+  sample (the default branch, ratifyr's own scanner pins, and a repository secret for each startup
+  setting a person set in ratifyr; any other is named in the file for a person to add), in one commit.
+  A workflow without ratifyr's marker line is a person's and is left as written; a stack with no
+  sample gets none. The platform's broad commits never take a change under `.github/workflows`, and
+  self-hosted GitHub Apps now need **Workflows: Read and write** ([SELF_HOSTING.md](SELF_HOSTING.md)). The
   Metrics Report, and so the pull request, shows how the start file differs from its stack's sample and
   whether the run changed it. The app scan's per-framework filters still come from discovery, never
   from the file. The stack
