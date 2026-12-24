@@ -158,7 +158,9 @@ Three details are not stylistic -- get them wrong and the suite cannot run at al
   The orchestrator guarantees this import resolves; you add no dependency (you cannot edit
   `package.json`).
 - **`screenshot: 'on'`**, not the default `'only-on-failure'`. These images become the visual record
-  attached to the run's exit report, so they are needed when tests PASS.
+  attached to the run's exit report, so they are needed when tests PASS. A spec that only calls HTTP
+  (no screen) takes the `request` fixture, never `page` for `page.request`: a `page` it never opens
+  still gets a screenshot, a blank one, and a blank capture fails the e2e gate.
 - **`baseURL` from `process.env.BASE_URL`.** The orchestrator boots the app on a port it chooses and
   passes it in; a hardcoded URL points at nothing.
 - **Do NOT add `@playwright/test` to any `package.json`.** The sandbox image bakes a pinned

@@ -2745,7 +2745,9 @@ async def _record_failure_page_state(
                 "(toHaveCount(0), .not.*), which pass just as well against a blank screen or a "
                 "completely broken app. Fix the NAMED test by asserting something present "
                 "first (e.g. `await expect(page.getByTestId('...')).toBeVisible()`) before any "
-                "absence assertion, so the capture depicts the real UI. This gates the stage "
+                "absence assertion, so the capture depicts the real UI. A test that only calls "
+                "HTTP and shows no screen takes the `request` fixture instead of `page` (not "
+                "`page.request`): then no page exists to capture. This gates the stage "
                 "even when every test passes."
             ),
         })
