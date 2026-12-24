@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { NextResponse, type NextRequest } from "next/server";
 import { auth } from "@/auth";
 
 // The third-party notices are linked from the footer of every page, signed in or not.
@@ -24,11 +24,48 @@ const comingSoonOnly = (pathname: string) =>
   !pathname.startsWith("/_next/") &&
   !STATIC_FILE.test(pathname);
 
+// Where the sign-in form may send the browser: GitHub's sign-in page (or GitHub Enterprise's).
+const SIGN_IN_ORIGIN = (() => {
+  try {
+    return new URL(process.env.AUTH_GITHUB_ENTERPRISE_URL || "https://github.com").origin;
+  } catch {
+    return "https://github.com";
+  }
+})();
+
+/** The Content-Security-Policy for one request. Scripts run only with this request's nonce: Next reads it from
+ * the request's copy of the header and puts it on its own scripts (the root layout renders every page per
+ * request, so no page is prerendered without one), and 'strict-dynamic' lets those load the rest. Styles allow
+ * inline: a server-rendered style attribute and the <style> in Mermaid's SVG carry no nonce. */
+export function contentSecurityPolicy(nonce: string, dev = process.env.NODE_ENV === "development"): string {
+  return [
+    "default-src 'self'",
+    `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${dev ? " 'unsafe-eval'" : ""}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    `form-action 'self' ${SIGN_IN_ORIGIN}`,
+    "frame-ancestors 'none'",
+  ].join("; ");
+}
+
+// Every answer carries the policy; a request that goes on to a page also hands Next the nonce.
+function withCsp(req: NextRequest, answer?: (init: { request: { headers: Headers } }) => NextResponse): NextResponse {
+  const csp = contentSecurityPolicy(btoa(crypto.randomUUID()));
+  const headers = new Headers(req.headers);
+  headers.set("Content-Security-Policy", csp);
+  const res = answer ? answer({ request: { headers } }) : NextResponse.next({ request: { headers } });
+  res.headers.set("Content-Security-Policy", csp);
+  return res;
+}
+
 export default auth((req) => {
   const { pathname } = req.nextUrl;
-  if (comingSoonOnly(pathname)) return NextResponse.rewrite(new URL("/coming-soon", req.nextUrl));
-  if (E2E_MODE) return;
-  if (PUBLIC_PATHS.has(pathname) || pathname.startsWith("/api/auth")) return;
+  if (comingSoonOnly(pathname)) return withCsp(req, (init) => NextResponse.rewrite(new URL("/coming-soon", req.nextUrl), init));
+  if (E2E_MODE) return withCsp(req);
+  if (PUBLIC_PATHS.has(pathname) || pathname.startsWith("/api/auth")) return withCsp(req);
 
   if (!req.auth) {
     if (pathname.startsWith("/api/")) {
@@ -36,6 +73,7 @@ export default auth((req) => {
     }
     return NextResponse.redirect(new URL("/", req.nextUrl.origin));
   }
+  return withCsp(req);
 });
 
 export const config = {

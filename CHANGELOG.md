@@ -214,3 +214,6 @@ All notable changes to ratifyr are recorded here. The format follows
 - Super-linear regular expressions rewritten; downloads in release tooling are https-only.
 - Vendor telemetry and update checks off for semgrep and the .NET SDK's vulnerability check too;
   a release-time network capture proves no image contacts a telemetry host.
+- The web app sends a Content-Security-Policy on every page: scripts run only with a nonce minted for
+  that request, and no other site may frame it. Every answer also carries `X-Content-Type-Options:
+  nosniff`, a `Referrer-Policy` and `X-Frame-Options: DENY`.

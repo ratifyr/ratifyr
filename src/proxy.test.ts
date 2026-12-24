@@ -34,3 +34,37 @@ describe("AIDW_COMING_SOON", () => {
     expect(rewriteTarget(run("/select", { user: {} }))).toBeNull();
   });
 });
+
+describe("Content-Security-Policy", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  const csp = (res: Response | undefined) => res?.headers.get("content-security-policy") ?? null;
+  // The copy Next reads the nonce from travels as an overridden request header.
+  const requestCsp = (res: Response | undefined) => res?.headers.get("x-middleware-request-content-security-policy") ?? null;
+
+  it("gives every page a fresh nonce, on the answer and on the request Next renders", () => {
+    const [a, b] = [run("/", null), run("/select", { user: {} })];
+    for (const res of [a, b]) {
+      expect(csp(res)).toMatch(/script-src 'self' 'nonce-[A-Za-z0-9+/=]+' 'strict-dynamic'(;|$)/);
+      expect(requestCsp(res)).toBe(csp(res));
+    }
+    expect(csp(a)).not.toBe(csp(b));
+    expect(csp(a)).toContain("frame-ancestors 'none'");
+    expect(csp(a)).toContain("form-action 'self' https://github.com");
+    expect(csp(a)).not.toContain("unsafe-eval");
+  });
+
+  it("covers the coming-soon rewrite, and leaves redirects to next.config's headers", () => {
+    vi.stubEnv("AIDW_COMING_SOON", "1");
+    const res = run("/select");
+    expect(rewriteTarget(res)).toBe("http://localhost/coming-soon");
+    expect(requestCsp(res)).toBe(csp(res));
+    vi.unstubAllEnvs();
+    expect(csp(run("/select"))).toBeNull(); // the signed-out 307
+  });
+
+  it("allows eval only in development, for React's dev tools", async () => {
+    const { contentSecurityPolicy } = await import("./proxy");
+    expect(contentSecurityPolicy("n", true)).toContain("'nonce-n' 'strict-dynamic' 'unsafe-eval'");
+    expect(contentSecurityPolicy("n", false)).not.toContain("unsafe-eval");
+  });
+});

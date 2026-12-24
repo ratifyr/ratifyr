@@ -4,8 +4,19 @@ import { PRODUCT_NAME } from "./src/lib/brand";
 const nextConfig: NextConfig = {
   // Our name instead of Next's default "Next.js" (brand residuals, design §D).
   poweredByHeader: false,
+  // Every answer, assets and redirects included. The Content-Security-Policy is per request (src/proxy.ts).
   async headers() {
-    return [{ source: "/:path*", headers: [{ key: "X-Powered-By", value: PRODUCT_NAME }] }];
+    return [
+      {
+        source: "/:path*",
+        headers: [
+          { key: "X-Powered-By", value: PRODUCT_NAME },
+          { key: "X-Content-Type-Options", value: "nosniff" },
+          { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+          { key: "X-Frame-Options", value: "DENY" },
+        ],
+      },
+    ];
   },
   // Required for the Docker build (Dockerfile) -- traces only the files each route actually
   // needs into .next/standalone, so the deployed image doesn't need full node_modules (plan
