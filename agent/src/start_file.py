@@ -36,8 +36,8 @@ _NOISE_WORDS = {"apps", "app", "api", "src", "srv", "service", "services", "serv
 _WIRING_NAMES = frozenset({"PORT", "ASPNETCORE_URLS", "WEB_ORIGIN"})
 # appscan's placeholders: a value naming one is the platform's wiring, never a setting a person supplies.
 _PLACEHOLDER = re.compile(r"\{(?:url:[^}]+|origin:[^}]+|port|out)\}")
-# The only env value a file no person wrote may hold: one URL, origin or port placeholder, a URL path after it at most.
-_WIRING_VALUE = re.compile(r"\{(?:url:[^}]+|origin:[^}]+|port)\}(?:/[A-Za-z0-9._~/-]*)?")
+# The only env value a file no person wrote may hold: one URL, origin or port placeholder, a path after a URL at most.
+_WIRING_VALUE = re.compile(r"\{(?:origin:[^}]+|port)\}|\{url:[^}]+\}(?:/[A-Za-z0-9._~/-]*)?")
 # The repository's CI workflow (appscan 5E), rendered from the stack sample's ci.yml. A workflow whose lines hold no
 # WORKFLOW_MARKER (the samples' first line) is a person's, and ratifyr never rewrites it.
 WORKFLOW_PATH = ".github/workflows/ratifyr.yml"
@@ -583,7 +583,7 @@ def _demo_documents() -> None:
     assert asyncio.run(read(_Box(None), "t")) == (None, "absent")
     assert asyncio.run(read(_Box(dumps(app)), "t")) == (app, "")
     assert asyncio.run(read(_Box('{"processes": {}}'), "t"))[0] is None
-    for name in ("NODE_ENV", "FLASK_DEBUG", "AzureAd__ClientSecret", "NODE_OPTIONS", "E2E_USER"):
+    for name in ("NODE_ENV", "FLASK_DEBUG", "AzureAd__ClientSecret", "NODE_OPTIONS", "E2E_USER", "npm_config_userconfig"):
         env = {**app["processes"]["web"].get("env", {}), name: "x"}
         bad = {**app, "processes": {**app["processes"], "web": {**app["processes"]["web"], "env": env}}}
         got, why = parse(dumps(bad))
@@ -611,6 +611,9 @@ def _demo_production_gap(app: dict[str, Any]) -> None:
     wired = web("npx next start -p {port}")
     wired["processes"]["web"]["env"] = {"API": "{url:api}/v1", "npm_config_script_shell": "/bin/x"}
     assert "must not set npm_config_script_shell to a value" in production_gap(wired, next_web), "values never go in the file"
+    for value in ("{port}/x", "{origin:web}/x", "{url:api}x"):
+        wired["processes"]["web"]["env"] = {"API": value}
+        assert "must not set API to a value" in production_gap(wired, next_web), f"a path follows a URL only: {value}"
     wired["processes"]["web"].update(env={"API": "{url:api}/v1"}, port_env="npm_config_userconfig")
     assert "must take its port the platform's way" in production_gap(wired, next_web)
     spa = [{**next_web[0], "framework": "angular"}]
