@@ -423,10 +423,10 @@ def render_workflow(stack_id: str | None, app: dict[str, Any], branch: str, allo
     names, left = _secret_names(app, stack_id, allowed)
     if names:
         _with_secrets(lines, at, names)
-    if left:
+    if left:  # each name JSON-quoted: an agent-written name holding a line break must not end the comment
         indent = lines[at][:len(lines[at]) - len(lines[at].lstrip())]
-        lines.insert(at, f"{indent}# Not passed from repository secrets (no person set them in ratifyr): {', '.join(left)}. "
-                         "Add each to this step's env by hand.\n")
+        lines.insert(at, f"{indent}# Not passed from repository secrets (no person set them in ratifyr): "
+                         f"{', '.join(json.dumps(n) for n in left)}. Add each to this step's env by hand.\n")
     return _pinned("".join(lines), branch)
 
 
@@ -704,7 +704,8 @@ def _demo_workflow() -> None:
 
     app = {**_demo_pair(), "config": [{"name": "Db__Conn", "required_at_startup": True}, {"name": "Optional"},
                                        {"name": "GITHUB_TOKEN", "required_at_startup": True},
-                                       {"name": "DEPLOY_KEY", "required_at_startup": True}]}
+                                       {"name": "DEPLOY_KEY", "required_at_startup": True},
+                                       {"name": "X\n    - run: echo injected", "required_at_startup": True}]}
     with patch(f"{__name__}._images_commit", lambda: "c" * 40):
         text = render_workflow("nextjs-dotnet", app, "trunk", {"Db__Conn", "GITHUB_TOKEN"})
     assert text is not None and managed(text) and not managed("name: ci\non: push\n"), "ratifyr's file only"
@@ -715,13 +716,15 @@ def _demo_workflow() -> None:
     assert f"CODESCAN_IMAGE: {scan_box.DEFAULT_SCAN_IMAGE}" in text and f"APPSCAN_IMAGE: {scan_box.DEFAULT_APP_SCAN_IMAGE}" in text
     secrets = set(re.findall(r"\$\{\{ secrets\.(\w+) \}\}", text))
     assert secrets == {"Db__Conn"}, "only names a person set that the app needs at startup, never GITHUB_ ones"
-    assert "# Not passed from repository secrets (no person set them in ratifyr): GITHUB_TOKEN, DEPLOY_KEY." in text, \
-        "a name the agent chose reaches no secret: it is named for a person instead"
+    assert ('# Not passed from repository secrets (no person set them in ratifyr): "GITHUB_TOKEN", "DEPLOY_KEY", '
+            '"X\\n    - run: echo injected". ') in text, "a name the agent chose reaches no secret: it is named for a person"
+    assert "\n    - run: echo injected" not in text, "a line break in an agent-written name stays inside the comment"
     assert "        env:\n          Db__Conn: ${{ secrets.Db__Conn }}\n" in text, "on the appscan step"
     import yaml  # noqa: PLC0415 -- the self-check's own parse of the rendered file
     steps = yaml.safe_load(text)["jobs"]["scan"]["steps"]
     step = next(st for st in steps if str(st.get("uses", "")).startswith("ratifyr/images/appscan@"))
     assert step["env"] == {"Db__Conn": "${{ secrets.Db__Conn }}"} and step["id"] == "app", step
+    assert not any("echo injected" in str(st.get("run", "")) for st in steps), "no step injected"
     assert render_workflow(None, app, "main", set()) is None and render_workflow("no-such-stack", app, "main", set()) is None
 
 
