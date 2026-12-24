@@ -32,9 +32,11 @@ _ENV_NAME_MAX = 128
 # search path, or they sit in the platform's own AIDW_ namespace (design spec 2026-10-04 §2/§11,
 # red-team H5). A security boundary, NOT an operator knob (AGENTS.md), so a plain code constant.
 # Compared case-insensitively: the .NET binder ignores case.
-# npm, pnpm and yarn read their whole config from NPM_CONFIG_* / YARN_* (a config file, the script shell, yarnPath):
-# the package manager's own code-injection class, like NODE_OPTIONS.
-_RESERVED_ENV_PREFIXES = ("AIDW_", "LD_", "DYLD_", "NODE_TLS_", "CORECLR_", "NPM_CONFIG_", "YARN_")
+# Package managers read their whole config from the env (a config file, the script shell, yarnPath): npm from
+# NPM_CONFIG_*, pnpm from PNPM_CONFIG_*, yarn from YARN_*, and corepack's COREPACK_* picks where a package manager
+# itself is downloaded from. The package manager's own code-injection class, like NODE_OPTIONS.
+_RESERVED_ENV_PREFIXES = ("AIDW_", "LD_", "DYLD_", "NODE_TLS_", "CORECLR_", "NPM_CONFIG_", "PNPM_CONFIG_", "YARN_",
+                          "COREPACK_")
 _RESERVED_ENV_NAMES = frozenset({
     "ASPNETCORE_ENVIRONMENT", "DOTNET_ENVIRONMENT", "NODE_ENV", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
     "DOTNET_STARTUP_HOOKS", "ASPNETCORE_HOSTINGSTARTUPASSEMBLIES", "DOTNET_ADDITIONAL_DEPS",
@@ -386,7 +388,8 @@ def _demo_platform_supplied_sign_names():
         for n in ("PORT", "ASPNETCORE_URLS", "WEB_ORIGIN", "ASPNETCORE_DETAILEDERRORS", "NEXT_TELEMETRY_DISABLED",
                   "FLASK_DEBUG", "PYTHONUNBUFFERED"):
             assert is_platform_harness_env(n) and "test harness" in (validate_declared_name(n) or ""), n
-        for n in ("NEXT_RUNTIME", "CI", "next_runtime", "npm_config_userconfig", "NPM_CONFIG_SCRIPT_SHELL", "YARN_RC_FILENAME"):
+        for n in ("NEXT_RUNTIME", "CI", "next_runtime", "npm_config_userconfig", "NPM_CONFIG_SCRIPT_SHELL", "YARN_RC_FILENAME",
+                  "pnpm_config_script_shell", "COREPACK_NPM_REGISTRY"):
             assert is_reserved_env_name(n) and "reserved" in (validate_declared_name(n) or ""), n
     _demo_platform_supplied_sign_names_rest()
 
