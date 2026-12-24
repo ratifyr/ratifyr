@@ -77,6 +77,7 @@ from . import run_activity
 from . import run_failure
 from . import session_store
 from . import spec_ledger
+from . import start_file
 from . import telemetry
 from . import verify_check_store
 from . import workflow_persistence
@@ -2956,6 +2957,20 @@ MINIMAL_CODE_TO_GREEN_TEST_CHANGES_SEGMENT = load_prompt("minimal_code_to_green_
 # test_coverage_gate.structural_preflight's finding: the code gate's integration checks already fail
 # on the app as it stands, before the draft (prompt-only stage key, never persisted).
 MINIMAL_CODE_TO_GREEN_STRUCTURAL_PREFLIGHT_SEGMENT = load_prompt("minimal_code_to_green_structural_preflight_segment")
+# appscan Step 5B: the build stage writes the start file from the stack's proven sample (or, with none, keeps one true).
+MINIMAL_CODE_TO_GREEN_START_FILE_SEGMENT = load_prompt("minimal_code_to_green_start_file_segment")
+MINIMAL_CODE_TO_GREEN_START_FILE_NO_SAMPLE_SEGMENT = load_prompt("minimal_code_to_green_start_file_no_sample_segment")
+
+
+def _start_file_segment(state: GraphState) -> str:
+    """The build stage's start-file instructions (appscan Step 5B): the approved stack's proven sample to write as
+    `appscan.json` (start_file.sample), or, for a stack with none, keep an existing file true (e2e drafts a missing
+    one from discovery and proves it by booting)."""
+    stack = ((state["stages"].get("tech-stack") or {}).get("approved_content") or {}).get("catalog_stack")
+    found = start_file.sample(stack)
+    if found is None:
+        return MINIMAL_CODE_TO_GREEN_START_FILE_NO_SAMPLE_SEGMENT
+    return render_prompt(MINIMAL_CODE_TO_GREEN_START_FILE_SEGMENT, sample=start_file.dumps(found).rstrip("\n"))
 
 
 def _build_minimal_code_to_green_prompt(state: GraphState) -> list[BaseMessage]:
@@ -2981,6 +2996,7 @@ def _build_minimal_code_to_green_prompt(state: GraphState) -> list[BaseMessage]:
         messages.append(HumanMessage(content=IMPECCABLE_CODEGEN_SEGMENT))
         messages.append(HumanMessage(content=FRONTEND_DESIGN_SEGMENT))
     messages.extend(design_segments(state))
+    messages.append(HumanMessage(content=_start_file_segment(state)))
     if _spec_work_kind(state) == "bug":
         messages.append(HumanMessage(content=BUG_FIX_SEGMENT))
     # Requirements-delta pivot: this segment's "delete the code paths that exist solely to serve"
@@ -13646,6 +13662,12 @@ def _demo_roles_and_fix_order() -> None:
         asyncio.run(_draft_freeze("t", "ac-to-tests"))
         asyncio.run(_draft_freeze("t", "minimal-code-to-green"))
     assert _roots_seen == [[fixer_guard.WORKFLOWS, fixer_guard.START_FILE], [fixer_guard.WORKFLOWS]], _roots_seen
+    # appscan 5B: the build prompt carries the stack's proven sample, or the no-sample rules.
+    with _patch.object(start_file, "sample", lambda stack: {"processes": {"web": {"cwd": "w"}}} if stack == "s1" else None):
+        _with = _start_file_segment({"stages": {"tech-stack": {"approved_content": {"catalog_stack": "s1"}}}})  # type: ignore[typeddict-item]
+        _without = _start_file_segment({"stages": {}})  # type: ignore[typeddict-item]
+    assert '"cwd": "w"' in _with and "<<" not in _with and _without == MINIMAL_CODE_TO_GREEN_START_FILE_NO_SAMPLE_SEGMENT
+    assert "_start_file_segment(state)" in inspect.getsource(_build_minimal_code_to_green_prompt)
 
 
 if __name__ == "__main__":
