@@ -852,6 +852,9 @@ _AUTHORED_NAMES = (
     # of the branch -- the app the reviewer sees must contain everything the stage actually wrote.
     ".gitignore", ".gitattributes", ".gitmodules", ".dockerignore", ".editorconfig", ".npmrc", ".nvmrc",
     "*.env.example", "*.http", "launchSettings.json", "*.csx", "*.ps1", "*.bat",
+    # appscan's start file (start_file.PATH), which a code stage writes from the stack's sample: ignored, it never
+    # reached the branch, and start_file_finish's `git add` of it failed.
+    "appscan.json",
 )
 _GENERATED_DIR_NAMES = frozenset(entry.strip("/") for entry in _GITIGNORE_ENTRIES if entry.endswith("/"))
 _GENERATED_FILE_PATTERNS = tuple(entry for entry in _GITIGNORE_ENTRIES if not entry.endswith("/"))
@@ -1391,6 +1394,7 @@ def _demo_generated_entries() -> None:
 
     # The deliverable is never ignored, however untracked it looks mid-run.
     assert generated_ignore_entries([".ai-dev-workflow/history/r1-screens/001-home.png"], tracked) == []
+    assert generated_ignore_entries(["appscan.json"], tracked) == [], "the start file a stage wrote is the app's"
     assert generated_ignore_entries([], tracked) == []
     # A static web asset the app serves is the app's, wherever it was copied; a screenshot a test
     # dropped elsewhere, or anything under an output directory, stays generated.

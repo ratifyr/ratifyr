@@ -735,6 +735,7 @@ def _demo() -> None:
     _demo_documents()
     _demo_person_authored()
     _demo_workflow()
+    assert PATH in git_ops._AUTHORED_NAMES, "commit_all must never ignore the start file a stage wrote"  # noqa: SLF001
     print("start_file self-check: ok")
 
 
