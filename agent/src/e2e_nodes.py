@@ -2797,8 +2797,8 @@ async def _attempt_start_file(
     stack_id = ((state.get("stages") or {}).get("tech-stack", {}).get("approved_content") or {}).get("catalog_stack")
     if app_file is not None:
         # A file no person wrote (the agent's, a draft, an earlier run's) boots the way the app ships or not at all;
-        # one a person committed is theirs (start_file.person_authored, production_gap).
-        if not await start_file.person_authored(provider, thread_id):
+        # processes a person committed are theirs (start_file.person_authored, production_gap).
+        if not await start_file.person_authored(provider, thread_id, app_file):
             why = start_file.production_gap(app_file, e2e.get("app_candidates") or [], stack_id)
         return (None, f"the start file {start_file.PATH} cannot be used: {why}") if why else (app_file, "")
     if why != "absent":

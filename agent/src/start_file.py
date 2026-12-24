@@ -249,38 +249,59 @@ def production_gap(app: dict[str, Any], candidates: list[dict[str, Any]], stack_
         gap = _process_gap(process, _drafted_process(apps[cwd]))
         if gap:
             return f"process {name} must {gap}"
+    return _coverage_gap(app, apps)
+
+
+def _coverage_gap(app: dict[str, Any], apps: dict[str, dict[str, Any]]) -> str:
+    """A file no person wrote: an app with a production recipe that no process starts, or a primary (the target
+    scanned first) that is not a ui process when the file has one; "" when neither. Pure."""
     covered = {posixpath.normpath(p["cwd"]) for p in app["processes"].values()}
     missing = [p for p, c in apps.items() if p not in covered and _prod_recipe(c, p) is not None]
-    return f"no process starts the {apps[missing[0]].get('framework')} app in {missing[0]}: add one" if missing else ""
+    if missing:
+        return f"no process starts the {apps[missing[0]].get('framework')} app in {missing[0]}: add one"
+    uis = [n for n, p in app["processes"].items() if p["tier"] == "ui"]
+    return f"the primary process (scanned first) must be a ui process: {uis[0]}" if uis and primary(app) not in uis else ""
+
+
+def _words(commands: dict[str, Any] | None) -> dict[str, list[str]]:
+    """A start or build block as each profile's command words (whitespace does not count). Pure."""
+    return {k: str(v).split() for k, v in (commands or {}).items() if v}
 
 
 def _process_gap(process: dict[str, Any], want: dict[str, Any]) -> str:
-    """How a process differs from the platform's draft of its app (`want`), "" when it does not. Pure."""
+    """How a process differs from the platform's draft of its app (`want`), "" when it does not: its tier, both
+    profiles' start and build (so the development label, development_only, stays the draft's too), its port and
+    its env. `ready` and `depends_on` only say when to look, never what runs. Pure."""
     where = f"the app in {want['cwd']}"
-    if process["start"]["prod"].split() != want["start"]["prod"].split():
-        return f"start the way {where} ships: start.prod {want['start']['prod']!r}"
-    build, wanted = (process.get("build") or {}).get("prod") or "", (want.get("build") or {}).get("prod") or ""
-    if build.split() != wanted.split():
-        return f"build the way {where} ships: build.prod {wanted or None!r}"
+    if process["tier"] != want["tier"]:
+        return f"be the {want['tier']} tier discovery found in {want['cwd']}"
+    if _words(process["start"]) != _words(want["start"]):
+        return f"start the way {where} ships: start {json.dumps(want['start'])}"
+    if _words(process.get("build")) != _words(want.get("build")):
+        return f"build the way {where} ships: build {json.dumps(want.get('build') or {})}"
     if (process.get("port_env"), process.get("port_format")) != (want.get("port_env"), want.get("port_format")):
         return f"take its port the platform's way: port_env {want['port_env']!r}"
     literal = sorted(k for k, v in (process.get("env") or {}).items() if not _WIRING_VALUE.fullmatch(str(v)))
     return f"not set {', '.join(literal)} to a value: env holds only {{url:}}, {{origin:}} or {{port}} wiring" if literal else ""
 
 
-async def person_authored(provider: Any, thread_id: str) -> bool:
-    """Whether appscan.json is a person's: committed as it stands (no uncommitted or untracked change) by a commit
-    the platform did not make (git_ops' commit identity; the agent cannot commit). Anything else -- the agent's
-    edit, the platform's draft, an earlier run's commit, or a git command that fails -- is the run's (fail closed)."""
+async def person_authored(provider: Any, thread_id: str, app: dict[str, Any]) -> bool:
+    """Whether `app` (the file as it stands) runs what a person wrote: its processes equal those of appscan.json at
+    the latest commit the platform did not make (git_ops' commit identity; the agent cannot commit). The platform's
+    own routes and anonymous lists (finish_node) leave a person's file theirs. Anything else -- the agent's edit,
+    a draft, an earlier run's, no such commit, a git command that fails or a file that does not parse -- is the
+    run's (fail closed)."""
     quoted = shlex.quote(PATH)
     shown = await provider.exec_in_sandbox(
         thread_id,
-        f"export GIT_NO_REPLACE_OBJECTS=1; test -z \"$(git status --porcelain -- {quoted})\" && "
-        f"git log -1 --format=%ae -- {quoted}",
+        "export GIT_NO_REPLACE_OBJECTS=1; "
+        f"log=$(git log --format='%H %ae' -- {quoted}) || exit 1; "
+        f"c=$(printf '%s\\n' \"$log\" | awk -v me={shlex.quote(git_ops.COMMIT_AUTHOR_EMAIL)} '$2 != me {{print $1; exit}}'); "
+        f"test -n \"$c\" && git show \"$c:{PATH}\"",
         runs_as="platform",
     )
-    author = (shown.stdout or "").strip() if shown.ok else ""
-    return bool(author) and author != git_ops.COMMIT_AUTHOR_EMAIL
+    theirs = parse(shown.stdout or "")[0] if shown.ok else None
+    return theirs is not None and theirs["processes"] == app["processes"]
 
 
 def development_only(app: dict[str, Any], name: str) -> bool:
@@ -486,9 +507,9 @@ def _demo_production_gap(app: dict[str, Any]) -> None:
         """A one-process file whose web process starts with `start` in production."""
         process = {"cwd": cwd, "tier": "ui", "start": {"dev": "npm run dev", "prod": start}, "port_env": "PORT"}
         return {"processes": {"web": {**process, **({"build": {"prod": build}} if build else {})}}}
-    next_web = [{"path": "apps/web/", "framework": "next", "start_command": "npm run dev"}]
-    assert "web must start the way the app in apps/web ships: start.prod 'npx next start -p {port}'" in \
-        production_gap(web("npm run dev", None), next_web), "a dev server for production: refused"
+    next_web = [{"path": "apps/web/", "likely_class": "web", "framework": "next", "start_command": "npm run dev"}]
+    assert "web must start the way the app in apps/web ships: start" in production_gap(web("npm run dev", None), next_web), \
+        "a dev server for production: refused"
     assert "must start the way" in production_gap(web("npm run dev -- -p {port}"), next_web), "any other start too"
     assert "must build the way" in production_gap(web("npx  next start -p {port}", None), next_web), "no build"
     assert "must build the way" in production_gap(web("npx next start -p {port}", "sh -c 'cd ..'"), next_web)
@@ -508,6 +529,13 @@ def _demo_production_gap(app: dict[str, Any]) -> None:
     assert production_gap(app, pair) == "", "the draft passes its own check; cd {out} is the production start's own"
     lone_web = {"processes": {"web": app["processes"]["web"]}}
     assert production_gap(lone_web, pair) == "no process starts the aspnet app in apps/api: add one"
+    api_first = {"processes": {k: {**v, "primary": k == "api"} for k, v in app["processes"].items()}}
+    assert production_gap(api_first, pair) == "the primary process (scanned first) must be a ui process: web", api_first
+    as_api = {"processes": {**app["processes"], "web": {**app["processes"]["web"], "tier": "api"}}}
+    assert "web must be the ui tier discovery found in apps/web" in production_gap(as_api, pair), "tier is discovery's"
+    dev_swap = {"processes": {**app["processes"], "web": {**app["processes"]["web"], "start": {
+        "dev": "npx next start -p {port}", "prod": "npx next start -p {port}"}}}}
+    assert "web must start the way the app in apps/web ships" in production_gap(dev_swap, pair), "both profiles"
     with patch.object(template_loader, "load_template", lambda rel: json.dumps(appscan_app._example())):
         assert production_gap(appscan_app._example(), [], "nextjs-dotnet") == "", "the stack's proven sample"
         assert production_gap(appscan_app._example(), []) != "", "only for that stack"
@@ -527,27 +555,51 @@ def _demo_production_gap(app: dict[str, Any]) -> None:
 
 
 def _demo_person_authored() -> None:
-    """person_authored: a person's clean commit only; the platform's commit, a change in the tree, a failure: no."""
+    """person_authored against a real repository: a person's processes stay theirs through the platform's routes
+    commit; the platform's or the agent's process change, a file no person committed, a failing git: the run's."""
     import asyncio
+    import subprocess
+    import tempfile
     from types import SimpleNamespace
 
-    class _Git:
-        """A sandbox whose git prints `author` (fails when None)."""
-        def __init__(self, author: str | None) -> None:
-            self.author = author
-            self.commands: list[tuple[str, Any]] = []
+    from .fixer_guard import _demo_local_sh
+
+    sh = _demo_local_sh()
+
+    class _Repo:
+        """A sandbox whose platform exec runs in `root` through a local sh."""
+        def __init__(self, root: str) -> None:
+            self.root = root
 
         async def exec_in_sandbox(self, _thread: str, cmd: str, **kw: Any) -> Any:
-            self.commands.append((cmd, kw.get("runs_as")))
-            return SimpleNamespace(ok=self.author is not None, stdout=f"{self.author or ''}\n", stderr="")
+            assert kw.get("runs_as") == "platform", kw
+            out = subprocess.run([sh, "-c", cmd], cwd=self.root, capture_output=True, text=True)
+            return SimpleNamespace(ok=out.returncode == 0, stdout=out.stdout, stderr=out.stderr, returncode=out.returncode)
 
-    box = _Git("someone@example.com")
-    assert asyncio.run(person_authored(box, "t")), "a person's commit"
-    cmd, runs_as = box.commands[0]
-    assert runs_as == "platform" and "git status --porcelain -- appscan.json" in cmd and "%ae" in cmd, cmd
-    assert not asyncio.run(person_authored(_Git(git_ops.COMMIT_AUTHOR_EMAIL), "t")), "the platform's commit"
-    assert not asyncio.run(person_authored(_Git(None), "t")), "changed in the tree, or git failed: the run's"
-    assert not asyncio.run(person_authored(_Git(""), "t")), "never committed"
+    with tempfile.TemporaryDirectory() as root:
+        def commit(app: dict[str, Any], email: str) -> None:
+            """Writes `app` as appscan.json and commits it as `email`."""
+            with open(f"{root}/{PATH}", "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(dumps(app))
+            subprocess.run([sh, "-c", f"git add {PATH} && git -c user.name=x -c user.email={email} commit -qm c"],
+                           cwd=root, check=True, capture_output=True)
+
+        box, theirs = _Repo(root), _demo_lone()
+        subprocess.run([sh, "-c", "git init -q"], cwd=root, check=True)
+        assert not asyncio.run(person_authored(box, "t", theirs)), "no commit at all: the run's"
+        drafted = {**theirs, "config": [{"name": "Db"}]}
+        commit(drafted, git_ops.COMMIT_AUTHOR_EMAIL)
+        assert not asyncio.run(person_authored(box, "t", drafted)), "only the platform ever committed it"
+        commit(theirs, "someone@example.com")
+        routed = with_routes(theirs, [{"path": "/", "access": "anonymous"}], ["/"])
+        commit(routed, git_ops.COMMIT_AUTHOR_EMAIL)
+        assert asyncio.run(person_authored(box, "t", routed)), "the platform's routes leave a person's file theirs"
+        moved = {**routed, "processes": {"api": {**routed["processes"]["api"], "start": {"prod": "flask run"}}}}
+        assert not asyncio.run(person_authored(box, "t", moved)), "the agent's change in the tree: the run's"
+        commit(moved, git_ops.COMMIT_AUTHOR_EMAIL)
+        assert not asyncio.run(person_authored(box, "t", moved)), "the platform's commit of it: the run's too"
+        subprocess.run([sh, "-c", "rm -rf .git"], cwd=root, check=True)
+        assert not asyncio.run(person_authored(box, "t", theirs)), "git fails: the run's"
 
 
 def _demo() -> None:

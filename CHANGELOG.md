@@ -19,10 +19,11 @@ All notable changes to ratifyr are recorded here. The format follows
   Development. A file may not set a name only the platform sets (boot mode, trust store, sign-in
   identity, harness switches), and supplies only the names it wires with a placeholder: a literal or
   empty value still holds the run for a person. A start file no person wrote (the agent's, a draft, an
-  earlier run's) must match its stack's sample, or run every process in a discovered app's folder and
-  build, start and take its port there exactly as the platform drafts it, with only placeholder wiring
-  in its env and a process for every app the platform knows how to ship; a file a person committed (no
-  change in the tree, last commit not the platform's) is used as written. A drafted process always runs
+  earlier run's) must match its stack's sample, or run every process in a discovered app's folder as
+  the tier discovery found and build, start (in both profiles) and take its port there exactly as the
+  platform drafts it, with only placeholder wiring in its env, a process for every app the platform
+  knows how to ship, and a UI process scanned first; processes a person committed (in the latest
+  commit of the file the platform did not make) are used as written. A drafted process always runs
   in its app's folder. No agent turn (a draft, a fix, the README writer) may change `.github/workflows`,
   and those turns restore it as the last commit holds it on every path; only the build stage (its draft
   and its fix) and an end-to-end fix after a platform-detected boot failure may change the start file.
