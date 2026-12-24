@@ -26,7 +26,7 @@ from langchain_core.runnables import RunnableConfig
 
 from . import config as workflow_config
 from . import agent_sweep, exit_criteria, git_ops, model_config, repo_files, repo_scan, spec_ledger, test_inventory, workflow_persistence
-from . import start_file
+from . import fixer_guard, start_file
 from .gates import readme_gate
 from .gates.remediation_gate import accounted_for
 from .schemas import presence_values as _presence_values
@@ -1063,6 +1063,8 @@ async def readme_write_node(state: dict[str, Any], config: RunnableConfig) -> di
         return {"metrics_report": metrics_report}
 
     system_prompt, human_template = load_prompt_pair("readme_draft")
+    # The README writer may write README.md only: the CI workflows and the start file stay as they were (appscan 5C).
+    frozen = await fixer_guard.freeze(provider, thread_id)
     problems: list[str] = []
     advisories: list[str] = []
     infra_errors: list[str] = []
@@ -1101,6 +1103,7 @@ async def readme_write_node(state: dict[str, Any], config: RunnableConfig) -> di
             break
         logger.info("readme_write: lap %d left %d hard problem(s) for thread_id=%s", lap, len(problems), thread_id)
 
+    await fixer_guard.thaw(provider, thread_id, frozen, stage="readme")
     metrics["readme"] = {
         "owned": True, "problems": problems, "advisories": advisories,
         **({"infra_errors": infra_errors} if infra_errors else {}),

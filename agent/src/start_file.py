@@ -34,6 +34,9 @@ _NOISE_WORDS = {"apps", "app", "api", "src", "srv", "service", "services", "serv
 _WIRING_NAMES = frozenset({"PORT", "ASPNETCORE_URLS", "WEB_ORIGIN"})
 # appscan's placeholders: a value naming one is the platform's wiring, never a setting a person supplies.
 _PLACEHOLDER = re.compile(r"\{(?:url:[^}]+|origin:[^}]+|port|out)\}")
+# A production command that leaves the process's folder: a cd anywhere but {out}, or the --prefix / --project
+# switches app_discovery itself reads as "runs from elsewhere" (_drafted_process). The folder is the cwd's to say.
+_LEAVES_FOLDER = re.compile(r"(?:^|&&|;|\|\|)\s*cd\s+(?!\{out\}(?:\s|$))|--prefix\b|--project\b")
 
 
 async def read(provider: Any, thread_id: str) -> tuple[dict[str, Any] | None, str]:
@@ -217,17 +220,39 @@ def env_names(app: dict[str, Any]) -> list[str]:
 
 
 def production_gap(app: dict[str, Any], candidates: list[dict[str, Any]]) -> str:
-    """Why the file cannot boot the way the app ships: a process it marks development-only (development_only) in a
-    directory where app_discovery found a framework the platform builds for production (_prod_recipe), so the
-    scan would never see what ships; "" when there is none. A framework with no recipe keeps P9. Pure."""
+    """Why a file this run wrote cannot boot the way the app ships, "" when it can: a production build or start that
+    leaves its process's folder (_LEAVES_FOLDER), or a process in a folder where app_discovery found a framework the
+    platform knows how to ship (_prod_recipe) that does not start the platform's way, or skips its build. The scan
+    then sees what ships, never a development server. A framework with no recipe keeps its own commands (P9). Pure."""
     for name, process in app["processes"].items():
+        start, build = process["start"]["prod"], (process.get("build") or {}).get("prod") or ""
+        if _LEAVES_FOLDER.search(start) or _LEAVES_FOLDER.search(build):
+            return f"process {name}'s production build or start leaves its folder (cd, --prefix, --project): set its cwd instead"
         cwd = posixpath.normpath(process["cwd"])
-        known = next((c for c in candidates if posixpath.normpath(str(c.get("path") or ".")) == cwd
-                      and _prod_recipe(c, cwd) is not None), None) if development_only(app, name) else None
-        if known is not None:
-            return (f"process {name} starts its development command for production, but {cwd} holds a "
-                    f"{known.get('framework')} app with a production server: give it start.prod (and build.prod)")
+        found = next(((c, r) for c in candidates if posixpath.normpath(str(c.get("path") or ".")) == cwd
+                      and (r := _prod_recipe(c, cwd)) is not None), None)
+        if found is None:
+            continue
+        candidate, recipe = found
+        if start.split() != recipe["start"].split():
+            return (f"process {name} must start the way the {candidate.get('framework')} app in {cwd} ships: "
+                    f"start.prod {recipe['start']!r}")
+        if recipe["build"] and not build.strip():
+            return f"process {name} must build before it starts: build.prod (for example {recipe['build']!r})"
     return ""
+
+
+async def changed_since(provider: Any, thread_id: str, base: str | None) -> bool:
+    """Whether appscan.json differs from commit `base` (the run's baseline): True when it is new or changed, and when
+    `base` is unknown or unreadable (fail closed). A file a person committed before the run is theirs."""
+    if not base:
+        return True
+    shown = await provider.exec_in_sandbox(
+        thread_id, f"GIT_NO_REPLACE_OBJECTS=1 git show {shlex.quote(f'{base}:{PATH}')}", runs_as="platform",
+    )
+    if not shown.ok:
+        return True
+    return await repo_files.read_repo_file(provider, thread_id, PATH) != (shown.stdout or "")
 
 
 def development_only(app: dict[str, Any], name: str) -> bool:
@@ -421,11 +446,21 @@ def _demo_documents() -> None:
         got, why = parse(dumps(bad))
         assert got is None and f"only the platform sets {name}" in why, (name, why)
     assert parse(dumps(app))[0] == app, "PORT, ASPNETCORE_URLS and WEB_ORIGIN are the wiring"
-    dev_only = {"processes": {"web": {"cwd": "apps/web", "tier": "ui", "start": {"dev": "npm run dev", "prod": "npm run dev"}}}}
+    def web(start: str, build: str | None = "npm run build", cwd: str = "apps/web") -> dict[str, Any]:
+        """A one-process file whose web process starts with `start` in production."""
+        process = {"cwd": cwd, "tier": "ui", "start": {"dev": "npm run dev", "prod": start}}
+        return {"processes": {"web": {**process, **({"build": {"prod": build}} if build else {})}}}
     next_web = [{"path": "apps/web/", "framework": "next", "start_command": "npm run dev"}]
-    assert "web starts its development command for production" in production_gap(dev_only, next_web)
-    assert production_gap(dev_only, [{**next_web[0], "framework": "angular"}]) == "", "no recipe: P9 stands"
-    assert production_gap(app, next_web) == "", "a production start of its own"
+    assert "web must start the way the next app in apps/web ships: start.prod 'npx next start -p {port}'" in \
+        production_gap(web("npm run dev", None), next_web), "a dev server for production: refused"
+    assert "must start the way" in production_gap(web("npm run dev -- -p {port}"), next_web), "any other start too"
+    assert "must build before it starts" in production_gap(web("npx  next start -p {port}", None), next_web)
+    assert production_gap(web("npx next start -p {port}"), next_web) == "", "the platform's recipe"
+    assert production_gap(web("npm run dev", None), [{**next_web[0], "framework": "angular"}]) == "", "no recipe: P9"
+    for escape in ("cd apps/web && npm run dev", "npm --prefix apps/web run dev", "dotnet run --project apps/api"):
+        assert "leaves its folder" in production_gap(web(escape, None, cwd="."), next_web), escape
+    assert production_gap(app, [*next_web, {"path": "apps/api", "framework": "aspnet", "source": "apps/api/Api.csproj"}]) == "", \
+        "cd {out} is the production start's own"
 
 
 def _demo() -> None:

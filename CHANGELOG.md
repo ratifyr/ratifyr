@@ -17,10 +17,13 @@ All notable changes to ratifyr are recorded here. The format follows
   none is declared), and the production boot runs each process's production build and start with the
   production switches set last (`NODE_ENV=production` included), so no file can boot the scan target as
   Development. A file may not set a name only the platform sets (boot mode, trust store, sign-in
-  identity, harness switches), may not run a framework the platform knows how to ship in development
-  mode for production, and supplies only the names it wires with a placeholder: a literal or empty value
-  still holds the run for a person. No draft or fix turn may change `.github/workflows`; only the build
-  stage (its draft and its fix) and an end-to-end fix after a boot failure may change the start file. The
+  identity, harness switches), and supplies only the names it wires with a placeholder: a literal or
+  empty value still holds the run for a person. A start file the run itself wrote must start each
+  framework the platform knows how to ship the platform's production way, with its build, and no
+  production command may leave its process's folder; a file a person committed before the run is used
+  as written. No agent turn (a draft, a fix, the README writer) may change `.github/workflows`; only the
+  build stage (its draft and its fix) and an end-to-end fix after a platform-detected boot failure may
+  change the start file. The
   Metrics Report, and so the pull request, shows how the start file differs from its stack's sample and
   whether the run changed it. The app scan's per-framework filters still come from discovery, never
   from the file. The stack

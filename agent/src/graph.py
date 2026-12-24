@@ -5263,34 +5263,17 @@ def _draft_content_dict(content: Any, previous: Any) -> Any:
 
 
 async def _draft_freeze(thread_id: str, stage_key: str) -> dict[str, Any] | None:
-    """Before a draft turn: `.github/workflows/**` frozen for every stage (D1), the start file for every stage but
-    the build stage, which writes it (appscan Step 5C). The snapshot, or None with no sandbox or when the guard
-    script fails (logged: the draft then runs unguarded; the fixers' guards and the report gate still stand)."""
+    """Before a draft turn (fixer_guard.freeze): `.github/workflows/**` frozen for every stage (D1), the start file
+    for every stage but the build stage, which writes it (appscan Step 5C). None with no sandbox."""
     if sandbox_registry.get(thread_id) is None:
         return None
-    roots = [fixer_guard.WORKFLOWS, *([] if stage_key == "minimal-code-to-green" else [fixer_guard.START_FILE])]
-    try:
-        return await fixer_guard.snapshot(get_sandbox_provider(), thread_id, roots)
-    except RuntimeError:
-        logger.warning("draft guard: no snapshot for %s (%s) -- this draft runs unguarded", thread_id, stage_key, exc_info=True)
-        return None
+    return await fixer_guard.freeze(get_sandbox_provider(), thread_id, start_file=stage_key == "minimal-code-to-green")
 
 
 async def _draft_restore(thread_id: str, stage_key: str, snap: dict[str, Any] | None) -> None:
-    """After that turn, before anything commits: the frozen roots back to the snapshot, one ledger row when the turn
-    changed any."""
-    if snap is None:
-        return
-    provider = get_sandbox_provider()
-    try:
-        violations = await fixer_guard.restore_frozen(provider, thread_id, snap)
-    except RuntimeError:
-        logger.warning("draft guard: the restore failed for %s (%s)", thread_id, stage_key, exc_info=True)
-        return
-    if violations:
-        await repo_files.append_ledger_entry(
-            provider, thread_id, {"stage": stage_key, "node": "draft_guard", "guardrail_violations": violations},
-        )
+    """After that turn, before anything commits (fixer_guard.thaw)."""
+    if snap is not None:
+        await fixer_guard.thaw(get_sandbox_provider(), thread_id, snap, stage=stage_key)
 
 
 def make_draft_node(stage_spec: StageSpec) -> Callable[[GraphState, RunnableConfig], Any]:
@@ -13653,7 +13636,7 @@ def _demo_roles_and_fix_order() -> None:
     assert _draft_src.index("_draft_freeze(") < _draft_src.index("call_with_infra_retry(") < _draft_src.index("await _record_draft(")
     _roots_seen: list[list[str]] = []
 
-    async def _fake_snapshot(_p: Any, _t: str, roots: list[str], **_kw: Any) -> dict[str, Any]:
+    async def _fake_snapshot(_p: Any, _t: str, roots: list[str]) -> dict[str, Any]:
         """Records the roots a draft freezes."""
         _roots_seen.append(roots)
         return {"tree": "t", "roots": roots}

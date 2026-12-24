@@ -2180,7 +2180,7 @@ async def _boot_supporting_services(
         e2e.update(
             status="failed", total=0, passed=0, screenshots=[],
             failed_tests=[{
-                "title": f"{other.get('name') or other.get('path')} readiness",
+                "title": f"{other.get('name') or other.get('path')} readiness", "kind": BOOT_FAILURE,
                 "error": (
                     f"the {_candidate_class(other) or 'supporting'} app at {other.get('path')} never "
                     f"answered on port {other_port} within "
@@ -2276,7 +2276,7 @@ async def _record_app_boot_failure(
     e2e.update(
         status="failed", total=0, passed=0, screenshots=[],
         failed_tests=[{
-            "title": "app readiness",
+            "title": "app readiness", "kind": BOOT_FAILURE,
             "error": f"app never answered on port {port} within {workflow_config.E2E_APP_READY_TIMEOUT_SECONDS}s{cache_note} -- log tail:\n{log_tail}{hint}",
         }],
     )
@@ -2781,8 +2781,10 @@ async def _attempt_start_file(
     app_file, why = await start_file.read(provider, thread_id)
     e2e["start_file_drafted"] = False
     if app_file is not None:
-        # A process the file runs in development although the platform knows its production server: refused.
-        why = start_file.production_gap(app_file, e2e.get("app_candidates") or [])
+        # A file this run wrote (the agent's, or a draft) boots the way the app ships or not at all; one a person
+        # committed before the run is theirs (start_file.production_gap, changed_since).
+        if await start_file.changed_since(provider, thread_id, state.get("run_baseline_commit")):
+            why = start_file.production_gap(app_file, e2e.get("app_candidates") or [])
         return (None, f"the start file {start_file.PATH} cannot be used: {why}") if why else (app_file, "")
     if why != "absent":
         return None, f"the start file {start_file.PATH} cannot be used: {why}"
@@ -2894,7 +2896,7 @@ async def _boot_from_start_file(
             return None
         log_tail = await _boot_log_tail(provider, thread_id, log, head, tail)
         e2e.update(status="failed", total=0, passed=0, screenshots=[], failed_tests=[{
-            "title": f"{step['name']} readiness",
+            "title": f"{step['name']} readiness", "kind": BOOT_FAILURE,
             "error": (f"the {step['tier']} process {step['name']} of {start_file.PATH} ({step['cwd']}) never answered "
                       f"at {step['ready']['url']} within {workflow_config.E2E_APP_READY_TIMEOUT_SECONDS}s, so the app "
                       f"would be exercised against a dead backend -- log tail:\n{log_tail}"),
@@ -3449,7 +3451,7 @@ async def _e2e_run_attempt(
     if app is None:
         e2e.update(
             status="failed", total=0, passed=0, screenshots=[],
-            failed_tests=[{"title": "app startup",
+            failed_tests=[{"title": "app startup", "kind": BOOT_FAILURE,
                            "error": file_error or "no application with a start_command was found for e2e to exercise"}],
         )
         return await _finalize_run(provider, thread_id, e2e, app_slot)
@@ -3928,11 +3930,16 @@ PROD_OUT_ROOT = "/workspace/repo/out/ratifyr-prod"
 PROD_BOOT_FAILED = "production boot failed"
 
 
+# The marker the platform's own boot-failure items carry ("app startup", "app readiness", "<process> readiness",
+# PROD_BOOT_FAILED). Never a title match: a Playwright test may be named anything, and its parsed failure carries
+# no "kind".
+BOOT_FAILURE = "boot"
+
+
 def boot_failure(failed_tests: list[dict[str, Any]] | None) -> bool:
-    """Whether this lap's failures include a boot failure -- "app startup", "app readiness", "<process> readiness"
-    or PROD_BOOT_FAILED -- the one case an e2e fix lap may change the start file (fixer_guard.START_FILE). Pure."""
-    titles = [str(f.get("title") or "") for f in failed_tests or []]
-    return any(t in ("app startup", PROD_BOOT_FAILED) or t.endswith(" readiness") for t in titles)
+    """Whether this lap's failures include one of the platform's boot failures (kind BOOT_FAILURE): the one case an
+    e2e fix lap may change the start file (fixer_guard.START_FILE). Pure."""
+    return any(f.get("kind") == BOOT_FAILURE for f in failed_tests or [])
 PROD_SIGN_IN_FAILED = "production boot sign-in"
 
 
@@ -3982,8 +3989,9 @@ def _masked(thread_id: str, text: str) -> str:
 
 
 def _prod_boot_failed(e2e: E2EState, record: dict[str, Any], error: str, title: str = PROD_BOOT_FAILED) -> None:
-    """One production-boot step failed: its fix item, no Lighthouse this lap, and the record says why."""
-    _append_failures(e2e, [{"title": title, "error": error}])
+    """One production-boot step failed: its fix item (a boot failure when it is PROD_BOOT_FAILED: the fixer may
+    change the start file), no Lighthouse this lap, and the record says why."""
+    _append_failures(e2e, [{"title": title, "error": error, **({"kind": BOOT_FAILURE} if title == PROD_BOOT_FAILED else {})}])
     e2e["lighthouse"] = None
     record["error"] = error
 
@@ -7904,7 +7912,7 @@ def _demo_start_file_attempt(drafted: dict[str, Any]) -> None:
     """The attempt's start file: the repository's; a draft when it has none; none (with why) when it cannot be
     used; and the app the suite drives in each case."""
     import asyncio
-    from unittest.mock import patch
+    from unittest.mock import AsyncMock, patch
 
     from appscan import app as appscan_app
 
@@ -7922,7 +7930,7 @@ def _demo_start_file_attempt(drafted: dict[str, Any]) -> None:
             return read
         e2e: dict[str, Any] = {"app_candidates": _DEMO_PAIR}
         with patch.object(start_file, "read", fake_read), patch(f"{__name__}._api_env_names", names), \
-                patch.object(start_file, "sample", lambda stack: None):
+                patch.object(start_file, "sample", lambda stack: None), patch.object(start_file, "changed_since", AsyncMock(return_value=True)):
             got = asyncio.run(_attempt_start_file(None, "t", state, e2e))
         assert got == (want, why) and e2e["start_file_drafted"] == (read[1] == "absent"), (got, e2e)
     web = drafted["processes"]["web"]
@@ -7931,9 +7939,12 @@ def _demo_start_file_attempt(drafted: dict[str, Any]) -> None:
     async def read_dev_only(_p: Any, _t: str) -> Any:
         """A repository file whose Next app boots its dev server for production."""
         return dev_only, ""
-    with patch.object(start_file, "read", read_dev_only):
+    with patch.object(start_file, "read", read_dev_only), patch.object(start_file, "changed_since", AsyncMock(return_value=True)):
         got = asyncio.run(_attempt_start_file(None, "t", state, {"app_candidates": _DEMO_PAIR}))
-    assert got[0] is None and "web starts its development command for production" in got[1], got
+    assert got[0] is None and "web must start the way the next app in apps/web ships" in got[1], got
+    with patch.object(start_file, "read", read_dev_only), patch.object(start_file, "changed_since", AsyncMock(return_value=False)):
+        got = asyncio.run(_attempt_start_file(None, "t", state, {"app_candidates": _DEMO_PAIR}))
+    assert got == (dev_only, ""), "a file a person committed before the run is theirs"
     assert _attempt_apps({"app_candidates": _DEMO_PAIR}, None, "bad") == ([], None), "a file that cannot be used starts nothing"
     assert _attempt_apps({"app_candidates": _DEMO_PAIR}, drafted, "")[1] == {"name": "web", "path": "apps/web", "likely_class": "web"}
     assert _attempt_apps({"app_candidates": _DEMO_PAIR}, None, "")[1]["path"] == "apps/web", "no file: the candidates"
@@ -8084,9 +8095,13 @@ def _demo_start_file_boot() -> None:
     _demo_start_file_plan(drafted)
     _demo_start_file_dev_boot(drafted)
     _demo_wait_ready_path()
-    for title in ("app startup", "app readiness", "api readiness", PROD_BOOT_FAILED):
-        assert boot_failure([{"title": "suite > test"}, {"title": title}]), title
+    assert boot_failure([{"title": "suite > test"}, {"title": "api readiness", "kind": BOOT_FAILURE}])
+    assert not boot_failure([{"title": "app readiness"}, {"title": "app startup"}]), "a test's title grants nothing"
     assert not boot_failure([{"title": "US-0001-1 signs in"}, {"title": PROD_ROUTES_FAILED}]) and not boot_failure(None)
+    marked: dict[str, Any] = {}
+    _prod_boot_failed(marked, {}, "e")  # type: ignore[arg-type]
+    _prod_boot_failed(marked, {}, "e", title="production build (platform)")  # type: ignore[arg-type]
+    assert [f.get("kind") for f in marked["failed_tests"]] == [BOOT_FAILURE, None], marked
     import inspect
     fix_src = inspect.getsource(e2e_fix_node)
     assert 'start_file=boot_failure(e2e.get("failed_tests"))' in fix_src, "the e2e fixer may change the start file only after a boot failure"
