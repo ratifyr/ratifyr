@@ -294,6 +294,11 @@ requirements rather than advice; rule 3 is guidance the gate does not enforce:
    route protection already answers 401, 403 or a redirect (and the router a 404) for a path it
    does not know. Such a test first proves the route works for a caller who may use it (a valid,
    signed-in request succeeds), then asserts the refusal for the caller who may not.
+   A new criterion can also name behaviour the app already has ("still", "keeps", "as before"):
+   a test of that clause alone passes today and is rejected. Drive it through what the criterion
+   adds -- assert the new part first, then the kept part, in the same test (observed: "a long body
+   shows cut in the list; the edit form still holds the whole body" was tested through the form
+   alone, passed before any work, and the scaffold was told to break the working form).
 
 You have write access, but ONLY to test files -- test projects/files themselves, and their own
 config. Concretely, these paths are permitted, and they are enough to build the full pyramid
