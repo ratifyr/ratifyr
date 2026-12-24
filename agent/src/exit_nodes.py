@@ -1309,7 +1309,8 @@ async def _publish_badges(
     thread_id: str, state: dict[str, Any], *, session_row: dict[str, Any], owner: str, repo: str, measurement: dict[str, Any],
 ) -> None:
     """The measured Code Health as codescan badges on the repository's badges branch, in this work branch's
-    folder: the URLs the README's badge line names (metrics_nodes._finalize_readme). Only where the pipeline
+    folder: the run's own numbers (the README names the folder the repository's CI writes on main,
+    code_health.badge_line). Only where the pipeline
     owns the README: a human-authored repository gets no branch it never asked for. Never raises: a badge
     never decides a verdict."""
     from . import code_health
@@ -1693,7 +1694,7 @@ async def exit_finalize_node(
         # nothing), before the PR is opened or marked ready. Never raises.
         if merge_ready and session_row and not yolo:
             await _write_access_matrix(thread_id, state, measurement, session_row)
-        # Before the PR, so its README shows this run's badges. Never raises.
+        # The run's own badges, before the PR. Never raises.
         await _publish_badges(thread_id, state, session_row=session_row, owner=owner, repo=repo, measurement=measurement)
 
         pr_url = await _refresh_pull_request(

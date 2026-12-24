@@ -1284,16 +1284,16 @@ async def _finalize_readme(
     try:
         raw = await repo_files.read_repo_file(provider, thread_id, "README.md")
         text = raw
-        # The badges this run's exit finalize publishes for this branch (exit_nodes._publish_badges): the
-        # line names only their URLs, so it is right before the final scan measures anything.
+        # The badges the repository's CI writes on main (code_health.badge_line): the line names only their
+        # URLs, so it is right before anything is measured.
         try:
             session_row = await session_store.get_session(thread_id) or {}
         except Exception:  # noqa: BLE001 -- a failed session lookup only drops the badge line
             logger.warning("readme_write: could not look up session for thread_id=%s", thread_id, exc_info=True)
             session_row = {}
-        owner, repo, branch = (str(session_row.get(k) or "") for k in ("owner", "repo", "work_branch"))
-        if text and owner and repo and branch:
-            text = _with_badge_line(text, code_health.badge_line(owner, repo, branch))
+        owner, repo = (str(session_row.get(k) or "") for k in ("owner", "repo"))
+        if text and owner and repo:
+            text = _with_badge_line(text, code_health.badge_line(owner, repo))
         # Stamp the ownership marker (idempotent) so later tickets know this README is ours.
         if text and _README_MARKER not in text:
             text = text.rstrip("\n") + f"\n\n{_README_MARKER}\n"

@@ -41,7 +41,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import quote
 
 from codescan import settings as codescan_settings
 from ratifyr_report import report_text
@@ -552,11 +551,14 @@ BADGES: tuple[tuple[str, str], ...] = (
 # The branch the badge images live on (codescan's README names the same one for its Action): never the work
 # branch, so publishing them never moves the branch under review.
 BADGES_BRANCH = "badges"
+# The folder on the badges branch that the repository's own CI writes on every push to main (the stacks sample's
+# workflow): what the README shows (owner decision 2026-12-24, owner-actions 9.12 A).
+CI_BADGE_FOLDER = "badges"
 
 
 def badge_folder(branch: str) -> str:
-    """Where a work branch's badges sit on the badges branch: one folder per branch, so a branch that is
-    never merged cannot change what another branch's README shows."""
+    """Where a run's own badges sit on the badges branch (exit seeding): one folder per work branch, so a branch
+    that is never merged changes nothing another branch shows. The README names CI_BADGE_FOLDER instead."""
     return f"badges/{branch}"
 
 
@@ -576,11 +578,12 @@ def badge_files(section: Mapping[str, Any], folder: str) -> dict[str, str]:
         return {f"{folder}/{p.name}": p.read_text(encoding="utf-8") for p in sorted(Path(tmp).iterdir())}
 
 
-def badge_line(owner: str, repo: str, branch: str) -> str:
-    """The README's badge images for a work branch: absolute github.com/<owner>/<repo>/raw/ URLs, which
-    GitHub renders in a private repository too (shields.io cannot read one, and a root-relative path does
-    not render)."""
-    base = f"https://github.com/{owner}/{repo}/raw/{BADGES_BRANCH}/{quote(badge_folder(branch))}"
+def badge_line(owner: str, repo: str) -> str:
+    """The README's badge images: the ones the repository's CI writes on main (CI_BADGE_FOLDER), so the README
+    shows the default branch's current numbers after a merge; a first pull request shows none until CI has run
+    on main. Absolute github.com/<owner>/<repo>/raw/ URLs, which GitHub renders in a private repository too
+    (shields.io cannot read one, and a root-relative path does not render)."""
+    base = f"https://github.com/{owner}/{repo}/raw/{BADGES_BRANCH}/{CI_BADGE_FOLDER}"
     return " ".join(f"![{label}]({base}/{name}.svg)" for name, label in BADGES)
 
 
@@ -600,9 +603,9 @@ def _demo_badges() -> None:
     assert all(t.startswith("<svg") for p, t in files.items() if p.endswith(".svg"))
     degraded = badge_files({**section, "degraded": ["semgrep"]}, "f")
     assert json.loads(degraded["f/codescan.json"])["message"].startswith("incomplete (semgrep)"), degraded["f/codescan.json"]
-    line = badge_line("o", "r", "ai-dev-workflow/s 1")
+    line = badge_line("o", "r")
     assert line.count("![") == len(BADGES), line
-    assert line.startswith("![codescan](https://github.com/o/r/raw/badges/badges/ai-dev-workflow/s%201/codescan.svg)"), line
+    assert line.startswith("![codescan](https://github.com/o/r/raw/badges/badges/codescan.svg)"), line
     print("code_health badges self-check: all assertions passed")
 
 
