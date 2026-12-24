@@ -1,0 +1,182 @@
+{
+  "$schema": "https://raw.githubusercontent.com/ratifyr/images/main/appscan/src/appscan/schema/app-1.json",
+  "processes": {
+    "agent": {
+      "cwd": "agent",
+      "tier": "api",
+      "start": {
+        "prod": ".venv/bin/python -m src.db_bootstrap --apply && .venv/bin/python main.py"
+      },
+      "port_env": "PORT",
+      "ready": {
+        "path": "/healthz"
+      }
+    },
+    "web": {
+      "cwd": ".",
+      "tier": "ui",
+      "primary": true,
+      "build": {
+        "prod": "npm run build && cp -R public .next/standalone/public && cp -R .next/static .next/standalone/.next/static"
+      },
+      "start": {
+        "dev": "npm run dev",
+        "prod": "node .next/standalone/server.js"
+      },
+      "port_env": "PORT",
+      "env": {
+        "AGENT_URL": "{url:agent}/",
+        "AUTH_URL": "{origin:web}",
+        "HOSTNAME": "127.0.0.1",
+        "NODE_ENV": "production"
+      },
+      "depends_on": [
+        "agent"
+      ],
+      "framework": "next"
+    }
+  },
+  "config": [
+    {
+      "name": "POSTGRES_PASSWORD",
+      "required_at_startup": true,
+      "secret": true
+    },
+    {
+      "name": "AIDW_DB_OWNER_PASSWORD",
+      "required_at_startup": true,
+      "secret": true
+    },
+    {
+      "name": "AIDW_DB_PASSWORD",
+      "required_at_startup": true,
+      "secret": true
+    },
+    {
+      "name": "AIDW_CONFIG_SECRET_KEY",
+      "required_at_startup": true,
+      "secret": true
+    },
+    {
+      "name": "AIDW_AGENT_SHARED_SECRET",
+      "required_at_startup": true,
+      "secret": true
+    },
+    {
+      "name": "AUTH_SECRET",
+      "required_at_startup": true,
+      "secret": true
+    },
+    {
+      "name": "AUTH_GITHUB_ID",
+      "required_at_startup": true,
+      "placeholder_ok": true
+    },
+    {
+      "name": "AUTH_GITHUB_SECRET",
+      "required_at_startup": true,
+      "placeholder_ok": true
+    }
+  ],
+  "routes": [
+    {
+      "path": "/select",
+      "access": "signed_in",
+      "tier": "ui"
+    },
+    {
+      "path": "/tickets/new",
+      "access": "signed_in",
+      "tier": "ui"
+    },
+    {
+      "path": "/tickets/[owner]/[repo]",
+      "access": "signed_in",
+      "tier": "ui"
+    },
+    {
+      "path": "/workflow/[owner]/[repo]/[sessionId]/[...branch]",
+      "access": "signed_in",
+      "tier": "ui"
+    },
+    {
+      "path": "/reports/[owner]/[repo]/[jobId]",
+      "access": "signed_in",
+      "tier": "ui"
+    },
+    {
+      "path": "/insights/[owner]/[repo]/verification",
+      "access": "signed_in",
+      "tier": "ui"
+    },
+    {
+      "path": "/settings/[owner]/[repo]",
+      "access": "signed_in",
+      "tier": "ui"
+    },
+    {
+      "path": "/settings/organization",
+      "access": "signed_in",
+      "tier": "ui"
+    },
+    {
+      "path": "/settings/organization/advanced",
+      "access": "signed_in",
+      "tier": "ui"
+    },
+    {
+      "path": "/settings/personal",
+      "access": "signed_in",
+      "tier": "ui"
+    },
+    {
+      "path": "/api/sessions/list",
+      "access": "signed_in",
+      "tier": "api"
+    },
+    {
+      "path": "/api/sessions/active",
+      "access": "signed_in",
+      "tier": "api"
+    },
+    {
+      "path": "/api/github/repos",
+      "access": "signed_in",
+      "tier": "api"
+    },
+    {
+      "path": "/api/pipeline",
+      "access": "signed_in",
+      "tier": "api"
+    },
+    {
+      "path": "/api/settings/personal",
+      "access": "signed_in",
+      "tier": "api"
+    },
+    {
+      "path": "/api/settings/organization",
+      "access": "signed_in",
+      "tier": "api"
+    },
+    {
+      "path": "/api/tech-stack-catalog",
+      "access": "signed_in",
+      "tier": "api"
+    },
+    {
+      "path": "/api/health-reports",
+      "access": "signed_in",
+      "tier": "api"
+    },
+    {
+      "path": "/api/sessions/[sessionId]",
+      "access": "signed_in",
+      "tier": "api"
+    }
+  ],
+  "anonymous": [
+    "/",
+    "/third-party-notices.txt"
+  ]
+}

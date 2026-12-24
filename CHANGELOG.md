@@ -74,6 +74,12 @@ All notable changes to ratifyr are recorded here. The format follows
   ([docs/SANDBOX.md](docs/SANDBOX.md)). New settings: `AIDW_APP_SCAN_MEMORY_MB`, `AIDW_APP_SCAN_CPUS`,
   `AIDW_APP_SCAN_PIDS_LIMIT`, `AIDW_APP_SCAN_DEADLINE_SECONDS`. Hosts pull the appscan image when a
   session starts.
+- **ratifyr scans itself running**: `appscan.json` at the repository root says how to boot ratifyr
+  (the agent against Postgres, then the web app's production build), and a CI job, `appscan-self`,
+  boots it on the runner with a throwaway database and throwaway secrets and scans it signed out with
+  the pinned appscan Action (route checks, ZAP, Lighthouse and the UI probe). It runs on pushes to
+  `main`, nightly and on demand, and is not a required check. Its six badges (appscan, app scan, DAST,
+  accessibility, performance, route security) go to the `badges` branch and show in the README.
 
 ### Fixed
 
