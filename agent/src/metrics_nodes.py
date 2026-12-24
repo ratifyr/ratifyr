@@ -1032,10 +1032,35 @@ async def start_file_finish_node(state: dict[str, Any], config: RunnableConfig) 
         return {}
     provider = get_sandbox_provider()
     try:
-        await git_ops.commit_paths(provider, thread_id, await _finish_start_file(provider, thread_id, state), FINISH_COMMIT_MESSAGE)
+        await _commit_finish(provider, thread_id, await _finish_start_file(provider, thread_id, state))
     except Exception:  # noqa: BLE001 -- the routes and the workflow never decide a verdict
         logger.warning("start_file_finish: the routes or the CI workflow were not written for thread_id=%s", thread_id, exc_info=True)
     return {}
+
+
+def _pushed(thread_id: str) -> bool:
+    return (git_ops.get_last_push(thread_id) or {}).get("ok") is True
+
+
+async def _commit_finish(provider: Any, thread_id: str, paths: list[str]) -> None:
+    """Commits start_file_finish_node's files. GitHub refuses a push that writes .github/workflows unless the
+    credential may write workflows (a token's `workflow` scope; a GitHub App installation that accepted
+    "Workflows: Read and write"), and a refused commit would ride along with, and fail, every later push of the run.
+    So when the push before this commit worked and this one did not, the workflow was the cause: the commit (never
+    pushed) is undone, the workflow left as it was, and the routes committed alone. When the earlier push failed too,
+    the remote is the problem and the commit stays for a later push."""
+    # ponytail: a transient push failure right here also drops the workflow (logged); push_head already retries DNS.
+    before = await git_ops.head_commit(provider, thread_id) if start_file.WORKFLOW_PATH in paths and _pushed(thread_id) else None
+    await git_ops.commit_paths(provider, thread_id, paths, FINISH_COMMIT_MESSAGE)
+    if not before or _pushed(thread_id):
+        return
+    if not await git_ops.drop_head_commit(provider, thread_id, before, start_file.WORKFLOW_PATH):
+        logger.warning("start_file_finish: the push failed and the commit could not be undone for thread_id=%s", thread_id)
+        return
+    logger.warning("start_file_finish: the push credential may not write %s, so the CI workflow was left out (thread_id=%s); "
+                   "give it workflow permission (GitHub App: Workflows: Read and write) and run again to add it",
+                   start_file.WORKFLOW_PATH, thread_id)
+    await git_ops.commit_paths(provider, thread_id, [p for p in paths if p != start_file.WORKFLOW_PATH], FINISH_COMMIT_MESSAGE)
 
 
 async def _finish_start_file(provider: Any, thread_id: str, state: dict[str, Any]) -> list[str]:
@@ -1983,6 +2008,30 @@ def _demo_start_file_finish() -> None:
     _, written, commit = finish(None, None)
     assert written == [] and commit.await_args.args[2] == [], "no start file: nothing to launch from"
     assert finish(app, None, AsyncMock(side_effect=RuntimeError("git commit failed")))[0] == {}, "never raises"
+
+    def refused(before_ok: bool, after_ok: list[bool], dropped: bool = True) -> tuple[Any, Any]:
+        """Runs the node with the last push `before_ok` and each commit's push `after_ok`; (commit, drop) mocks."""
+        push = {"ok": before_ok}
+        outcomes = iter(after_ok)
+
+        async def commit_push(*_a: Any) -> None:
+            push["ok"] = next(outcomes)
+        drop = AsyncMock(return_value=dropped)
+        with patch.object(git_ops, "get_last_push", lambda _t: push), patch.object(git_ops, "drop_head_commit", drop), \
+                patch.object(git_ops, "head_commit", AsyncMock(return_value="a" * 40)):
+            _, _, commit = finish(app, None, AsyncMock(side_effect=commit_push))
+        return commit, drop
+
+    commit, drop = refused(True, [False, True])
+    drop.assert_awaited_once_with(None, "t", "a" * 40, start_file.WORKFLOW_PATH)
+    assert [c.args[2] for c in commit.await_args_list] == [[start_file.PATH, start_file.WORKFLOW_PATH], [start_file.PATH]], \
+        "refused only with the workflow: undone, the routes alone"
+    commit, drop = refused(False, [False])
+    assert drop.await_count == 0 and commit.await_count == 1, "the push before failed too: the remote, the commit stays"
+    commit, drop = refused(True, [True])
+    assert drop.await_count == 0 and commit.await_count == 1, "pushed: nothing to undo"
+    commit, drop = refused(True, [False], dropped=False)
+    assert commit.await_count == 1, "not undone: no second commit"
     with patch.object(sandbox_registry, "get", lambda _t: None):
         assert asyncio.run(start_file_finish_node(state, {"configurable": {"thread_id": "t"}})) == {}  # type: ignore[arg-type]
     print("metrics_nodes start-file finish self-check: all assertions passed")

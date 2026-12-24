@@ -10,6 +10,7 @@ import asyncio
 import base64
 import fnmatch
 import logging
+import re
 import shlex
 import uuid
 from collections.abc import Iterable, Mapping
@@ -1147,6 +1148,19 @@ async def head_commit(provider: SandboxProvider, thread_id: str) -> str | None:
         thread_id, "GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor=false rev-parse HEAD", runs_as="platform",
     )
     return (result.stdout.strip() or None) if result.ok else None
+
+
+async def drop_head_commit(provider: SandboxProvider, thread_id: str, parent: str, path: str) -> bool:
+    """Undoes HEAD's commit when its parent is `parent` (never pushed: the caller knows its push failed), keeping
+    every other change it made staged and in the tree, and returns `path` to the parent's version (removed when the
+    parent has none). Whether it did; hooks off, like every platform git call."""
+    if not re.fullmatch(r"[0-9a-f]{40}", parent):
+        return False
+    p = shlex.quote(path)
+    result = await provider.exec_in_sandbox(thread_id, _NO_AGENT_GIT + (
+        f'[ "$(git rev-parse -q --verify HEAD^)" = {parent} ] && git reset -q --soft {parent} && git reset -q -- {p} && '
+        f"{{ if git cat-file -e HEAD:{p} 2>/dev/null; then git checkout -q -- {p}; else rm -f -- {p}; fi; }}"), runs_as="platform")
+    return bool(result.ok)
 
 
 async def changed_since(provider: SandboxProvider, thread_id: str, commit: str) -> list[str]:
@@ -2294,6 +2308,60 @@ async def _demo_commit_files_to_branch() -> None:
     print("git_ops commit_files_to_branch self-check: all assertions passed")
 
 
+async def _demo_drop_head_commit() -> None:
+    """drop_head_commit on a real repository: the commit goes, the path returns to the parent's version (or goes
+    when the parent has none), every other change stays staged; a HEAD whose parent is not the given one, or an id
+    that is not one, changes nothing."""
+    import os
+    import shutil
+    import tempfile
+
+    sh = shutil.which("sh")
+    if sh is None or shutil.which("git") is None:
+        print("git_ops drop_head_commit self-check: skipped (no sh/git on PATH)")
+        return
+    with tempfile.TemporaryDirectory() as repo:
+        provider = _demo_shell_provider(sh)(repo)
+
+        async def run(command: str) -> str:
+            """Runs command in the test repository; asserts it succeeded; its trimmed stdout."""
+            result = await provider.exec_in_sandbox("t", command, runs_as="platform")
+            assert result.ok, (command, result.stderr)
+            return result.stdout.strip()
+
+        def write(path: str, text: str) -> None:
+            """Writes text to path in the test repository, creating its directories."""
+            os.makedirs(os.path.dirname(f"{repo}/{path}") or repo, exist_ok=True)
+            with open(f"{repo}/{path}", "w", encoding="utf-8") as handle:
+                handle.write(text)
+        commit = "git -c user.name=t -c user.email=t@t commit -q"
+        wf = ".github/workflows/ci.yml"
+        await run("git init -q")
+        write("a.json", "1\n")
+        await run(f"git add -A && {commit} -m base")
+        base = await head_commit(provider, "t")
+        assert base
+        write("a.json", "2\n")
+        write(wf, "new\n")
+        await run(f"git add -A && {commit} -m both")
+        assert not await drop_head_commit(provider, "t", "f" * 40, wf), "HEAD's parent is another commit"
+        assert not await drop_head_commit(provider, "t", "HEAD; rm -rf .", wf), "not a commit id"
+        assert await head_commit(provider, "t") != base
+        assert await drop_head_commit(provider, "t", base, wf)
+        assert await head_commit(provider, "t") == base and not os.path.exists(f"{repo}/{wf}"), "new in the commit: removed"
+        assert await run("git diff --cached --name-only") == "a.json", "the rest stays staged"
+        await run(f"{commit} -m routes")
+        write(wf, "old\n")
+        await run(f"git add -A && {commit} -m wf")
+        mid = await head_commit(provider, "t")
+        assert mid
+        write(wf, "newer\n")
+        await run(f"git add -A && {commit} -m change")
+        assert await drop_head_commit(provider, "t", mid, wf)
+        assert open(f"{repo}/{wf}", encoding="utf-8").read() == "old\n" and await run("git status --porcelain") == ""
+    print("git_ops drop_head_commit self-check: all assertions passed")
+
+
 if __name__ == "__main__":
     _demo()
     asyncio.run(_demo_commit_files_to_branch())
@@ -2301,4 +2369,5 @@ if __name__ == "__main__":
     asyncio.run(_demo_record_run_failure())
     asyncio.run(_demo_async())
     asyncio.run(_demo_set_aside())
+    asyncio.run(_demo_drop_head_commit())
     asyncio.run(_demo_sync_from_origin())
