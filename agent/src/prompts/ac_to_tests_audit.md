@@ -40,6 +40,10 @@ Also flag every refusal test that accepts ANY thrown error (`rejects.toThrow()` 
 argument, `Assert.ThrowsAnyAsync<Exception>`, `pytest.raises(Exception)`): the scaffold's stubs throw,
 so it passes before the implementation exists and the TDD-red gate sends the suite back. Fix it in
 `revised_test_suite` by asserting the specific error type or message, status code or redirect.
+Flag, too, a refusal test on a route or endpoint this work adds that never proves the route works for
+a caller who may use it: existing sign-in or route protection (or the router's 404) refuses a path it
+does not know, so the test passes before the route exists. Fix it by first asserting a valid request
+succeeds, then the refusal.
 
 A refusal test for a page a signed-in user may not open asserts the browser lands on `/access-denied`
 (the app's refusal is `redirect("/access-denied")`, decided before the response starts); a test for an

@@ -283,7 +283,11 @@ requirements rather than advice; rule 3 is guidance the gate does not enforce:
    rendered value), then assert what must be absent. The scaffold's stubs THROW, so a refusal test
    that accepts any error (`rejects.toThrow()` or `toThrow()` with no argument,
    `Assert.ThrowsAnyAsync<Exception>`, `pytest.raises(Exception)`) passes against them: assert WHICH
-   refusal the behaviour produces -- its error type or message, status code, or redirect.
+   refusal the behaviour produces -- its error type or message, status code, or redirect. A refusal
+   on a route or endpoint this work adds passes before it exists as well: the app's sign-in or
+   route protection already answers 401, 403 or a redirect (and the router a 404) for a path it
+   does not know. Such a test first proves the route works for a caller who may use it (a valid,
+   signed-in request succeeds), then asserts the refusal for the caller who may not.
 
 You have write access, but ONLY to test files -- test projects/files themselves, and their own
 config. Concretely, these paths are permitted, and they are enough to build the full pyramid
