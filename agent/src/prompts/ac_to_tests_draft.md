@@ -178,7 +178,11 @@ promised you, and a spec that guesses it hangs for its full timeout when the gue
 (observed live: a checkout journey died on a waitForResponse predicate across multiple fix
 cycles). To know an action completed, wait on its USER-VISIBLE effect with a web-first assertion
 (`await expect(page.getByTestId('book-row')).toContainText('On loan')`) -- these auto-retry, so
-no network synchronization is needed.
+no network synchronization is needed. The effect must be one the screen did NOT already show before
+the action: an assertion the page already satisfies passes at once, before the save lands, and the
+next step then reads the old state (observed: a list row already showing the cut text passed
+right after Save, so the stored-value check read the old body). Wait on what only the finished
+action produces -- the form closing, the new value, a changed count -- then read further.
 
 Locate elements with **`data-testid`** via `page.getByTestId('expense-row')` ONLY. Never
 `page.locator(...)` with a CSS class/tag/DOM position, and never `getByRole`/`getByText`/
