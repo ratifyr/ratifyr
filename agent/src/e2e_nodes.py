@@ -2939,7 +2939,8 @@ def _start_file_plan(app_file: dict[str, Any], ports: dict[str, int]) -> list[di
     for index, step in enumerate(prod, start=1):
         name = step["name"]
         entry = {"candidate": {"path": step["cwd"], "name": name}, "port": step["port"], "tier": step["tier"],
-                 "primary": name == primary, "ready": step["ready"], "log": f"agent-work/e2e-prod-{index}.log"}
+                 "primary": name == primary, "ready": step["ready"], "log": f"agent-work/e2e-prod-{index}.log",
+                 "file_commands": _file_commands(app_file, name)}
         if start_file.development_only(app_file, name):
             plan.append({**entry, "boot": "development", "build": None, "env": _DEBUG_BOOT_ENV,
                          "start": start_file.dev_command(dev[name], _DEBUG_BOOT_ENV)})
@@ -2950,6 +2951,26 @@ def _start_file_plan(app_file: dict[str, Any], ports: dict[str, int]) -> list[di
                      "build": f"env {switches} sh -c {shlex.quote(inner)} > {shlex.quote(entry['log'])} 2>&1" if built else None,
                      "start": start_file.boot_command(step, switches)})
     return plan
+
+
+def _file_commands(app_file: dict[str, Any], name: str) -> str:
+    """Process `name`'s production commands as the start file words them, for a production failure's fix item. Pure."""
+    process = app_file["processes"][name]
+    build = (process.get("build") or {}).get("prod")
+    return f"{name}: start `{process['start']['prod']}`" + (f", build `{build}`" if build else "")
+
+
+def _start_file_item(tiers: list[dict[str, Any]]) -> dict[str, Any]:
+    """What a production sign-in or route failure adds when the start file booted the tiers: a note naming its
+    commands, and the boot-failure kind, so the fix lap may change the file (a person's command that does not
+    serve the app is fixable only there; the platform checks the changed file against how the app ships,
+    start_file.production_gap). {} when the platform's recipes booted them. Pure."""
+    commands = [str(t["file_commands"]) for t in tiers if t.get("file_commands")]
+    if not commands:
+        return {}
+    return {"kind": BOOT_FAILURE, "note": (
+        f"The production boot ran the start file {start_file.PATH}: {'; '.join(commands)}. If one of these does not "
+        "build or start this app the way it ships, change the start file.")}
 
 
 async def _prepare_suite_run(provider: Any, thread_id: str, e2e: dict[str, Any]) -> tuple[str, str] | None:
@@ -3964,8 +3985,8 @@ PROD_BOOT_FAILED = "production boot failed"
 
 
 # The marker the platform's own boot-failure items carry ("app startup", "app readiness", "<process> readiness",
-# PROD_BOOT_FAILED). Never a title match: a Playwright test may be named anything, and its parsed failure carries
-# no "kind".
+# PROD_BOOT_FAILED, and a production sign-in or route failure on the start file's boot: _start_file_item). Never a
+# title match: a Playwright test may be named anything, and its parsed failure carries no "kind".
 BOOT_FAILURE = "boot"
 
 
@@ -4147,11 +4168,13 @@ async def _production_sign_in(
     missing = [p["name"] for p in personas if _auth_file(config_dir, p) not in saved]
     if missing:
         output = truncate_middle(_masked(thread_id, f"{signed_in.stdout or ''}{signed_in.stderr or ''}"), head, tail)
-        _append_failures(e2e, [{"title": PROD_SIGN_IN_FAILED, "error": (
+        item = _start_file_item(((e2e.get("prod_boot") or {}).get("tiers") or []))
+        error = " ".join(filter(None, [
             f"these test personas could not sign in to the app built for production: {', '.join(missing)}. "
             "They signed in through the identity provider exactly as the suite's own setup does; fix how "
-            "the production build signs a user in and keeps the session. Output:\n" + output
-        )}])
+            "the production build signs a user in and keeps the session.", item.pop("note", ""), "Output:\n" + output,
+        ]))
+        _append_failures(e2e, [{"title": PROD_SIGN_IN_FAILED, "error": error, **item}])
     return saved
 
 
@@ -4161,7 +4184,8 @@ def _production_boot_record(plan: list[dict[str, Any]], e2e: E2EState) -> dict[s
     return {
         "status": "failed", "error": None,
         "tiers": [{"path": str(t["candidate"].get("path") or "."), "port": t["port"], "boot": t["boot"], "log": t["log"],
-                   **({"tier": t["tier"]} if t.get("tier") else {})} for t in plan],
+                   **({"tier": t["tier"]} if t.get("tier") else {}),
+                   **({"file_commands": t["file_commands"]} if t.get("file_commands") else {})} for t in plan],
         # What _fix_log_path reads: this phase's log, and how many failures the dev checks left.
         "log": None, "failures_before": len(e2e.get("failed_tests") or []),
     }
@@ -4450,7 +4474,9 @@ async def _record_prod_route_failures(
         log_path = next((t.get("log") for t in targets if urllib.parse.urlsplit(t["base_url"]).port == port), None)
         if log_path:
             logs.append(f"log of {origin}:\n{await _boot_log_tail(provider, thread_id, log_path, head, tail)}")
-    _append_failures(e2e, [{"title": PROD_ROUTES_FAILED, "error": appscan_probe.feedback(blocking, _PROD_ROUTES_FEEDBACK_MAX, logs)}])
+    item = _start_file_item(((e2e.get("prod_boot") or {}).get("tiers") or []))
+    error = "\n".join(filter(None, [item.pop("note", ""), appscan_probe.feedback(blocking, _PROD_ROUTES_FEEDBACK_MAX, logs)]))
+    _append_failures(e2e, [{"title": PROD_ROUTES_FAILED, "error": error, **item}])
 
 
 def _unchecked_tiers(e2e: dict[str, Any]) -> list[str]:
@@ -4629,7 +4655,8 @@ async def e2e_fix_node(state: dict[str, Any], config: RunnableConfig) -> dict[st
     # The suite's real worker count, so a fix lap doesn't add retries against parallel specs that never run.
     extra = [_e2e_execution_model_segment_message(), *policy_segments(state, kind="fixer"), *design_segments(state)]
     # One suppression vocabulary for every fixer (fixer_guard.begin_turn / end_turn below).
-    # The start file is the fixer's to change only when this lap failed to boot (start_file 5C).
+    # The start file is the fixer's to change only when this lap failed to boot, or its production boot of the file
+    # failed (start_file 5C, _start_file_item).
     guard = await fixer_guard.begin_turn(
         provider, thread_id, app_auth=get_app_auth(state), start_file=boot_failure(e2e.get("failed_tests")),
     )
@@ -8034,6 +8061,9 @@ def _demo_start_file_plan(drafted: dict[str, Any]) -> None:
     assert inner.startswith(f"rm -rf {PROD_OUT_ROOT}/api && (cd apps/api && export WEB_ORIGIN=http://localhost:3100"), inner
     assert inner.index("ASPNETCORE_URLS=http://127.0.0.1:3101") < inner.index("ASPNETCORE_ENVIRONMENT=Production") < inner.index("dotnet publish"), inner
     assert api["start"].endswith(f"&& cd {PROD_OUT_ROOT}/api && dotnet Api.dll") and "export DOTNET_ENVIRONMENT=Production" in api["start"]
+    procs = drafted["processes"]
+    assert web["file_commands"].startswith(f"web: start `{procs['web']['start']['prod']}`"), web["file_commands"]
+    assert api["file_commands"] == f"api: start `{procs['api']['start']['prod']}`, build `{procs['api']['build']['prod']}`", api
     assert web["start"].endswith("&& npx next start -p 3100") and "export API_BASE_URL=http://127.0.0.1:3101" in web["start"]
     spa = start_file.draft([{"path": ".", "likely_class": "web", "framework": "angular", "start_command": "npm start"}], [])
     assert spa is not None
@@ -8047,6 +8077,17 @@ def _demo_start_file_targets(plan: list[dict[str, Any]]) -> None:
     """The start file's production boot record and scan targets: the file's tier wins, the framework is discovery's."""
     record = _production_boot_record(plan, {})
     assert [t["tier"] for t in record["tiers"]] == ["api", "ui"] and record["tiers"][1]["path"] == "apps/web"
+    # A production sign-in or route failure on the file's boot names its commands and may change the file (5H check 3:
+    # a person's stub start.prod was frozen, and two fix laps could only work around it).
+    item = _start_file_item(record["tiers"])
+    assert item["kind"] == BOOT_FAILURE and start_file.PATH in item["note"] and plan[1]["file_commands"] in item["note"], item
+    assert _start_file_item([{"path": "apps/web", "port": 3100, "boot": "production", "log": "x"}]) == {}, "a recipe boot: nothing"
+    stub = {"prod_boot": record, "failed_tests": []}
+    missing = [{"origin": "http://127.0.0.1:3101", "tier": "api", "path": "/api/notes", "verdict": "missing", "status": 404}]
+    asyncio.run(_record_prod_route_failures(None, "t", stub, [], missing))
+    (entry,) = stub["failed_tests"]
+    assert entry["kind"] == BOOT_FAILURE and entry["error"].startswith(item["note"] + "\n") and "/api/notes" in entry["error"], entry
+    assert boot_failure(stub["failed_tests"]), "the fix lap may change the start file"
     rows = _prod_scan_target_rows([{"path": ".", "port": 1, "tier": "api"}], {".": "web"}, {}, "c=1", "b")
     assert rows[0]["tier"] == "api" and rows[0]["credential"] == {"kind": "bearer", "header_value": "b"}, "the file's tier wins"
     # The framework (appscan's Next.js ZAP filters) comes from discovery by path, even for a file's "./apps/web/".
