@@ -456,8 +456,10 @@ async def _e2e_current(provider: Any, thread_id: str, e2e: dict[str, Any], sha: 
     """e2e's verdict -- its Lighthouse scores and auth probe too -- describes the measured commit
     (spec §6.1 "measured commit"). In lap 0 e2e runs before the compliance audit, whose fix pass
     edits code. An e2e that reached no verdict has nothing to go stale. Not code e2e ran:
-    bookkeeping, every .gitignore (commit_all appends generated-file entries) and the root
-    README.md (the README leg's own file, written after e2e every run)."""
+    bookkeeping, every .gitignore (commit_all appends generated-file entries), the root
+    README.md (the README leg's own file, written after e2e every run), the CI workflow start_file_finish renders,
+    and the start file's routes and anonymous lists, which start_file_finish writes after e2e every run
+    (_same_boot)."""
     if e2e.get("status") not in ("passed", "failed"):
         return True
     commit = e2e.get("commit")
@@ -470,10 +472,28 @@ async def _e2e_current(provider: Any, thread_id: str, e2e: dict[str, Any], sha: 
     result = await provider.exec_in_sandbox(
         thread_id,
         f"GIT_NO_REPLACE_OBJECTS=1 git diff --name-only {shlex.quote(commit)} {shlex.quote(sha)} -- . "
-        + " ".join(shlex.quote(p) for p in (":!.ai-dev-workflow", ":(exclude,glob)**/.gitignore", ":!README.md")),
+        + " ".join(shlex.quote(p) for p in (":!.ai-dev-workflow", ":(exclude,glob)**/.gitignore", ":!README.md",
+                                            f":!{start_file.WORKFLOW_PATH}")),
         runs_as="platform",
     )
-    return result.ok and not (result.stdout or "").strip()
+    changed = (result.stdout or "").split()
+    return result.ok and (not changed or (changed == [start_file.PATH] and await _same_boot(provider, thread_id, commit, sha)))
+
+
+async def _same_boot(provider: Any, thread_id: str, before: str, after: str) -> bool:
+    """Whether the start file boots the same at both commits: equal but for the routes and anonymous lists
+    (start_file_finish's; e2e's route check reads the plan's routes, never the file's). A file that does not parse,
+    or a git command that fails, is a change (fail closed)."""
+    def boot(raw: str) -> dict[str, Any] | None:
+        """The parsed file without the lists start_file_finish writes; None when it does not parse."""
+        app = start_file.parse(raw)[0]
+        return None if app is None else {k: v for k, v in app.items() if k not in ("routes", "anonymous")}
+
+    shown = [await provider.exec_in_sandbox(
+        thread_id, f"GIT_NO_REPLACE_OBJECTS=1 git show {shlex.quote(f'{c}:{start_file.PATH}')}", runs_as="platform",
+    ) for c in (before, after)]
+    boots = [boot(r.stdout or "") if r.ok else None for r in shown]
+    return boots[0] is not None and boots[0] == boots[1]
 
 
 async def _measure_coverage(
@@ -1468,6 +1488,21 @@ def _demo_e2e_current_after_run() -> None:
         write("apps/web/page.tsx", "export default 2;\n")  # a real code change after e2e
         asyncio.run(git_ops.commit_all(provider, thread, "fix"))
         assert not asyncio.run(_e2e_current(provider, thread, e2e, sh_out("git rev-parse HEAD"))), "stale after a source change"
+        # start_file_finish after e2e (5H check 3): the start file's routes and the rendered CI workflow leave e2e
+        # current; a changed process does not, and neither does a file that no longer parses.
+        app = start_file._demo_pair()  # noqa: SLF001
+        write(start_file.PATH, start_file.dumps(app))
+        asyncio.run(git_ops.commit_all(provider, thread, "e2e run (passed)"))
+        e2e = {**e2e, "commit": sh_out("git rev-parse HEAD")}
+        write(start_file.PATH, start_file.dumps(start_file.with_routes(app, [{"path": "/notes", "access": "signed_in"}], ["/"])))
+        write(start_file.WORKFLOW_PATH, "name: ratifyr\n")
+        sh_out(f"git add -f {start_file.WORKFLOW_PATH} && git -c user.name=t -c user.email=t@t commit -qam routes")
+        assert asyncio.run(_e2e_current(provider, thread, e2e, sh_out("git rev-parse HEAD"))), "the routes and workflow only"
+        moved = {**app, "processes": {**app["processes"], "web": {**app["processes"]["web"], "start": {"dev": "x", "prod": "y"}}}}
+        for after in (start_file.dumps(moved), "{"):
+            write(start_file.PATH, after)
+            asyncio.run(git_ops.commit_all(provider, thread, "start"))
+            assert not asyncio.run(_e2e_current(provider, thread, e2e, sh_out("git rev-parse HEAD"))), after[:40]
 
         # Auth Phase 3a, R9, against real git (the sweep stood in for: its kill -1 never runs on the
         # host): HEAD recorded as the measurement starts. The tree still holds exactly its work ->
