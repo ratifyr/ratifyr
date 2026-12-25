@@ -9,6 +9,8 @@
 //             ui-button / ui-button-primary / ui-notice-<tone>  (defined once in src/app/globals.css)
 //   px        arbitrary px value over a 2px hairline ([13px])        -> rem
 //   type      off-scale type (text-base, text-xl+, text-[..], font-bold) -> a role from src/lib/typography.ts
+//   style     a `style` prop: server-rendered, it is a style attribute the app's CSP blocks (src/proxy.ts)
+//             -> a class, or a computed value through styleRef (src/lib/style-ref.ts)
 //   target    a <button> / role="button" whose className carries no control role -> ui-button /
 //             ui-button-primary / ui-button-danger / ui-button-ghost / ui-button-link / ui-tab /
 //             ui-chip / ui-input (each a 24px minimum target, WCAG 2.2 AA 2.5.8). A className that
@@ -44,6 +46,7 @@ const RULES = {
     /(?<![\w:-])(?:[a-z-]+:)*text-(base|xl|[2-9]xl|\[[\d.]+(rem|px|em)\])(?![\w-])/,
     /(?<![\w:-])(?:[a-z-]+:)*font-(thin|extralight|light|bold|extrabold|black)(?![\w-])/,
   ],
+  style: [/(?<![\w-])style=\{/],
 };
 // Brand chrome and the marketing page set their own display type (DESIGN.md §5, §21); the role
 // module defines the scale. Only the `type` rule is relaxed there.
@@ -54,6 +57,7 @@ const FIX = {
   box: "use ui-panel / ui-inset / ui-input / ui-button / ui-button-primary / ui-notice-<tone>",
   px: "use rem",
   type: "use a role from src/lib/typography.ts (or text-xs / text-sm)",
+  style: "use a class, or styleRef (src/lib/style-ref.ts) for a computed value: the CSP blocks style attributes",
 };
 
 // `box`: one class string holding both an unprefixed radius and an unprefixed full border.

@@ -68,6 +68,19 @@ describe("GET /api/health-reports/[jobId]", () => {
     expect(await res.text()).toBe("<h1>Report</h1>");
   });
 
+  it("page: the report inline as a sealed page; a hidden repo or a job with no report is 404", async () => {
+    const res = await call("?format=page");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(res.headers.get("content-disposition")).toBeNull();
+    expect(res.headers.get("content-security-policy")).toMatch(/^sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none';/);
+    expect(await res.text()).toBe("<h1>Report</h1>");
+    agentFetch.mockImplementationOnce(async () => Response.json({ ...job, html: null }));
+    expect((await call("?format=page")).status).toBe(404);
+    hasRepoAccess.mockResolvedValue(false);
+    expect((await call("?format=page")).status).toBe(404);
+  });
+
   it("an object field is pretty JSON; a missing one is 404", async () => {
     const sarif = await call("?format=sarif");
     expect(sarif.headers.get("content-type")).toBe("application/sarif+json");

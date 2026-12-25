@@ -35,13 +35,15 @@ const SIGN_IN_ORIGIN = (() => {
 
 /** The Content-Security-Policy for one request. Scripts run only with this request's nonce: Next reads it from
  * the request's copy of the header and puts it on its own scripts (the root layout renders every page per
- * request, so no page is prerendered without one), and 'strict-dynamic' lets those load the rest. Styles allow
- * inline: a server-rendered style attribute and the <style> in Mermaid's SVG carry no nonce. */
+ * request, so no page is prerendered without one), and 'strict-dynamic' lets those load the rest. Styles come
+ * only from the app's stylesheets: no inline <style> and no style attribute (a component sets a computed style
+ * through the CSSOM, src/lib/style-ref.ts; plan diagrams are images; wireframes and reports are sealed pages,
+ * src/lib/sealed-page.ts). Development allows inline styles for Next's dev overlay. */
 export function contentSecurityPolicy(nonce: string, dev = process.env.NODE_ENV === "development"): string {
   return [
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${dev ? " 'unsafe-eval'" : ""}`,
-    "style-src 'self' 'unsafe-inline'",
+    `style-src 'self'${dev ? " 'unsafe-inline'" : ""}`,
     "img-src 'self' data: blob:",
     "font-src 'self'",
     "object-src 'none'",

@@ -1,4 +1,3 @@
-import Image from "next/image";
 import { COMPANY, COMPANY_URL, GITHUB_URL, PRODUCT_NAME } from "@/lib/brand";
 
 // Brand lockup + attribution are Bancroftway's trademarks (TRADEMARKS.md); keep them in ratifyr builds.
@@ -16,7 +15,7 @@ export function BrandFooter({ license }: { license?: React.ReactNode }) {
       {/* §2.3 clearspace: the footer padding (6px) + the lockup file's own margin is ≥ 25 % of the
           mark's width (~15px mark -> 4px). Lockup stays 2rem: 120px minimum width = 32px tall. */}
       <a href={COMPANY_URL} target="_blank" rel="noreferrer" className="shrink-0 rounded-lg">
-        <Image src="/brand/lockup-dark.svg" alt={COMPANY} width={120} height={32} className="h-8 w-auto" />
+        <img src="/brand/lockup-dark.svg" alt={COMPANY} width={120} height={32} loading="lazy" decoding="async" className="h-8 w-auto" />
       </a>
       <p className="order-last basis-full text-center sm:order-none sm:basis-auto">
         {PRODUCT_NAME} · Built by {COMPANY} · © {new Date().getFullYear()}

@@ -114,7 +114,7 @@ export default function HealthReportPage() {
 
   return (
     <div className="mx-auto w-[96vw] space-y-4 py-6">
-      <ReportFrame html={job.html} />
+      <ReportFrame src={downloadHref("page")} />
       <div className="flex gap-2 border-t border-border pt-4">
         {downloads
           .filter(([, , available]) => available)

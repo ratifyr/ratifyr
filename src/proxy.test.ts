@@ -75,4 +75,11 @@ describe("Content-Security-Policy", () => {
     expect(contentSecurityPolicy("n", true)).toContain("'nonce-n' 'strict-dynamic' 'unsafe-eval'");
     expect(contentSecurityPolicy("n", false)).not.toContain("unsafe-eval");
   });
+
+  it("allows inline styles only in development, for Next's dev overlay", async () => {
+    const { contentSecurityPolicy } = await import("./proxy");
+    expect(contentSecurityPolicy("n", false)).toContain("style-src 'self';");
+    expect(contentSecurityPolicy("n", false)).not.toContain("unsafe-inline");
+    expect(contentSecurityPolicy("n", true)).toContain("style-src 'self' 'unsafe-inline';");
+  });
 });

@@ -2,9 +2,8 @@ import { createCatalog } from "@copilotkit/a2ui-renderer";
 import type { ReactElement, ReactNode } from "react";
 import { z } from "zod";
 import { CATALOG_ID } from "@/lib/a2ui-surface-ids";
-import { MermaidDiagram } from "@/components/MermaidDiagram";
 import { typo } from "@/lib/typography";
-
+import { useWorkflowThreadId } from "@/lib/workflow-thread-context";
 
 // Mirrors agent/src/schemas.py field-for-field (SPECIFICATION.md Section 4).
 // Field names are snake_case to match the Pydantic JSON dump verbatim.
@@ -127,16 +126,14 @@ const WireframeSchema = z.object({
   ac_ids: z.array(z.string()).optional().default([]),
 });
 
-// Rendered client-side from `mermaid_source` (mermaid.js, same engine the backend's mmdc CLI
-// uses to validate syntax at verify time) -- self-contained like a wireframe's inline HTML, no
-// fetch/proxy/push-state dependency: the diagram always reflects exactly the draft being
-// reviewed, committed or not. An earlier version fetched the server-rendered SVG through the
-// raw-content proxy instead; that meant a not-yet-pushed commit 404'd (found live 2026-09-01,
-// right after this exact feature shipped) and the diagram simply never appeared.
+// `svg` is the drawing the plan's verify made with mmdc (diagram_gate._render_one), carried in the plan itself:
+// no fetch, so a diagram not yet pushed still shows, and no diagram engine or inline style in the page. A draft
+// not yet verified, or a diagram over the size cap, has none and shows its Mermaid source.
 const PlanDiagramSchema = z.object({
   name: z.string(),
   kind: z.string(),
   mermaid_source: z.string().optional().default(""),
+  svg: z.string().optional(),
 });
 
 const ImplementationPlanSchema = z.object({
@@ -475,11 +472,6 @@ export function SpecificationSurfaceRenderer({
   );
 }
 
-/** .ai-dev-workflow/plan/diagrams/<name>.svg -- the exact path agent/src/gates/diagram_gate.py's
- * DIAGRAMS_DIR writes to and commits -- but display renders `mermaid_source` directly via
- * MermaidDiagram (client-side, no fetch), so that file only ever matters for someone browsing
- * the repo/branch directly, not for this view. */
-
 export function PlanSurfaceRenderer({
   plan,
 }: {
@@ -554,10 +546,7 @@ export function PlanSurfaceRenderer({
       {/* Diagrams (user, 2026-08-31, found live: the audit confirmed a Mermaid diagram was
           syntactically valid, but nothing in this view ever rendered `plan.diagrams` at all --
           confirmed via the sandbox that the file genuinely exists, purely a missing surface).
-          Rendered client-side from `mermaid_source` (user, 2026-09-01) -- an earlier version
-          fetched the backend's rendered SVG through the raw-content proxy, which 404'd for any
-          diagram not yet PUSHED to the branch (found live within minutes of shipping it) and
-          could lag a commit behind the draft on screen either way. */}
+          An image of the SVG verify drew: an SVG image runs no script and loads nothing. */}
       {plan.diagrams.status === "present" && (
         <div>
           <h4 className="text-sm font-medium">Diagrams</h4>
@@ -567,7 +556,17 @@ export function PlanSurfaceRenderer({
                 <p className="mb-1 font-mono text-xs text-muted-foreground">
                   {d.name} <span className="text-muted-foreground">({d.kind})</span>
                 </p>
-                <MermaidDiagram source={d.mermaid_source} name={d.name} />
+                {d.svg ? (
+                  <img
+                    src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(d.svg)}`}
+                    alt={`${d.name} diagram`}
+                    className="max-w-full"
+                  />
+                ) : (
+                  <pre className="max-w-full overflow-x-auto whitespace-pre-wrap font-mono text-xs text-muted-foreground">
+                    {d.mermaid_source}
+                  </pre>
+                )}
               </div>
             ))}
           </div>
@@ -580,7 +579,7 @@ export function PlanSurfaceRenderer({
           <p className="mt-1 text-xs text-muted-foreground">Click a thumbnail to open the full-size wireframe in a new tab.</p>
           <div className="mt-2 flex flex-wrap gap-3">
             {plan.wireframes.values.map((wf) => (
-              <WireframeThumbnail key={wf.screen} screen={wf.screen} htmlSource={wf.html_source} acIds={wf.ac_ids} />
+              <WireframeThumbnail key={wf.screen} screen={wf.screen} acIds={wf.ac_ids} />
             ))}
           </div>
         </div>
@@ -589,58 +588,50 @@ export function PlanSurfaceRenderer({
   );
 }
 
-/** Sandboxed thumbnail of a self-contained HTML wireframe. The empty `sandbox` attribute blocks
- * scripts and same-origin access; pointer-events are disabled on the iframe so the overlay
- * button gets the click. The gate's server-side denylist is hygiene only -- the sandbox
- * attribute here is the actual security boundary. Never rendered with dangerouslySetInnerHTML.
- *
- * Full-size view: a blob URL inherits the app's origin, so the wireframe HTML is NEVER the blob
- * document itself -- markup that slipped the gate would otherwise run app-origin script in the
- * new tab. Instead the blob is a trusted static shell whose only dynamic content is the
- * wireframe entity-escaped into a sandbox="" iframe srcdoc: same confinement as the thumbnail. */
+/** Thumbnail of a self-contained HTML wireframe, framed from its sealed page (src/lib/sealed-page.ts): a sandboxed
+ * page of its own on the app's origin, with no script, form or same-origin access, where the wireframe's inline
+ * styles apply. A srcdoc or blob: frame would take the app page's policy, which allows no inline style. The frame's
+ * own `sandbox` attribute holds the same line. Pointer-events are off on the iframe so the overlay link gets the
+ * click; the link opens the same page full-size. Outside a session (no thread) there is no page to frame. */
 function WireframeThumbnail({
   screen,
-  htmlSource,
   acIds,
 }: {
   screen: string;
-  htmlSource: string;
   /** Acceptance Criteria this screen is evidence for (user requirement 2026-08-31) -- rendered
    * below the thumbnail, same "fulfils …" convention as a plan step's own ac_ids. */
   acIds?: string[];
 }) {
-  function openFullSize() {
-    const escaped = htmlSource.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
-    const shell =
-      `<!doctype html><html><head><meta charset="utf-8"><title>${screen} wireframe</title>` +
-      `<style>html,body{margin:0;height:100%}iframe{border:0;width:100%;height:100%}</style></head>` +
-      `<body><iframe sandbox="" srcdoc="${escaped}"></iframe></body></html>`;
-    const url = URL.createObjectURL(new Blob([shell], { type: "text/html" }));
-    window.open(url, "_blank", "noopener");
-  }
+  const threadId = useWorkflowThreadId();
+  const href = threadId
+    ? `/api/sessions/${encodeURIComponent(threadId)}/wireframes/${encodeURIComponent(screen)}`
+    : undefined;
   return (
     // Fixed width: a long "fulfils" line wraps instead of stretching the card.
     <div className="flex w-72 flex-col gap-1">
       {/* design-ok: the whole wireframe thumbnail is the target (a ui-panel card, far above 24px) */}
-      <button
-        type="button"
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
         className="group relative block h-[11.25rem] w-72 overflow-hidden ui-panel text-left hover:border-foreground/40"
-        onClick={openFullSize}
         title={`Open ${screen} wireframe full-size`}
       >
         {/* Laid out at a desktop viewport (80rem x 50rem) and scaled to the card (0.225 = 18rem /
             80rem), so the thumbnail shows the whole screen, not its top-left corner at full size. */}
-        <iframe
-          sandbox=""
-          srcDoc={htmlSource}
-          className="pointer-events-none absolute left-0 top-0 h-[50rem] w-[80rem] origin-top-left scale-[0.225]"
-          tabIndex={-1}
-          aria-hidden
-        />
+        {href && (
+          <iframe
+            sandbox=""
+            src={href}
+            className="pointer-events-none absolute left-0 top-0 h-[50rem] w-[80rem] origin-top-left scale-[0.225]"
+            tabIndex={-1}
+            aria-hidden
+          />
+        )}
         <span className="absolute inset-x-0 bottom-0 bg-primary/70 px-2 py-1 font-mono text-xs text-primary-foreground">
           {screen}
         </span>
-      </button>
+      </a>
       {(acIds ?? []).length > 0 && (
         <p className="font-mono text-xs text-muted-foreground">fulfils {(acIds ?? []).join(", ")}</p>
       )}

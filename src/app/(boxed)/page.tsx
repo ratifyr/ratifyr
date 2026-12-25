@@ -1,4 +1,3 @@
-import Image from "next/image";
 import { redirect } from "next/navigation";
 import { auth, signIn } from "@/auth";
 import { COMPANY, COMPANY_URL, PRODUCT_NAME } from "@/lib/brand";
@@ -74,12 +73,14 @@ export default async function Home() {
       {/* Hero (§5): Fog, 96–128px vertical air, eyebrow / headline with ONE ember phrase / subcopy,
           one primary CTA + one secondary. The badge mark sits right as a faint watermark. */}
       <section className={`relative isolate overflow-hidden ${SECTION} py-24 lg:py-32`}>
-        <Image
+        <img
           src="/brand/mark.svg"
           alt=""
           aria-hidden
           width={512}
           height={512}
+          loading="lazy"
+          decoding="async"
           className="pointer-events-none absolute top-1/2 -right-[4vw] -z-10 hidden w-[min(40vw,32rem)] -translate-y-1/2 opacity-[0.07] lg:block"
         />
         <p className="font-mono text-xs uppercase tracking-[0.18em] text-ember-deep">

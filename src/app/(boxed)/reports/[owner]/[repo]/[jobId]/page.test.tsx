@@ -69,7 +69,7 @@ describe("HealthReportPage", () => {
       await vi.advanceTimersByTimeAsync(15_000); // 30s: completed
     });
     expect(await screen.findByTitle("Metrics report")).toBeTruthy();
-    expect(screen.getByTitle("Metrics report").getAttribute("srcdoc")).toBe("<p>report</p>");
+    expect(screen.getByTitle("Metrics report").getAttribute("src")).toBe("/api/health-reports/job%201?format=page");
     expect(screen.getByText("Download report").getAttribute("href")).toBe("/api/health-reports/job%201?format=html");
     expect(screen.getByText("Download SARIF").getAttribute("href")).toBe("/api/health-reports/job%201?format=sarif");
     expect(screen.queryByText("Download SBOM")).toBeNull(); // no SBOM in this job

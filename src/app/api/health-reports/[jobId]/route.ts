@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { agentFetch } from "@/lib/agent-client";
+import { sealedPage } from "@/lib/sealed-page";
 import { hasRepoAccess, isAuthenticated } from "@/lib/session-access";
 
 /** ?format= -> [job field, content type, file suffix]. A closed list: nothing else is ever served as a file. */
@@ -29,7 +30,8 @@ const DOWNLOAD_HEADERS = {
  * `?format=html|sarif|sbom` answers the same job as a file download (Content-Disposition:
  * attachment) instead of JSON: the page's download links and the report's own Details links
  * (agent metrics_report._links, light scope) both point here. Nothing builds or opens a blob: URL
- * (spec 2026-10-08 §4.2).
+ * (spec 2026-10-08 §4.2). `?format=page` answers the report as a sealed page (src/lib/sealed-page.ts) for the
+ * report page's frame.
  */
 export async function GET(request: Request, { params }: { params: Promise<{ jobId: string }> }) {
   if (!(await isAuthenticated())) {
@@ -39,7 +41,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ jobI
   const format = new URL(request.url).searchParams.get("format");
   // Own keys only: `?format=constructor` must 404, not reach an inherited Object.prototype value.
   const download = format != null && Object.hasOwn(DOWNLOADS, format) ? DOWNLOADS[format] : null;
-  if (format != null && !download) {
+  const page = format === "page";
+  if (format != null && !download && !page) {
     return NextResponse.json({ error: "not found" }, { status: 404, headers: DOWNLOAD_HEADERS });
   }
 
@@ -54,6 +57,11 @@ export async function GET(request: Request, { params }: { params: Promise<{ jobI
   const job = (await response.json()) as { owner: string; repo: string; [key: string]: unknown };
   if (!(await hasRepoAccess(job.owner, job.repo))) {
     return NextResponse.json({ error: "not found" }, { status: 404 });
+  }
+  if (page) {
+    return typeof job.html === "string"
+      ? sealedPage(job.html, { popups: true })
+      : NextResponse.json({ error: "not found" }, { status: 404, headers: DOWNLOAD_HEADERS });
   }
   if (!download) {
     return NextResponse.json(job);

@@ -8,6 +8,7 @@ import { terminateSession } from "@/lib/agent-client";
 import { useFetchedPipeline } from "@/lib/pipeline";
 import { pollWithFocus } from "@/lib/poll";
 import type { Session } from "@/lib/session-types";
+import { styleRef } from "@/lib/style-ref";
 
 const STATUS_BADGE: Record<Session["status"], string> = {
   completed: "bg-success-tint text-foreground",
@@ -42,7 +43,7 @@ function ProgressIndicator({ currentStage }: { currentStage: string | null }) {
         <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
           <div
             className="h-full rounded-full bg-info transition-all"
-            style={{ width: `${((index + 1) / total) * 100}%` }}
+            ref={styleRef({ width: `${((index + 1) / total) * 100}%` })}
           />
         </div>
       )}

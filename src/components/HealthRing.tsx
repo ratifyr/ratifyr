@@ -1,5 +1,6 @@
 import type { ScanSummary } from "@/lib/workflow-types";
 import { typo } from "@/lib/typography";
+import { styleRef } from "@/lib/style-ref";
 
 /** Human labels for repo_scan.py's health subscore keys, in weight order. */
 const HEALTH_SUBSCORE_LABELS: ReadonlyArray<[key: string, label: string]> = [
@@ -174,7 +175,7 @@ export function HealthBreakdown({
               <li key={key} id={`subscore-${key}`} className={`${typo.meta} flex justify-between gap-2 text-muted-foreground`}>
                 <span>{label}</span>
                 <span>
-                  <span style={{ color: healthColor(value) }} className="font-medium">{Math.round(value)}</span>
+                  <span ref={styleRef({ color: healthColor(value) })} className="font-medium">{Math.round(value)}</span>
                   {weight != null && <span className="text-muted-foreground/70"> ×{displayWeights.get(key)}%</span>}
                 </span>
               </li>

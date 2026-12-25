@@ -1,6 +1,7 @@
 "use client";
 
 import { typo } from "@/lib/typography";
+import { styleRef } from "@/lib/style-ref";
 
 /** Server-built view model (agent design_preview) -- rendered as given, nothing derived here. */
 export type DesignPreviewModel = {
@@ -77,7 +78,7 @@ export function DesignPreview({
               <div key={c.name} className={`flex items-center gap-2 ${typo.meta}`}>
                 <span
                   className="inline-block h-5 w-5 rounded border border-border"
-                  style={{ background: c.value }}
+                  ref={styleRef({ background: c.value })}
                   aria-hidden
                 />
                 <span className="font-mono">

@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { render, screen, within } from "@testing-library/react";
 import type { ReactElement } from "react";
 import {
   ChangeBadge,
@@ -13,15 +13,11 @@ import {
   type Specification,
 } from "./catalog";
 import { CATALOG_ID } from "@/lib/a2ui-surface-ids";
+import { WorkflowThreadProvider } from "@/lib/workflow-thread-context";
 
 // createCatalog is CopilotKit's registry; capture what the catalog registers instead of loading it.
 vi.mock("@copilotkit/a2ui-renderer", () => ({
   createCatalog: (definitions: unknown, renderers: unknown, options: unknown) => ({ definitions, renderers, options }),
-}));
-vi.mock("@/components/MermaidDiagram", () => ({
-  MermaidDiagram: ({ source, name }: { source: string; name: string }) => (
-    <pre data-testid={`diagram-${name}`}>{source}</pre>
-  ),
 }));
 
 const RAW_SPEC = {
@@ -85,7 +81,13 @@ const RAW_PLAN = {
     { id: "S2", description: "Remove printing", removes_ids: ["US-0009", "US-0009.1"] },
   ],
   risk_notes: { status: "present", values: ["Migration on a live table"] },
-  diagrams: { status: "present", values: [{ name: "flow", kind: "flowchart", mermaid_source: "graph TD; A-->B" }] },
+  diagrams: {
+    status: "present",
+    values: [
+      { name: "flow", kind: "flowchart", mermaid_source: "graph TD; A-->B", svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>A & B</text></svg>' },
+      { name: "draft", kind: "er", mermaid_source: "erDiagram\n  A ||--o{ B : has" },
+    ],
+  },
   wireframes: { status: "present", values: [{ screen: "Notes list", html_source: '<p class="x">A & B</p>', ac_ids: ["US-0001.1"] }] },
   scaffold_provided_criteria: [{ ac_id: "US-0003.1", reason: "Sign-in ships with the template" }],
 };
@@ -230,13 +232,18 @@ describe("PlanSurfaceRenderer", () => {
     expect(within(second).queryByText(/fulfils/)).toBeNull();
   });
 
-  it("lists scaffold criteria, risk notes and renders each diagram from its source", () => {
+  it("lists scaffold criteria, risk notes and shows each drawn diagram as an image, else its source", () => {
     render(<PlanSurfaceRenderer plan={plan} />);
     expect(screen.getByText("Provided by the Scaffold")).toBeTruthy();
     expect(screen.getByText("US-0003.1").parentElement?.textContent).toBe("US-0003.1 Sign-in ships with the template");
     expect(screen.getByText("Migration on a live table")).toBeTruthy();
     expect(screen.getByText("(flowchart)")).toBeTruthy();
-    expect(screen.getByTestId("diagram-flow").textContent).toBe("graph TD; A-->B");
+    const img = screen.getByAltText("flow diagram") as HTMLImageElement;
+    expect(decodeURIComponent(img.getAttribute("src") ?? "")).toBe(
+      'data:image/svg+xml;charset=utf-8,<svg xmlns="http://www.w3.org/2000/svg"><text>A & B</text></svg>',
+    );
+    expect(screen.queryByAltText("draft diagram")).toBeNull();
+    expect(screen.getByText(/erDiagram/).textContent).toBe("erDiagram\n  A ||--o{ B : has");
   });
 
   it("omits absent sections", () => {
@@ -256,32 +263,29 @@ describe("PlanSurfaceRenderer", () => {
     }
   });
 
-  it("renders wireframes in a sandboxed frame and opens them full-size inside a sandboxed shell", async () => {
-    const blobs: Blob[] = [];
-    const createObjectURL = vi.fn((b: Blob) => {
-      blobs.push(b);
-      return "blob:wireframe";
-    });
-    const original = URL.createObjectURL;
-    URL.createObjectURL = createObjectURL;
-    onTestFinished(() => {
-      URL.createObjectURL = original;
-    });
-    const open = vi.spyOn(window, "open").mockImplementation(() => null);
-    render(<PlanSurfaceRenderer plan={plan} />);
-
+  it("frames each wireframe from its sealed page and links the same page full-size", () => {
+    render(
+      <WorkflowThreadProvider threadId="thread/1">
+        <PlanSurfaceRenderer plan={plan} />
+      </WorkflowThreadProvider>,
+    );
     const thumb = screen.getByTitle("Open Notes list wireframe full-size");
+    const page = "/api/sessions/thread%2F1/wireframes/Notes%20list";
+    expect(thumb.getAttribute("href")).toBe(page);
+    expect(thumb.getAttribute("target")).toBe("_blank");
+    expect(thumb.getAttribute("rel")).toBe("noopener noreferrer");
     const frame = thumb.querySelector("iframe") as HTMLIFrameElement;
     expect(frame.getAttribute("sandbox")).toBe("");
-    expect(frame.getAttribute("srcdoc")).toBe('<p class="x">A & B</p>');
+    expect(frame.getAttribute("src")).toBe(page);
+    expect(frame.getAttribute("srcdoc")).toBeNull();
     expect(screen.getAllByText("fulfils US-0001.1")).toHaveLength(2);
+  });
 
-    fireEvent.click(thumb);
-    expect(open).toHaveBeenCalledWith("blob:wireframe", "_blank", "noopener");
-    const shell = await blobs[0].text();
-    expect(blobs[0].type).toBe("text/html");
-    expect(shell).toContain("<title>Notes list wireframe</title>");
-    expect(shell).toContain('<iframe sandbox="" srcdoc="<p class=&quot;x&quot;>A &amp; B</p>"></iframe>');
+  it("outside a session a wireframe shows its name and no frame", () => {
+    render(<PlanSurfaceRenderer plan={plan} />);
+    const thumb = screen.getByTitle("Open Notes list wireframe full-size");
+    expect(thumb.getAttribute("href")).toBeNull();
+    expect(thumb.querySelector("iframe")).toBeNull();
   });
 });
 

@@ -76,6 +76,7 @@ from .graph import graph
 from .gates.checks import CODE_GEN_MODES, resolve_code_gen_mode
 from .pipeline_layout import PIPELINE
 from .run_events import RunEvent, RunEventType
+from .schemas import presence_values
 from .sandbox import get_sandbox_provider, registry
 
 logger = logging.getLogger(__name__)
@@ -993,6 +994,39 @@ async def get_metrics_report(session_id: str, request: Request) -> MetricsReport
         if owner and repo and branch else None
     )
     return MetricsReportResponse(html=None, notice=_METRICS_REPORT_LEGACY_NOTICE, legacy_href=legacy_href)
+
+
+def _plan_wireframe_html(values: dict[str, Any], screen: str) -> str | None:
+    """The HTML of the Plan's wireframe `screen`, from the draft under review, else the approved Plan -- the
+    order the Plan tab shows them in (AuditedStageView). None when neither has that screen. Pure."""
+    plan = (values.get("stages") or {}).get("plan") or {}
+    for document in (plan.get("draft"), plan.get("approved_content")):
+        for wireframe in presence_values((document or {}).get("wireframes")):
+            if isinstance(wireframe, dict) and wireframe.get("screen") == screen and isinstance(wireframe.get("html_source"), str):
+                return wireframe["html_source"]
+    return None
+
+
+class PlanWireframeResponse(BaseModel):
+    """One wireframe's HTML, for the app's sealed wireframe page."""
+
+    html: str
+
+
+@router.get("/{session_id}/plan-wireframes/{screen}", response_model=PlanWireframeResponse)
+async def get_plan_wireframe(session_id: str, screen: str, request: Request) -> PlanWireframeResponse:
+    """One Plan wireframe's HTML, read from the checkpoint. The app serves it as a page of its own, under a policy
+    that lets the wireframe's inline styles apply and nothing else run (src/lib/sealed-page.ts): inside the app's
+    page it would take the app's stricter policy. JSON here, like the Metrics Report. Session access is the Next
+    route's check; here, the shared secret."""
+    _check_shared_secret(request)
+    if await session_store.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    state = await graph.aget_state({"configurable": {"thread_id": session_id}})
+    html = _plan_wireframe_html(state.values or {}, screen)
+    if html is None:
+        raise HTTPException(status_code=404, detail="wireframe not found")
+    return PlanWireframeResponse(html=html)
 
 
 @router.get("/{session_id}/events/{seq}/io", response_model=RunEventIoResponse)
@@ -4445,6 +4479,7 @@ def _demo_new_ticket_shaped_request(original_get_runtime_auth_token, _FakeReques
 
         _demo_review_endpoints()
         _demo_metrics_report_endpoint()
+        _demo_plan_wireframe_endpoint()
         _demo_sandbox_in_use_elsewhere()
     _demo_new_ticket_shaped_request_part2()
 
@@ -5344,6 +5379,54 @@ def _demo_zap_filters(gov_client: Any, base: dict[str, Any], gov_perms: Any, gov
             assert "tok-SECRET-9" not in repr(warned.call_args_list), warned.call_args_list
         assert [p and p.admin for p in gov_view_perms] == [True, None, None, None, None, None], gov_view_perms
     _demo_zap_filters_part2()
+
+
+def _demo_plan_wireframe_endpoint() -> None:
+    """GET /sessions/{id}/plan-wireframes/{screen}: the draft's wireframe before the approved Plan's, 404 for an
+    unknown session or screen, and the shared secret enforced."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    def wireframes(*pairs: tuple[str, str]) -> dict[str, Any]:
+        """A Plan document holding the given (screen, html) wireframes."""
+        return {"wireframes": {"status": "present", "values": [{"screen": s, "html_source": h} for s, h in pairs]}}
+
+    values = {"stages": {"plan": {"draft": wireframes(("login", "<p>draft</p>")),
+                                  "approved_content": wireframes(("login", "<p>old</p>"), ("home", "<p>home</p>"))}}}
+    assert _plan_wireframe_html(values, "login") == "<p>draft</p>"
+    assert _plan_wireframe_html(values, "home") == "<p>home</p>"
+    assert _plan_wireframe_html(values, "missing") is None
+    assert _plan_wireframe_html({}, "login") is None
+    assert _plan_wireframe_html({"stages": {"plan": {"draft": {"wireframes": [{"screen": "x", "html_source": 1}]}}}}, "x") is None
+
+    async def fake_get_session(session_id: str) -> dict[str, Any] | None:
+        """Only session 's1' exists."""
+        return {"session_id": "s1"} if session_id == "s1" else None
+
+    async def fake_aget_state(_config: dict[str, Any]) -> Any:
+        """The canned checkpoint."""
+        return SimpleNamespace(values=values)
+
+    real_secret = os.environ.get("AIDW_AGENT_SHARED_SECRET")
+    os.environ["AIDW_AGENT_SHARED_SECRET"] = "demo-secret"
+    app = FastAPI()
+    app.include_router(router)
+    try:
+        with patch.object(session_store, "get_session", fake_get_session), patch.object(graph, "aget_state", fake_aget_state):
+            client = TestClient(app, headers={"x-aidw-secret": "demo-secret"})
+            ok = client.get("/sessions/s1/plan-wireframes/login")
+            assert ok.status_code == 200 and ok.json() == {"html": "<p>draft</p>"}, ok.text
+            assert client.get("/sessions/s1/plan-wireframes/nope").status_code == 404
+            assert client.get("/sessions/s2/plan-wireframes/login").status_code == 404
+            assert TestClient(app).get("/sessions/s1/plan-wireframes/login").status_code == 401, "shared secret required"
+    finally:
+        if real_secret is None:
+            os.environ.pop("AIDW_AGENT_SHARED_SECRET", None)
+        else:
+            os.environ["AIDW_AGENT_SHARED_SECRET"] = real_secret
 
 
 def _demo_metrics_report_endpoint() -> None:

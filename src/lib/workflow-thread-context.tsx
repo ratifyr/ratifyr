@@ -41,3 +41,8 @@ export function useWorkflowThread(): WorkflowThreadValue {
   }
   return value;
 }
+
+/** The session id, or null outside a WorkflowThreadProvider (CopilotKit's own A2UI renderer sits above it). */
+export function useWorkflowThreadId(): string | null {
+  return useContext(WorkflowThreadContext)?.threadId ?? null;
+}

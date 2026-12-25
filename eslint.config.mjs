@@ -16,6 +16,14 @@ const eslintConfig = defineConfig([
     // code -- linting it turned the CI `lint` gate red on files this config was never meant for.
     "agent/**",
   ]),
+  // next/image writes style="color:transparent" on every image, a style attribute the app's CSP blocks
+  // (src/proxy.ts: style-src 'self'). The app's images are SVGs it would not optimize anyway: plain <img>.
+  {
+    rules: {
+      "@next/next/no-img-element": "off",
+      "no-restricted-imports": ["error", { paths: [{ name: "next/image", message: "It writes a style attribute the CSP blocks: use <img>." }] }],
+    },
+  },
 ]);
 
 export default eslintConfig;

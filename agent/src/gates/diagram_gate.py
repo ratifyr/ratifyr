@@ -16,6 +16,7 @@ differently, but this distinction itself is unverified in practice.
 from __future__ import annotations
 
 import logging
+import re
 import shlex
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Callable
@@ -23,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import json
 
 from .. import (
-    access_matrix, access_rules, chat_model, git_ops, repo_files, session_store, spec_ledger, workflow_persistence,
+    access_matrix, access_rules, chat_model, config, git_ops, repo_files, session_store, spec_ledger, workflow_persistence,
 )
 from ..sandbox.provider import SandboxProvider
 from ..schemas import AccessRulesFile
@@ -313,6 +314,24 @@ def _step_liveness_problem(step_id: str, ac_ids: list[str], by_id: dict[Any, dic
 # to as well, for the same reason.
 
 
+_SVG_ROOT = re.compile(r"<svg\b[^>]*>")
+_VIEW_BOX_SIZE = re.compile(r'\sviewBox="[-\d.]+[ ,]+[-\d.]+[ ,]+([\d.]+)[ ,]+([\d.]+)"')
+_SIZE_ATTR = re.compile(r'\s(?:width|height)="[^"]*"')
+
+
+def _sized_svg(svg: str) -> str:
+    """The SVG with its root sized to its viewBox. mmdc draws `width="100%"` (fit to the page it was drawn on); shown
+    as an <img>, that has no size of its own and collapses to nothing in a box that shrinks to fit. Unchanged when the
+    root has no viewBox. Pure."""
+    root = _SVG_ROOT.search(svg)
+    size = _VIEW_BOX_SIZE.search(root.group(0)) if root else None
+    if root is None or size is None:
+        return svg
+    tag = _SIZE_ATTR.sub("", root.group(0))
+    tag = f'<svg width="{size.group(1)}" height="{size.group(2)}"{tag[len("<svg"):]}'
+    return svg[: root.start()] + tag + svg[root.end():]
+
+
 async def _render_one(provider: SandboxProvider, thread_id: str, diagram: dict[str, Any]) -> DiagramRenderOutcome:
     """Renders one plan diagram with the image's mmdc: the platform writes the .mmd source, mmdc runs as
     agent:verify from / on absolute paths, and the shared classifier sorts the result into ok, a syntax failure
@@ -365,6 +384,13 @@ async def _render_one(provider: SandboxProvider, thread_id: str, diagram: dict[s
     # Expecting ..." at the TOP of its output; a plain tail-only slice would throw that away,
     # leaving only the puppeteer stack this file already documents as useless.
     is_infra, stderr_tail = classify_render_output(result.ok, raw_output)
+    if result.ok:
+        # The Plan view shows this SVG as an image: drawn here, the browser needs no diagram engine and
+        # the page no inline styles. In-place on the draft, like the wireframes' preview_url.
+        svg = await repo_files.read_repo_file(provider, thread_id, svg_path)
+        diagram.pop("svg", None)
+        if svg and len(svg) <= config.PLAN_DIAGRAM_SVG_MAX_CHARS:
+            diagram["svg"] = _sized_svg(svg)
     return DiagramRenderOutcome(
         name=name, ok=result.ok, is_infra_failure=is_infra, stderr_tail=stderr_tail
     )
@@ -640,6 +666,7 @@ def _demo_check_wireframe_ac_ids(render_plan_markdown) -> None:
     # `/` on absolute paths (puppeteer loads a config file found from its cwd upward).
     import asyncio as _aio
     from types import SimpleNamespace as _NS
+    from unittest.mock import patch
 
     from ..sandbox.provider import sandbox_command
 
@@ -654,16 +681,30 @@ def _demo_check_wireframe_ac_ids(render_plan_markdown) -> None:
             first word) with its user, and succeeds."""
             sandbox_command(command, runs_as=kw.get("runs_as"))  # past R2's refusals
             self.calls.append((command if kw.get("runs_as") == "agent:verify" else command.split()[0], kw.get("runs_as")))
-            return _NS(ok=True, returncode=0, stdout="", stderr="")
+            return _NS(ok=True, returncode=0, stdout="<svg>arch</svg>" if command.startswith("cat ") else "", stderr="")
 
     rec = _RenderRec()
-    outcome = _aio.run(_render_one(rec, "t", {"name": "arch", "mermaid_source": "erDiagram\n  A ||--o{ B : has"}))  # type: ignore[arg-type]
+    arch = {"name": "arch", "mermaid_source": "erDiagram\n  A ||--o{ B : has", "svg": "<svg>stale</svg>"}
+    outcome = _aio.run(_render_one(rec, "t", arch))  # type: ignore[arg-type]
     assert outcome.ok and rec.calls == [
         ("/opt/aidw/bin/tree-write", "platform"),
         ("cd / && /usr/bin/mmdc -i /workspace/repo/.ai-dev-workflow/plan/diagrams/arch.mmd "
          "-o /workspace/repo/.ai-dev-workflow/plan/diagrams/arch.svg "
          "-p /opt/ai-dev-workflow-plugins/mermaid-puppeteer-config.json 2>&1", "agent:verify"),
+        ("cat .ai-dev-workflow/plan/diagrams/arch.svg", "agent:verify"),
     ], rec.calls
+    # The drawn SVG replaces the last lap's on the draft; one over the size cap stays out of it.
+    assert arch["svg"] == "<svg>arch</svg>", arch
+    # Sized from the viewBox: as an <img>, mmdc's width="100%" would collapse to nothing.
+    mmdc_root = '<svg id="my-svg" width="100%" xmlns="http://www.w3.org/2000/svg" style="max-width: 776.281px;" viewBox="0 0 776.28125 188.9">'
+    assert _sized_svg(mmdc_root + "<g/></svg>") == (
+        '<svg width="776.28125" height="188.9" id="my-svg" xmlns="http://www.w3.org/2000/svg" style="max-width: 776.281px;" '
+        'viewBox="0 0 776.28125 188.9"><g/></svg>'
+    ), _sized_svg(mmdc_root)
+    assert _sized_svg('<svg width="100%"><rect width="5"/></svg>') == '<svg width="100%"><rect width="5"/></svg>'
+    with patch.object(config, "PLAN_DIAGRAM_SVG_MAX_CHARS", 3):
+        _aio.run(_render_one(_RenderRec(), "t", arch))  # type: ignore[arg-type]
+    assert "svg" not in arch, arch
 
     _demo_verify_checks()
     print("diagram_gate wireframe self-check: all assertions passed")

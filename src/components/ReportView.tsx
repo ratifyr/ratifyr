@@ -74,7 +74,7 @@ function ReportViewImpl({ metricsExitStatus, deltaSummary, filesChanged, screens
       </div>
 
       {report?.html ? (
-        <ReportFrame html={report.html} />
+        <ReportFrame key={metricsExitStatus} src={`/api/sessions/${encodeURIComponent(threadId)}/metrics-report/page`} />
       ) : (
         <p className={`ui-inset px-4 py-3 ${typo.body} text-muted-foreground`}>
           {report?.notice ? (

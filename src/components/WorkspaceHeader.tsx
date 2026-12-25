@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import Image from "next/image";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useSession, signOut } from "next-auth/react";
@@ -32,7 +31,7 @@ export function WorkspaceHeader() {
           empty rows so the header is ~3.3rem instead of 4.5rem at the same artwork size. */}
       <Link href="/select" data-testid="brand-lockup" className="-ml-3.5 flex shrink-0 items-center gap-4 rounded-lg sm:-ml-[1.125rem]">
         <span className="flex h-10 overflow-hidden sm:h-11">
-          <Image src="/brand/lockup-light.svg" alt={COMPANY} width={240} height={64} priority className="-mt-2 h-14 w-auto sm:-mt-[0.625rem] sm:h-16" />
+          <img src="/brand/lockup-light.svg" alt={COMPANY} width={240} height={64} fetchPriority="high" className="-mt-2 h-14 w-auto sm:-mt-[0.625rem] sm:h-16" />
         </span>
         <span aria-hidden className="h-8 w-px bg-mist/60" />
         <span className="font-heading text-base font-semibold leading-none tracking-tight text-foreground">{PRODUCT_NAME}</span>

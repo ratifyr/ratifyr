@@ -397,6 +397,12 @@ _SETTINGS: dict[str, _Setting] = {
         "Higher keeps signatures for bigger repos but may need more than one Read for the agent to take in; lower falls back to the file list sooner.",
         "positive integer (characters)",
     ),
+    "PLAN_DIAGRAM_SVG_MAX_CHARS": _Setting(
+        "int", "AIDW_PLAN_DIAGRAM_SVG_MAX_CHARS", "512000", "truncation",
+        "Largest rendered plan diagram (SVG) kept in the plan for the Plan tab to show as an image.",
+        "Higher shows bigger diagrams as pictures but makes every plan state update larger; a bigger diagram shows its Mermaid source instead.",
+        "positive integer (characters)",
+    ),
     "CODEBASE_MAP_TIMEOUT_SECONDS": _Setting(
         "int", "AIDW_CODEBASE_MAP_TIMEOUT_SECONDS", "120", "sandbox",
         "Time limit for one repomix run inside the sandbox; the map is skipped (never blocking the stage) when it runs over.",

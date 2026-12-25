@@ -23,6 +23,7 @@ import {
 } from "@/lib/workflow-types";
 import { usePipeline } from "@/lib/pipeline";
 import { typo } from "@/lib/typography";
+import { styleRef } from "@/lib/style-ref";
 
 const STATUS_LABEL: Record<string, string> = {
   not_started: "Not started",
@@ -138,7 +139,7 @@ function AuditFindingsNote({ findings }: { findings: string[] }) {
       {anchor &&
         createPortal(
           <ul className={`fixed z-50 max-h-64 w-96 list-disc overflow-auto whitespace-pre-wrap ui-panel p-2 pl-6 text-left ${typo.meta} normal-case leading-relaxed text-foreground shadow-lg`}
-            style={{ top: anchor.top, left: anchor.left }}
+            ref={styleRef({ top: `${anchor.top}px`, left: `${anchor.left}px` })}
           >
             {findings.map((f, i) => (
               <li key={i}>{f}</li>
@@ -294,7 +295,7 @@ function IoPreviewCell({
         createPortal(
           <div
             className={`fixed z-50 max-h-64 w-80 overflow-auto whitespace-pre-wrap ui-panel p-2 text-left ${typo.meta} normal-case leading-relaxed text-foreground shadow-lg`}
-            style={{ top: anchor.top, right: anchor.right }}
+            ref={styleRef({ top: `${anchor.top}px`, right: `${anchor.right}px` })}
           >
             {text === undefined ? "Loading…" : (text ?? "Not available")}
           </div>,

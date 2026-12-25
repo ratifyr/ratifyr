@@ -238,3 +238,7 @@ All notable changes to ratifyr are recorded here. The format follows
 - The web app sends a Content-Security-Policy on every page: scripts run only with a nonce minted for
   that request, and no other site may frame it. Every answer also carries `X-Content-Type-Options:
   nosniff`, a `Referrer-Policy` and `X-Frame-Options: DENY`.
+- Styles, too, come only from the app's own stylesheets: production pages allow no inline style. Plan
+  diagrams are drawn by the platform's Mermaid renderer at the plan check and shown as images (the browser
+  no longer loads Mermaid, and with it the ELK layout engine leaves the web app). Wireframes, the Metrics
+  Report and the Code Health report open as sandboxed pages of their own that run no script.

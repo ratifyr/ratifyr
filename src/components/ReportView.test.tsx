@@ -40,13 +40,14 @@ const DELTA: DeltaSummary = {
 };
 
 describe("ReportView", () => {
-  it("fetches this session's report and shows it in the sandboxed frame", async () => {
+  it("fetches this session's report and frames its sealed page in the sandboxed frame", async () => {
     answer({ html: "<html><body>Report body</body></html>" });
     renderReport();
     expect(fetchMock).toHaveBeenCalledWith("/api/sessions/thread%2F1/metrics-report");
     expect(screen.getByText("Loading the report…")).toBeTruthy();
     const frame = await screen.findByTitle("Metrics report");
-    expect(frame.getAttribute("srcdoc")).toBe("<html><body>Report body</body></html>");
+    expect(frame.getAttribute("src")).toBe("/api/sessions/thread%2F1/metrics-report/page");
+    expect(frame.getAttribute("srcdoc")).toBeNull();
     expect(frame.getAttribute("sandbox")).toBe("allow-popups allow-popups-to-escape-sandbox");
   });
 
