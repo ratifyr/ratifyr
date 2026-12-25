@@ -895,7 +895,7 @@ jobs:
         run: |
           (cd agent && sh fetch-templates.sh && uv sync --frozen)
           npm ci
-      - uses: ratifyr/images/appscan@085833229d3a367080e02ae466078d6042b40148 # appscan 1.1.1
+      - uses: ratifyr/images/appscan@5f98150bd109369962457a931c3a96e90e6097f9 # appscan 1.2.0
         id: scan
         with:
           app-file: appscan.json

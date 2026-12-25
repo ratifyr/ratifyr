@@ -84,9 +84,9 @@ build-constraint-dependencies = [
 # git source of a git dependency's path dependency, and each image carries its packages from one commit.
 # Local development against an images checkout:
 # `uv pip install -e ../../images/report -e ../../images/codescan` (AGENTS.md).
-ratifyr-appscan = { git = "https://github.com/ratifyr/images.git", subdirectory = "appscan", rev = "085833229d3a367080e02ae466078d6042b40148" }
-ratifyr-codescan = { git = "https://github.com/ratifyr/images.git", subdirectory = "codescan", rev = "085833229d3a367080e02ae466078d6042b40148" }
-ratifyr-report = { git = "https://github.com/ratifyr/images.git", subdirectory = "report", rev = "085833229d3a367080e02ae466078d6042b40148" }
+ratifyr-appscan = { git = "https://github.com/ratifyr/images.git", subdirectory = "appscan", rev = "5f98150bd109369962457a931c3a96e90e6097f9" }
+ratifyr-codescan = { git = "https://github.com/ratifyr/images.git", subdirectory = "codescan", rev = "5f98150bd109369962457a931c3a96e90e6097f9" }
+ratifyr-report = { git = "https://github.com/ratifyr/images.git", subdirectory = "report", rev = "5f98150bd109369962457a931c3a96e90e6097f9" }
 
 [tool.pytest.ini_options]
 # Only tests/: the agent root also holds production modules named test_*.py (live-run harnesses).
