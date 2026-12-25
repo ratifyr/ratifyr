@@ -80,6 +80,11 @@
   ],
   "routes": [
     {
+      "path": "/",
+      "access": "anonymous",
+      "tier": "ui"
+    },
+    {
       "path": "/select",
       "access": "signed_in",
       "tier": "ui"
