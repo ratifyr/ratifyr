@@ -315,10 +315,12 @@ async def person_authored(provider: Any, thread_id: str, app: dict[str, Any]) ->
 
 def development_only(app: dict[str, Any], name: str) -> bool:
     """Whether process `name` has no production start of its own (its prod start is its dev start, with no build):
-    its production boot is labelled "development", as a framework with no production server always was (P9)."""
+    its production boot is labelled "development", as a framework with no production server always was (P9). Never
+    one another process serves in production (prod_via): that one is the production server."""
     process = app["processes"][name]
     start = process["start"]
-    return start.get("dev") == start["prod"] and not (process.get("build") or {}).get("prod")
+    return (not process.get("prod_via") and start.get("dev") == start.get("prod")
+            and not (process.get("build") or {}).get("prod"))
 
 
 def _exports(step: appscan_launch.Step, switches: str) -> str:
@@ -341,7 +343,10 @@ def build_command(step: appscan_launch.Step, switches: str) -> str | None:
 
 def boot_command(step: appscan_launch.Step, switches: str) -> str:
     """What starts the step, run from the repository root: the launcher's app mode has loaded the repository's config
-    values, then the step's env is exported, then the switches, last; then the start command. Pure."""
+    values, then the step's env is exported, then the switches, last; then the start command. Pure. A step with no
+    start (prod_via: another process serves it) has nothing to boot: ValueError."""
+    if step["start"] is None:
+        raise ValueError(f"process {step['name']} starts nothing of its own: {step['via']} serves it")
     return _chain(step, switches, step["start"])
 
 
@@ -655,6 +660,19 @@ def _demo_production_gap(app: dict[str, Any]) -> None:
         edited["processes"][first] = {**edited["processes"][first], "cwd": "elsewhere"}
         assert production_gap(edited, [], "nextjs-dotnet") == f"process {first} runs in elsewhere, where app discovery " \
             "found no app: set its cwd to the app's folder", "a changed process is checked; the sample's others pass"
+    web_p = {k: v for k, v in app["processes"]["web"].items() if k != "build"}
+    served = {**app, "processes": {**app["processes"], "web": {**web_p, "start": {"dev": web_p["start"]["dev"]},
+                                                                "prod_via": "api"}}}
+    assert not development_only(served, "web"), "the API is its production server"
+    try:
+        boot_command(steps(served, "prod", {"api": 1, "web": 2}, "/o")[1], "")
+        raise AssertionError("a served step has no boot command")
+    except ValueError as exc:
+        assert "api serves it" in str(exc), exc
+    with patch.object(template_loader, "load_template", lambda rel: json.dumps(served)):
+        assert production_gap(served, [], "angular-dotnet") == "", "a sample's prod_via passes as it is"
+    assert "web must start the way the app in apps/web ships" in production_gap(served, pair), \
+        "a file no person wrote takes prod_via only from its stack's sample"
     rooted = draft([{"path": "apps/web", "likely_class": "web", "start_command": "npm --prefix apps/web run dev"},
                     {"path": "apps/api", "likely_class": "api", "runtime": "dotnet", "framework": "aspnet",
                      "source": "apps/api/src/Api.csproj", "start_command": "cd apps/api && dotnet run"}], [])

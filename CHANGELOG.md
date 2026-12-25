@@ -33,15 +33,20 @@ All notable changes to ratifyr are recorded here. The format follows
   start file, and the repository's CI workflow, `.github/workflows/ratifyr.yml`, from its stack's
   sample (the default branch, ratifyr's own scanner pins, and a repository secret for each startup
   setting a person set in ratifyr; any other is named in the file for a person to add), in one commit.
+  The sign-in settings the platform's test identity provider gave the run's boot (and `AUTH_SECRET`) go
+  into the start file's `config` as startup settings that take a placeholder, so CI, which has no such
+  provider, still starts the app.
   A workflow without ratifyr's marker line is a person's and is left as written; a stack with no
   sample gets none. The platform's broad commits never take a change under `.github/workflows`, and
   self-hosted GitHub Apps now need **Workflows: Read and write** ([SELF_HOSTING.md](SELF_HOSTING.md)). The
   Metrics Report, and so the pull request, shows how the start file differs from its stack's sample and
   whether the run changed it. The app scan's per-framework filters still come from discovery, never
   from the file. The stack
-  templates move to ratifyr/stacks v1.3.0, whose nextjs-dotnet, nextjs-fastapi and nextjs-flask stacks
-  carry a proven sample (`samples/<id>/appscan.json` and `ci.yml`); the agent refuses a templates
-  checkout where a stack has one sample file without the other.
+  templates move to ratifyr/stacks v1.4.0, whose stacks all carry a proven sample
+  (`samples/<id>/appscan.json` and `ci.yml`); the agent refuses a templates checkout where a stack has
+  one sample file without the other. In the angular-dotnet and blazor-dotnet samples the API serves the
+  built web app in production (`prod_via`): the production boot starts only the API and scans the web
+  app as the primary UI on the API's port.
 - **The scan box**: the full check (Code Health and every live-tree scan) runs in a short-lived
   container of its own, started from the pinned ratifyr/images codescan image, with a read-only copy
   of the code, no network and no credentials. Moving the scan image's digest (`AIDW_SCAN_IMAGE`)

@@ -2935,7 +2935,9 @@ def _start_file_plan(app_file: dict[str, Any], ports: dict[str, int]) -> list[di
     """The production boot of the start file on the development boot's ports, in its order: per process its build
     (its out dir cleared first) and start with the production switches set last (P21), its log, its readiness, its
     tier and whether it is the primary -- the shape _production_plan gives. A process with no production start of
-    its own (start_file.development_only) boots its development command, labelled "development" (P9). Pure."""
+    its own (start_file.development_only) boots its development command, labelled "development" (P9). A process
+    another one serves in production (prod_via: no start of its own) boots nothing: its entry, on that server's port
+    and log, is waited for and scanned there. Pure."""
     prod = start_file.steps(app_file, "prod", ports, PROD_OUT_ROOT)
     dev = {s["name"]: s for s in start_file.steps(app_file, "dev", ports, PROD_OUT_ROOT)}
     # NODE_ENV=production as prod_boot's Next recipe set it, on every process: the file names no framework, and the
@@ -2948,6 +2950,11 @@ def _start_file_plan(app_file: dict[str, Any], ports: dict[str, int]) -> list[di
         entry = {"candidate": {"path": step["cwd"], "name": name}, "port": step["port"], "tier": step["tier"],
                  "primary": name == primary, "ready": step["ready"], "log": f"agent-work/e2e-prod-{index}.log",
                  "file_commands": _file_commands(app_file, name)}
+        if step["start"] is None:  # prod_via: its server comes before it in the plan
+            log = next((t["log"] for t in plan if t["candidate"]["name"] == step["via"]), entry["log"])
+            plan.append({**entry, "boot": "production", "build": None, "env": switches, "start": None,
+                         "via": step["via"], "log": log})
+            continue
         if start_file.development_only(app_file, name):
             plan.append({**entry, "boot": "development", "build": None, "env": _DEBUG_BOOT_ENV,
                          "start": start_file.dev_command(dev[name], _DEBUG_BOOT_ENV)})
@@ -2963,6 +2970,8 @@ def _start_file_plan(app_file: dict[str, Any], ports: dict[str, int]) -> list[di
 def _file_commands(app_file: dict[str, Any], name: str) -> str:
     """Process `name`'s production commands as the start file words them, for a production failure's fix item. Pure."""
     process = app_file["processes"][name]
+    if process.get("prod_via"):
+        return f"{name}: served by `{process['prod_via']}` in production (prod_via)"
     build = (process.get("build") or {}).get("prod")
     return f"{name}: start `{process['start']['prod']}`" + (f", build `{build}`" if build else "")
 
@@ -4128,17 +4137,19 @@ async def _build_production_tiers(
 async def _boot_production_tiers(
     provider: Any, thread_id: str, e2e: E2EState, record: dict[str, Any], plan: list[dict[str, Any]],
 ) -> bool:
-    """4. Boot each tier on its port, in the development boot's order (services first). False when one
-    never answered."""
+    """4. Boot each tier on its port, in the development boot's order (services first); a tier another one
+    serves (prod_via, no start) is only waited for. False when one never answered."""
     head, tail = workflow_config.E2E_BOOT_FAILURE_LOG_HEAD_CHARS, workflow_config.E2E_BOOT_FAILURE_LOG_TAIL_CHARS
     for index, t in enumerate(plan, start=1):
         record["log"] = t["log"]
-        await _boot_process(provider, thread_id, t["start"], t["log"], f"e2e-prod-{index}", env=t["env"])
+        if t["start"]:
+            await _boot_process(provider, thread_id, t["start"], t["log"], f"e2e-prod-{index}", env=t["env"])
         if not await _wait_ready(provider, thread_id, t["port"], ready=t.get("ready")):
             log_tail = await _boot_log_tail(provider, thread_id, t["log"], head, tail)
+            served = f" (served by {t['via']})" if t.get("via") else ""
             _prod_boot_failed(
                 e2e, record,
-                f"the {t['boot']} boot of {t['candidate'].get('path') or '.'} never answered on port {t['port']} "
+                f"the {t['boot']} boot of {t['candidate'].get('path') or '.'}{served} never answered on port {t['port']} "
                 f"within {workflow_config.E2E_APP_READY_TIMEOUT_SECONDS}s -- log tail:\n{log_tail}",
             )
             return False
@@ -8091,7 +8102,35 @@ def _demo_start_file_plan(drafted: dict[str, Any]) -> None:
     (only,) = _start_file_plan(spa, {"web": 3100})
     assert only["boot"] == "development" and only["build"] is None and only["env"] == _DEBUG_BOOT_ENV, only
     assert only["start"].endswith("&& npm start") and "ASPNETCORE_ENVIRONMENT=Development" in only["start"], only
+    _demo_start_file_served(drafted)
     _demo_start_file_targets(plan)
+
+
+def _demo_start_file_served(drafted: dict[str, Any]) -> None:
+    """prod_via: the API serves the built web app in production. The web's entry boots nothing, takes the API's port
+    and log, stays the primary ui tier, and is only waited for; its fix item says who serves it."""
+    import asyncio
+    from unittest.mock import patch
+
+    web = {k: v for k, v in drafted["processes"]["web"].items() if k != "build"}
+    served = {**drafted, "processes": {**drafted["processes"], "web": {
+        **web, "start": {"dev": web["start"]["dev"]}, "prod_via": "api"}}}
+    api, page = _start_file_plan(served, {"api": 3101, "web": 3100})
+    assert (page["start"], page["build"], page["via"], page["port"], page["log"], page["boot"], page["tier"]) == (
+        None, None, "api", 3101, api["log"], "production", "ui") and page["primary"], page
+    assert page["file_commands"] == "web: served by `api` in production (prod_via)", page
+    booted: list[str] = []
+    waited: list[int] = []
+
+    async def boot(_p: Any, _t: str, start: str, *_a: Any, **_k: Any) -> None:
+        booted.append(start)
+
+    async def ready(_p: Any, _t: str, port: int, ready: Any = None) -> bool:
+        waited.append(port)
+        return True
+    with patch(f"{__name__}._boot_process", boot), patch(f"{__name__}._wait_ready", ready):
+        assert asyncio.run(_boot_production_tiers(None, "t", {}, {}, [api, page]))  # type: ignore[arg-type]
+    assert booted == [api["start"]] and waited == [3101, 3101], "the served tier boots nothing; its server answers for it"
 
 
 def _demo_start_file_targets(plan: list[dict[str, Any]]) -> None:
