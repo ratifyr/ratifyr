@@ -408,8 +408,8 @@ def render_workflow(stack_id: str | None, app: dict[str, Any], branch: str, allo
     """The repository's CI workflow: samples/<stack>/ci.yml with its push branch set to `branch` (the default
     branch), its scanner actions and images pinned to the ones ratifyr itself runs (_pinned), and each config name
     the app needs at startup passed to the appscan step from the repository secret of that name (_secret_names; a
-    missing secret stops the launch naming it), every other such name named in a comment above the step for a
-    person to add by hand. None without a sample, or for one with no appscan step. Pure but for reading the
+    missing secret stops the launch naming it), every other such name that takes no placeholder named in a comment
+    above the step for a person to add by hand. None without a sample, or for one with no appscan step. Pure but for reading the
     sample."""
     if not stack_id or not re.fullmatch(r"[a-z0-9-]+", stack_id):
         return None
@@ -431,14 +431,16 @@ def render_workflow(stack_id: str | None, app: dict[str, Any], branch: str, allo
 
 
 def _secret_names(app: dict[str, Any], stack_id: str, allowed: set[str]) -> tuple[list[str], list[str]]:
-    """(the config names the app needs at startup that the workflow passes from repository secrets, the rest). A
-    name passes only when a person set it in ratifyr (`allowed`) or the stack sample's own config lists it, and
-    never one only the platform sets: the file's config is agent-written, and a name it chose must not hand any
-    repository secret to the app CI builds. Pure but for reading the sample."""
-    needed = [c["name"] for c in app.get("config") or [] if c.get("required_at_startup")]
+    """(the config names the app needs at startup that the workflow passes from repository secrets, the rest that
+    take no placeholder: appscan's launch fills a placeholder_ok one itself). A name passes only when a person set
+    it in ratifyr (`allowed`) or the stack sample's own config lists it, and never one only the platform sets: the
+    file's config is agent-written, and a name it chose must not hand any repository secret to the app CI builds.
+    Pure but for reading the sample."""
+    needed = [c for c in app.get("config") or [] if c.get("required_at_startup")]
     trusted = allowed | {c.get("name") for c in (sample(stack_id) or {}).get("config") or []}
-    names = [n for n in needed if n in trusted and _SECRET_NAME.fullmatch(n) and not _platform_owned(n)]
-    return names, [n for n in needed if n not in names]
+    names = [c["name"] for c in needed if c["name"] in trusted and _SECRET_NAME.fullmatch(c["name"])
+             and not _platform_owned(c["name"])]
+    return names, [c["name"] for c in needed if c["name"] not in names and not c.get("placeholder_ok")]
 
 
 def _pinned(text: str, branch: str) -> str:
@@ -457,6 +459,18 @@ def _pinned(text: str, branch: str) -> str:
 def with_routes(app: dict[str, Any], routes: list[dict[str, Any]], anonymous: list[str]) -> dict[str, Any]:
     """The file with its `routes` and `anonymous` lists replaced; processes and config untouched. Pure."""
     return {**app, "routes": routes, "anonymous": anonymous}
+
+
+def with_platform_config(app: dict[str, Any], names: list[str]) -> dict[str, Any]:
+    """The file with each of `names` (what the platform's sign-in setup gave the run's boot) added to its config as
+    needed at startup, placeholder_ok: CI boots without that setup, and appscan's launch fills such a name with a
+    placeholder when the environment has none. A name the config already lists, one its own wiring supplies
+    (env_names), a reserved or harness name and an invalid one are left out. Pure."""
+    have = {c["name"] for c in app.get("config") or []} | set(env_names(app))
+    added = [{"name": n, "required_at_startup": True, "placeholder_ok": True} for n in sorted(set(names))
+             if n not in have and config_names.ENV_NAME_RE.fullmatch(n)
+             and not config_names.is_reserved_env_name(n) and not config_names.is_platform_harness_env(n)]
+    return {**app, "config": [*(app.get("config") or []), *added]} if added else app
 
 
 def dumps(app: dict[str, Any]) -> str:
@@ -731,6 +745,23 @@ def _demo_workflow() -> None:
     assert render_workflow(None, app, "main", set()) is None and render_workflow("no-such-stack", app, "main", set()) is None
 
 
+def _demo_platform_config() -> None:
+    """with_platform_config: the sign-in names go in as placeholder_ok, once; listed, wired, reserved, harness and
+    invalid names stay out; the result is a valid start file that holds nothing for a person."""
+    app = {**_demo_pair(), "config": [{"name": "Db__Conn", "required_at_startup": True}]}
+    wired = next(iter(env_names(app)))
+    out = with_platform_config(app, ["AzureAd__ClientId", "AUTH_SECRET", "AUTH_SECRET", "Db__Conn", wired,
+                                     "SSL_CERT_FILE", "E2E_IDP_URL", "PORT", "bad name"])
+    assert out["config"] == [{"name": "Db__Conn", "required_at_startup": True},
+                             {"name": "AUTH_SECRET", "required_at_startup": True, "placeholder_ok": True},
+                             {"name": "AzureAd__ClientId", "required_at_startup": True, "placeholder_ok": True}], out["config"]
+    assert appscan_app.load(out) and config_hold(out, set()) == ["Db__Conn"], "placeholders hold nothing"
+    assert with_platform_config(out, ["AUTH_SECRET"]) is out and with_platform_config(app, []) is app, "unchanged"
+    held = {**app, "config": [{"name": "AUTH_SECRET", "required_at_startup": True, "placeholder_ok": True}]}
+    text = render_workflow("nextjs-dotnet", held, "main", set())
+    assert text and "# Not passed" not in text, "a placeholder_ok name needs no hand-added secret"
+
+
 def _demo() -> None:
     """Self-check: the drafts, the commands, the documents, the workflow."""
     _demo_drafts()
@@ -738,6 +769,7 @@ def _demo() -> None:
     _demo_documents()
     _demo_person_authored()
     _demo_workflow()
+    _demo_platform_config()
     assert PATH in git_ops._AUTHORED_NAMES, "commit_all must never ignore the start file a stage wrote"  # noqa: SLF001
     print("start_file self-check: ok")
 

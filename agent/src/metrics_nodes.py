@@ -1086,16 +1086,22 @@ async def _commit_finish(provider: Any, thread_id: str, paths: list[str]) -> Non
 
 async def _finish_start_file(provider: Any, thread_id: str, state: dict[str, Any]) -> list[str]:
     """Writes start_file_finish_node's files; returns the paths it wrote ([] when the repository has no usable
-    start file: the workflow launches the app from it)."""
+    start file: the workflow launches the app from it). The start file gets the plan's routes (_routed) and the
+    config names the platform's sign-in setup gave the e2e boot, as placeholders (start_file.with_platform_config):
+    CI has no such setup, and without them an app that reads them at startup never serves a page there."""
     from . import session_store  # local: heavy / import back here
 
     app, _why = await start_file.read(provider, thread_id)
     if app is None:
         return []
-    paths = [start_file.PATH] if await _write_routes(provider, thread_id, state, app) else []
+    finished = start_file.with_platform_config(_routed(state, app), _platform_config(state))
+    paths = []
+    if finished != app:
+        await start_file.save(provider, thread_id, finished)
+        paths.append(start_file.PATH)
     stack = (((state.get("stages") or {}).get("tech-stack") or {}).get("approved_content") or {}).get("catalog_stack")
     row = await session_store.get_session(thread_id) or {}
-    text = start_file.render_workflow(stack, app, str(row.get("source_branch") or "main"), await _person_config_names(thread_id, row))
+    text = start_file.render_workflow(stack, finished, str(row.get("source_branch") or "main"), await _person_config_names(thread_id, row))
     existing = await repo_files.read_repo_file(provider, thread_id, start_file.WORKFLOW_PATH)
     if text and existing is not None and not start_file.managed(existing):
         logger.info("start_file_finish: %s is a person's workflow, left as written (thread_id=%s)", start_file.WORKFLOW_PATH, thread_id)
@@ -1105,20 +1111,21 @@ async def _finish_start_file(provider: Any, thread_id: str, state: dict[str, Any
     return paths
 
 
-async def _write_routes(provider: Any, thread_id: str, state: dict[str, Any], app: dict[str, Any]) -> bool:
-    """Saves the start file with the approved plan's access rules as its routes and the signed-out allowlist as
-    its anonymous list (app_scan.start_file_lists); whether that changed it. A plan without rules changes nothing."""
+def _platform_config(state: dict[str, Any]) -> list[str]:
+    """The config names the platform's sign-in setup gave the last e2e boot (e2e's platform_config). Pure."""
+    return [str(n) for n in (state.get("e2e") or {}).get("platform_config") or []]
+
+
+def _routed(state: dict[str, Any], app: dict[str, Any]) -> dict[str, Any]:
+    """The start file with the approved plan's access rules as its routes and the signed-out allowlist as its
+    anonymous list (app_scan.start_file_lists). A plan without rules changes nothing. Pure."""
     from . import app_scan
     from .graph import get_app_auth  # lazy: graph imports this module
 
     rules = (((state.get("stages") or {}).get("plan") or {}).get("approved_content") or {}).get("access_rules")
     if not isinstance(rules, list):
-        return False
-    routed = start_file.with_routes(app, *app_scan.start_file_lists(rules, get_app_auth(state).get("anonymous_routes")))
-    if routed == app:
-        return False
-    await start_file.save(provider, thread_id, routed)
-    return True
+        return app
+    return start_file.with_routes(app, *app_scan.start_file_lists(rules, get_app_auth(state).get("anonymous_routes")))
 
 
 async def _person_config_names(thread_id: str, row: dict[str, Any]) -> set[str]:
@@ -1995,8 +2002,9 @@ def _demo_start_file_measure() -> None:
 
 
 def _demo_start_file_finish() -> None:
-    """start_file_finish_node: the plan's routes and the workflow in one commit; a person's workflow stays; no
-    start file, no write; a failing commit never raises; no sandbox, nothing."""
+    """start_file_finish_node: the plan's routes, the e2e boot's sign-in names as placeholders and the workflow in
+    one commit; a person's workflow stays; no start file, no write; a failing commit never raises; no sandbox,
+    nothing."""
     import asyncio
     from unittest.mock import AsyncMock, patch
 
@@ -2007,7 +2015,7 @@ def _demo_start_file_finish() -> None:
     state = {"stages": {"plan": {"approved_content": {"access_rules": rules}},
                         "tech-stack": {"approved_content": {"catalog_stack": "nextjs-flask"}}}}
 
-    def finish(file: Any, workflow: str | None, commit: Any = None) -> tuple[dict[str, Any], list[Any], Any]:
+    def finish(file: Any, workflow: str | None, commit: Any = None, run: dict[str, Any] = state) -> tuple[dict[str, Any], list[Any], Any]:
         """Runs the node over a repository with start file `file` and workflow `workflow`; returns (update,
         files written, the commit mock)."""
         written: list[Any] = []
@@ -2022,14 +2030,16 @@ def _demo_start_file_finish() -> None:
                 patch.object(start_file, "read", AsyncMock(return_value=(file, "" if file else "absent"))), \
                 patch.object(start_file, "save", save), patch.object(repo_files, "write_repo_file", write), \
                 patch.object(repo_files, "read_repo_file", AsyncMock(return_value=workflow)), \
-                patch.object(start_file, "render_workflow", lambda stack, doc, branch, allowed: f"# ratifyr-managed: x\n# {stack} {branch} {sorted(allowed)}\n"), \
+                patch.object(start_file, "render_workflow", lambda stack, doc, branch, allowed: (
+                    f"# ratifyr-managed: x\n# {stack} {branch} {sorted(allowed)}\n"
+                    + "".join(f"# {c['name']}\n" for c in doc["config"]))), \
                 patch.object(session_store, "get_session", AsyncMock(return_value={"source_branch": "trunk", "owner": "o", "repo": "r"})), \
                 patch.object(repo_test_config, "get_config", AsyncMock(return_value=[
                     {"key": "Db:Conn", "source": "user"}, {"key": "SET_LATER", "source": "detected", "updated_by": "ada"},
                     {"key": "AGENT_CHOSE", "source": "ai"}, {"key": "SCANNED", "source": "detected"}])), \
                 patch.object(graph, "get_app_auth", lambda _s: {"anonymous_routes": ["/", "/health"]}), \
                 patch.object(git_ops, "commit_paths", commit):
-            update = asyncio.run(start_file_finish_node(state, {"configurable": {"thread_id": "t"}}))  # type: ignore[arg-type]
+            update = asyncio.run(start_file_finish_node(run, {"configurable": {"thread_id": "t"}}))  # type: ignore[arg-type]
         return update, written, commit
 
     update, written, commit = finish(app, None)
@@ -2044,6 +2054,10 @@ def _demo_start_file_finish() -> None:
     _, written, commit = finish(None, None)
     assert written == [] and commit.await_args.args[2] == [], "no start file: nothing to launch from"
     assert finish(app, None, AsyncMock(side_effect=RuntimeError("git commit failed")))[0] == {}, "never raises"
+    _, written, _ = finish(routed, None, run={**state, "e2e": {"platform_config": ["AUTH_SECRET", "AzureAd__ClientId"]}})
+    placeholders = [{"name": n, "required_at_startup": True, "placeholder_ok": True} for n in ("AUTH_SECRET", "AzureAd__ClientId")]
+    assert written[0] == (start_file.PATH, {**routed, "config": placeholders}), written
+    assert written[1][1].endswith("# AUTH_SECRET\n# AzureAd__ClientId\n"), "the workflow is rendered from the finished file"
 
     def refused(before_ok: bool, after_ok: list[bool], dropped: bool = True) -> tuple[Any, Any]:
         """Runs the node with the last push `before_ok` and each commit's push `after_ok`; (commit, drop) mocks."""

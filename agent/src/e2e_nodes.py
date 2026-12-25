@@ -227,6 +227,10 @@ def default_e2e_state() -> E2EState:
         "boot_evidence_exhausted": False,
         "idp_port": None,
         "idp_url": None,
+        # The config names this lap's boot got from the platform's sign-in setup (the fake IdP's settings and
+        # AUTH_SECRET), names only: start_file_finish lists them in the start file as placeholder_ok, so CI's
+        # boot, which has no fake IdP, still starts the app.
+        "platform_config": [],
         "storage_state": None,
         "config_waiting": {},
         "config_blank": [],
@@ -2103,7 +2107,10 @@ async def _start_test_idp(
         # Auth.js signs its own session cookie and must know its public origin -- platform values.
         auth_secret = secrets.token_urlsafe(32)
         redaction.register_secrets(thread_id, auth_secret)  # masked in every sink (R12)
-        idp_overrides |= {"AUTH_SECRET": auth_secret, "AUTH_URL": f"http://localhost:{port}"}
+        idp_overrides["AUTH_SECRET"] = auth_secret
+        # Not the trust-store paths (reserved) nor AUTH_URL: the app's own origin is wiring ({origin:<process>}).
+        e2e["platform_config"] = sorted(n for n in idp_overrides if not sandbox_env.is_reserved_env_name(n))
+        idp_overrides["AUTH_URL"] = f"http://localhost:{port}"
     return idp_overrides, personas
 
 
@@ -3475,6 +3482,7 @@ async def _e2e_run_attempt(
     e2e["cannot_verify"] = False
     e2e["idp_port"] = None
     e2e["idp_url"] = None
+    e2e["platform_config"] = []
     e2e["storage_state"] = None
     e2e["auth_check"] = None  # this lap's probe or none -- never an earlier lap's (R50)
     e2e["browser_outcomes"] = None  # likewise this lap's suite results or none
@@ -7797,6 +7805,7 @@ def _demo_diff_and_suite_command() -> None:
     assert "PLAYWRIGHT_JSON_OUTPUT_NAME=" in _plain and "OUTPUT_FILE" not in _plain, _plain
     _fresh = default_e2e_state()
     assert _fresh["idp_port"] is None and _fresh["idp_url"] is None and _fresh["storage_state"] is None
+    assert _fresh["platform_config"] == []
 
 
 def _demo_sign_in_rules() -> None:
