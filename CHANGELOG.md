@@ -43,13 +43,15 @@ All notable changes to ratifyr are recorded here. The format follows
   Metrics Report, and so the pull request, shows how the start file differs from its stack's sample and
   whether the run changed it. The app scan's per-framework filters still come from discovery, never
   from the file. The stack
-  templates move to ratifyr/stacks v1.4.1, whose stacks all carry a proven sample
+  templates move to ratifyr/stacks v1.4.2, whose stacks all carry a proven sample
   (`samples/<id>/appscan.json` and `ci.yml`); the agent refuses a templates checkout where a stack has
   one sample file without the other. In the angular-dotnet and blazor-dotnet samples the API serves the
   built web app in production (`prod_via`): the production boot starts only the API and scans the web
   app as the primary UI on the API's port. The Next.js stacks send a failed sign-in to `/signin/error`,
   which never starts another sign-in (the old `/signin` error page looped when no identity provider
-  answered), and the angular-dotnet development proxy no longer turns off certificate checks.
+  answered), and the angular-dotnet development proxy no longer turns off certificate checks. The
+  angular-dotnet unit tests run on the Angular CLI's own Vitest (`ng test`), with the coverage tool saved
+  as a dev dependency.
 - **The scan box**: the full check (Code Health and every live-tree scan) runs in a short-lived
   container of its own, started from the pinned ratifyr/images codescan image, with a read-only copy
   of the code, no network and no credentials. Moving the scan image's digest (`AIDW_SCAN_IMAGE`)
