@@ -286,9 +286,10 @@ async def restore_frozen(provider: Any, thread_id: str, snap: dict, *, allow_app
 async def _kept_move(
     provider: Any, thread_id: str, base_sha: str, status: str, path: str, old: str | None, renamed: dict[str, str],
 ) -> tuple[int, int] | None:
-    """For a test file renamed into another test file that followed the code it imports (_follows_its_module):
-    its test-case counts (at base_sha, now). None for every other entry: the caller restores a rename."""
-    if status != "R" or not old or not _is_test_file(path):
+    """For a test file moved to another folder under its own file name, having followed the code it imports
+    (_follows_its_module): its test-case counts (at base_sha, now). None for every other entry, a new file name
+    included (it may leave the runner's pattern): the caller restores a rename."""
+    if status != "R" or not old or posixpath.basename(old) != posixpath.basename(path) or not _is_test_file(path):
         return None
     old_content = await _sh(provider, thread_id, f"git show {shlex.quote(f'{base_sha}:{old}')}\n")
     if not await _follows_its_module(provider, thread_id, base_sha, old_content, old, path, renamed):
@@ -632,6 +633,14 @@ def _demo() -> None:
         assert read("apps/web/src/feat/page.test.ts") is None, "the moved test is not restored beside nothing"
         os.rename(Path(tmp, "apps/web/src/moved/page.ts"), Path(tmp, "apps/web/src/feat/page.ts"))
         os.rename(Path(tmp, "apps/web/src/moved/page.test.ts"), Path(tmp, "apps/web/src/feat/page.test.ts"))
+        # Moved with its page but under a new file name: restored (another name may fall outside the runner).
+        with patch.object(git_ops, "ensure_gitignore", AsyncMock()), patch.object(git_ops, "ignore_generated_files", AsyncMock()):
+            renamed_too = asyncio.run(scenario_follow([("apps/web/src/feat/page.ts", "apps/web/src/moved/page.ts"),
+                                                       ("apps/web/src/feat/page.test.ts", "apps/web/src/moved/page.spec.ts")]))
+        assert renamed_too == ["test file apps/web/src/feat/page.test.ts was renamed to apps/web/src/moved/page.spec.ts"
+                               " -- restored"], renamed_too
+        assert read("apps/web/src/moved/page.spec.ts") is None, renamed_too
+        os.rename(Path(tmp, "apps/web/src/moved/page.ts"), Path(tmp, "apps/web/src/feat/page.ts"))
         with patch.object(git_ops, "ensure_gitignore", AsyncMock()), patch.object(git_ops, "ignore_generated_files", AsyncMock()):
             # The moved copy gains an import of a file beside its new place: the imports are read from the copy
             # before the turn, so a written-in import never excuses a move.
