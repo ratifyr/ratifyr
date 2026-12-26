@@ -24,7 +24,13 @@ artifacts) only -- a fixed gap is NOT an `audit_findings` entry.
 `audit_findings` is reserved for defects that are STILL OPEN when your pass ends: something you
 could not resolve in the files yourself, or that needs the drafter or a human -- e.g. an
 Acceptance Criterion no plan step could satisfy without a product decision, or a contradiction
-between the approved Specification and what the plan must build. A deterministic gate rejects the
+between the approved Specification and what the plan must build. Behaviour already delivered under
+a criterion this ticket does not reword is never such a finding: no redraft may re-plan it (the gate
+rejects a changed step that cites only delivered criteria) and the Specification is already
+approved, so the entry would send back every lap. Where the Specification reads differently from
+that behaviour, the delivered behaviour stands: make this ticket's new steps match it where they
+share it (fix them yourself), add a Risk Note if it matters, and never ask for a product decision
+about delivered work. A deterministic gate rejects the
 stage and forces another full redraft whenever this list is non-empty, so it must contain only
 work that still has to happen; never a changelog, never a confirmation note, never an entry
 restating "X is already correct, unchanged", and never a gap you already fixed (that entry would

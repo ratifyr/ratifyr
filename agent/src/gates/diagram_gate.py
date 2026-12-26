@@ -1415,7 +1415,8 @@ PLAN_HARD_RULES: tuple[str, ...] = (
     "deferred scope from the plan altogether.",
     "A new or materially changed step may not cite only already-delivered (completed) criteria "
     "-- completed criteria are never re-planned; either carry the prior step over verbatim "
-    "(identical description) or drop it.",
+    "(identical description) or drop it. Work this ticket's own criteria need goes in a step "
+    "that cites them; delivered behaviour stands unless this ticket rewords its criterion.",
     "Every one of this ticket's own undelivered, live criteria must be cited by ac_ids in at "
     "least one plan step -- an eligible criterion with no covering step is rejected.",
     "Every acceptance-criterion id a wireframe cites in its ac_ids must be a real id from the "

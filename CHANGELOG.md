@@ -91,6 +91,12 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Fixed
 
+- Fewer redone plan laps when a ticket's Specification reads differently from behaviour an earlier
+  ticket delivered. The plan audit sent the plan back for a product decision no redraft could make
+  (re-planning delivered work is refused, and the Specification is already approved), so every lap
+  failed the same way. Delivered behaviour now stands unless the ticket rewords its criterion: the
+  drafter and the audit make the ticket's new steps match it, and the gate's message says that work a
+  ticket's own criteria need goes in a step that cites them.
 - Fewer redone code laps over tests the code stage adds. Its instructions now say that a test it adds
   asserts what its name and its criterion claim, and anchors on something present before any absence
   check; its own audit already held it to that. The absence-first check also reads `toHaveLength(0)`,

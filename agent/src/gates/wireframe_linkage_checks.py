@@ -574,7 +574,8 @@ def check_plan_step_coverage_and_rework(
             problems.append(
                 f"{step_id}: is new/changed but cites only already-delivered criteria "
                 f"({', '.join(live)}) -- completed criteria are never re-planned; carry the "
-                "prior step over verbatim or drop it"
+                "prior step over verbatim or drop it (work this ticket's own criteria need goes in a "
+                "step that cites them; delivered behaviour stands unless this ticket rewords its criterion)"
             )
             continue
         cited_live.update(live)

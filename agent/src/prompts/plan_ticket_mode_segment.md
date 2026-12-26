@@ -24,7 +24,13 @@ Carry-over discipline, gate-checked: a step you restate from the prior plan must
 and its description byte-for-byte -- any edit to the description makes it a "new/changed" step to
 the deterministic gate, which then rejects it if it cites only already-delivered criteria. Never
 write a new or changed step whose only cited criteria are already coded and tested (the ledger
-stamps them; delivered work is never re-planned). Drop any prior step whose every cited criterion
+stamps them; delivered work is never re-planned). Delivered behaviour stands unless this ticket's
+Specification rewords its criterion: the specification stage rewords a criterion it means to change,
+and the ledger then reopens it. A Specification sentence that reads differently from delivered
+behaviour (an assumption or note written for another criterion) does not reopen that behaviour: keep
+it, and make this ticket's new steps match it wherever they share it, saying so in the step (for
+example, counting characters exactly as the delivered limit does). Work this ticket's criteria need
+in code an earlier ticket wrote goes in a step that cites this ticket's criteria. Drop any prior step whose every cited criterion
 this ticket's Specification retires -- that feature is removed; name it in `retired_step_ids`.
 Re-judge every carried-over `scaffold_provided_criteria` entry whose criterion this ticket reworded:
 remove it if the new wording needs any feature code.
