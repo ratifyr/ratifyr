@@ -93,6 +93,10 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Fixed
 
+- Fewer redone code laps over a new screen built bare. The code stage's instructions now say that a
+  wireframe's containers and control kinds are not cosmetic: a card it draws is a container on the page,
+  and a link drawn as a button is styled as one with the app's own classes and touch-target size; only
+  wording and colours may differ.
 - A coverage command that worked once no longer fails on every later run of the same repository.
   The coverage step could install a missing coverage tool without recording it (`npm install
   --no-save`), so the command it saved passed only in that run's container; a fresh clone failed with

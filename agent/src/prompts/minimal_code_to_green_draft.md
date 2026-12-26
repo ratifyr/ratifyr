@@ -183,7 +183,11 @@ ahead of your real field) instead of the one you meant. A deterministic check en
 above lists each wireframe's `ac_ids` -- check it for the AC you're implementing. When one covers
 your AC, its HTML lives at `.ai-dev-workflow/plan/wireframes/<screen>.html`; match its fields,
 actions, sections, and states before considering that screen done -- same intent, cosmetic
-labels/roles may differ, but no whole element, state, or section it shows may be missing. Render
+labels/roles may differ, but no whole element, state, or section it shows may be missing. Its
+containers and control kinds are not cosmetic: a card or section it draws is a container on your
+page too, and a link it draws as a button is styled as one, with the app's own classes (reuse what
+the app's stylesheet already has, such as its card and button classes) and the same touch-target
+size as the app's other controls. Only wording and colours may differ. Render
 every element of a touched screen's wireframe with exactly the wireframe's `data-testid`, as a plain
 quoted value (`data-testid="note-row"` on every row, never `note-row-${id}`) -- this stage's own
 check and its Stop hook reject a wireframe name the app's source never holds. This is
