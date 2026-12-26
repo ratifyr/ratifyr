@@ -139,7 +139,7 @@ ARG ESLINT_GLOBAL_VERSION=10.9.1
 # renovate: datasource=npm depName=prettier
 ARG PRETTIER_VERSION=3.9.6
 # renovate: datasource=npm depName=@angular/cli
-ARG ANGULAR_CLI_VERSION=22.2.7
+ARG ANGULAR_CLI_VERSION=22.3.2
 # renovate: datasource=pypi depName=ruff
 ARG RUFF_VERSION=0.16.5
 # renovate: datasource=pypi depName=mypy
