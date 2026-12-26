@@ -91,6 +91,11 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Fixed
 
+- A coverage command that worked once no longer fails on every later run of the same repository.
+  The coverage step could install a missing coverage tool without recording it (`npm install
+  --no-save`), so the command it saved passed only in that run's container; a fresh clone failed with
+  "Code coverage requires @vitest/coverage-v8". It now adds such a tool to the project's own
+  dependency files at the version matching the test runner.
 - Fewer end-to-end fix laps over a test that finds a list row by its text and then edits it. The
   tests stage's instructions now say that a text filter reads rendered text only and finds its element
   again on every use, so once the row becomes an edit form (its text moves into an input's value) the

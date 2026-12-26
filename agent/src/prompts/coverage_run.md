@@ -51,6 +51,14 @@ sandbox; the supported route is coverlet, which the SDK wires up via
 it (`dotnet add <TestProject> package coverlet.collector`) and re-run. Report the artifact path
 that actually exists afterwards, not the one you expected.
 
+An emitter you install goes into the project's own dependency files, the way the project declares
+its other test tools (`npm install -D <pkg>@<version>` updates package.json and the lockfile;
+`dotnet add ... package`; the project's requirements file). Never install one with `--no-save`, a
+global install or a manual copy: the platform saves the commands you report, and a fresh clone of
+the repository replays them later with only what the repository declares (observed live: a
+`--no-save` install passed here, and every later run failed with "Code coverage requires
+@vitest/coverage-v8"). Pick the version that matches the test runner already installed.
+
 For JS/TS repos with no coverage provider of their own, this sandbox ships one:
 `/opt/aidw/test/node_modules/.bin/vitest run --coverage --coverage.provider=v8`
 Run it from the sandbox only -- never write this path into the repository (package.json scripts,
