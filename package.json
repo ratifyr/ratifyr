@@ -37,7 +37,7 @@
     "undici": "$undici",
     "qs": "^6.16.0",
     "graphql-scalars": "^2.0.1",
-    "@hono/node-server": "^2.1.11",
+    "@hono/node-server": "^2.1.13",
     "katex": "^0.18.2",
     "@ts-morph/common": {
       "minimatch": "^11.0.10"
