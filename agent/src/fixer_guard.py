@@ -117,6 +117,7 @@ def _is_test_file(path: str) -> bool:
 _JS_RELATIVE_IMPORT = re.compile(r"""(?:\bfrom[ \t]+|\bimport[ \t]+|\brequire\([ \t]*|\bimport\([ \t]*)['"](\.{1,2}/[^'"\n]+)['"]""")
 _PY_RELATIVE_IMPORT = re.compile(r"^[ \t]*from[ \t]+(\.+)([\w.]*)[ \t]+import\b", re.MULTILINE)
 _JS_SUFFIXES = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+_TS_FOR_JS = {".js": ".ts", ".jsx": ".tsx", ".mjs": ".mts", ".cjs": ".cts"}
 
 
 def _in_repo(path: str) -> bool:
@@ -131,8 +132,10 @@ def _import_candidates(content: str, directory: str, test_path: str) -> list[lis
     if test_path.endswith(_JS_SUFFIXES[1:]):
         for spec in _JS_RELATIVE_IMPORT.findall(content):
             base = posixpath.normpath(posixpath.join(directory, spec))
+            stem, ext = posixpath.splitext(base)
+            ts_source = [stem + _TS_FOR_JS[ext]] if ext in _TS_FOR_JS else []  # `./page.js` written for page.ts
             out.append([c for c in [base + s for s in _JS_SUFFIXES] + [f"{base}/index{s}" for s in _JS_SUFFIXES[1:]]
-                        if _in_repo(c)])
+                        + ts_source if _in_repo(c)])
     elif test_path.endswith(".py"):
         for dots, module in _PY_RELATIVE_IMPORT.findall(content):
             if module:  # `from . import x` names no module path of its own
@@ -141,23 +144,36 @@ def _import_candidates(content: str, directory: str, test_path: str) -> list[lis
     return out
 
 
-async def _follows_its_module(provider: Any, thread_id: str, old_content: str, old: str, new: str) -> bool:
+async def _follows_its_module(
+    provider: Any, thread_id: str, base_sha: str, old_content: str, old: str, new: str, renamed: dict[str, str],
+) -> bool:
     """Whether a test file renamed from `old` to `new` followed the code it imports. Its relative imports are read
-    from `old_content` (the copy before the turn, which the turn cannot rewrite) and resolved in the working tree:
-    at least one resolves from the new folder only, and none from the old folder only. Moving a page also moves the
-    tests beside it; any other rename (out of the runner's reach, or merely another name) is still restored."""
+    from `old_content` (the copy before the turn, which the turn cannot rewrite), in `old`'s language, and resolved
+    in the working tree: at least one resolves from the new folder only, to a module already there at `base_sha` or
+    renamed there this turn (`renamed`: new path -> old path) from where the import pointed before, and none
+    resolves from the old folder only. Moving a page also moves the tests beside it; any other rename (out of the
+    runner's reach, merely another name, or beside a module made up for it) is still restored."""
     old_dir, new_dir = posixpath.dirname(old), posixpath.dirname(new)
     if old_dir == new_dir:
         return False
-    pairs = list(zip(_import_candidates(old_content, old_dir, old), _import_candidates(old_content, new_dir, new),
+    pairs = list(zip(_import_candidates(old_content, old_dir, old), _import_candidates(old_content, new_dir, old),
                      strict=True))
     paths = sorted({p for olds, news in pairs for p in (*olds, *news)})
     if not paths:
         return False
-    found = set((await _sh(provider, thread_id, "for p in " + " ".join(shlex.quote(p) for p in paths)
+    quoted = " ".join(shlex.quote(p) for p in paths)
+    found = set((await _sh(provider, thread_id, f"for p in {quoted}"
                            + '; do if [ -f "$p" ]; then printf "%s\\n" "$p"; fi; done\n')).splitlines())
-    moved = [bool(found.intersection(news)) - bool(found.intersection(olds)) for olds, news in pairs]
-    return 1 in moved and -1 not in moved
+    tracked = set((await _sh(provider, thread_id, f"for p in {quoted}; do if git cat-file -e "
+                             + shlex.quote(base_sha) + ':"$p" 2>/dev/null; then printf "%s\\n" "$p"; fi; done\n')).splitlines())
+    follows = False
+    for olds, news in pairs:
+        here, there = found.intersection(news), found.intersection(olds)
+        if there and not here:
+            return False  # the move broke this import
+        if here and not there and any(p in tracked or renamed.get(p) in olds for p in here):
+            follows = True
+    return follows
 
 
 async def snapshot(provider: Any, thread_id: str, paths_globs: list[str], *, at: str | None = None) -> dict:
@@ -267,6 +283,20 @@ async def restore_frozen(provider: Any, thread_id: str, snap: dict, *, allow_app
     return violations
 
 
+async def _kept_move(
+    provider: Any, thread_id: str, base_sha: str, status: str, path: str, old: str | None, renamed: dict[str, str],
+) -> tuple[int, int] | None:
+    """For a test file renamed into another test file that followed the code it imports (_follows_its_module):
+    its test-case counts (at base_sha, now). None for every other entry: the caller restores a rename."""
+    if status != "R" or not old or not _is_test_file(path):
+        return None
+    old_content = await _sh(provider, thread_id, f"git show {shlex.quote(f'{base_sha}:{old}')}\n")
+    if not await _follows_its_module(provider, thread_id, base_sha, old_content, old, path, renamed):
+        return None
+    now = await repo_files.read_repo_file(provider, thread_id, path) or ""
+    return test_case_count({path: old_content}), test_case_count({path: now})
+
+
 async def _guard_test_files(
     provider: Any, thread_id: str, base_sha: str, entries: list[tuple[str, str, str | None]],
     reverted: set[str], violations: list[str],
@@ -276,16 +306,14 @@ async def _guard_test_files(
     if that copy cannot be read) and after the turn. Returns (before, after) by path."""
     before: dict[str, int] = {}
     after: dict[str, int] = {}
+    renamed = {path: old for status, path, old in entries if status == "R" and old}
     for status, path, old in entries:
         if path in reverted or not (_is_test_file(path) or (old and _is_test_file(old))):
             continue
-        if status == "R" and old and _is_test_file(path):
-            old_content = await _sh(provider, thread_id, f"git show {shlex.quote(f'{base_sha}:{old}')}\n")
-            if await _follows_its_module(provider, thread_id, old_content, old, path):
-                # Kept, and counted like an edit: the copy at base_sha against the moved one.
-                before[path] = test_case_count({path: old_content})
-                after[path] = test_case_count({path: await repo_files.read_repo_file(provider, thread_id, path) or ""})
-                continue
+        kept = await _kept_move(provider, thread_id, base_sha, status, path, old, renamed)
+        if kept is not None:  # counted like an edit: the copy at base_sha against the moved one
+            before[path], after[path] = kept
+            continue
         if status in ("D", "R"):
             await _revert(provider, thread_id, base_sha, status, path, old)
             reverted.add(path)
@@ -614,6 +642,19 @@ def _demo() -> None:
         assert violations == ["test file apps/web/src/feat/page.test.ts was renamed to apps/web/src/elsewhere/page.test.ts"
                               " -- restored"], violations
         assert read("apps/web/src/feat/page.test.ts") == follower.encode(), violations
+        # The old page deleted and a new one made up beside the test's new place (not there at base_sha, not
+        # renamed there): restored. A rename into another language is restored, never a crash.
+        os.remove(Path(tmp, "apps/web/src/feat/page.ts"))
+        with patch.object(git_ops, "ensure_gitignore", AsyncMock()), patch.object(git_ops, "ignore_generated_files", AsyncMock()):
+            made_up = asyncio.run(scenario_follow(
+                [("apps/web/src/feat/page.test.ts", "apps/made/page.test.ts")],
+                {"apps/made/page.ts": "export const other = 'made up for the move';\n"}))
+            other_language = asyncio.run(scenario_follow([("apps/web/src/feat/page.test.ts", "apps/web/src/py/test_page.py")]))
+        write("apps/web/src/feat/page.ts", "export const page = 1;\n")
+        assert made_up == ["test file apps/web/src/feat/page.test.ts was renamed to apps/made/page.test.ts -- restored"], made_up
+        assert other_language == ["test file apps/web/src/feat/page.test.ts was renamed to apps/web/src/py/test_page.py"
+                                  " -- restored"], other_language
+        assert "a/page.ts" in _import_candidates("import { p } from './page.js'", "a", "a/x.test.ts")[0]
         assert _import_candidates("from ..pkg.mod import x\nfrom . import y\n", "a/b/c", "a/b/c/t_test.py") == [
             ["a/b/pkg/mod.py", "a/b/pkg/mod/__init__.py"]]
         assert _import_candidates("import x from '../../../../etc/x'", "a/b", "a/b/x.test.ts") == [[]], "never outside"
