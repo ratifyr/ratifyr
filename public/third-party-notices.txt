@@ -223,7 +223,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | @graphql-yoga/subscription | 5.1.1 | MIT |
 | @graphql-yoga/typed-event-target | 3.0.3 | MIT |
 | @hapi/accept | UNKNOWN | BSD-3-Clause |
-| @hono/node-server | 2.1.11 | MIT |
+| @hono/node-server | 2.1.13 | MIT |
 | @iconify/types | 2.0.0 | MIT |
 | @iconify/utils | 3.1.4 | MIT |
 | @img/colour | 1.1.0 | MIT |
