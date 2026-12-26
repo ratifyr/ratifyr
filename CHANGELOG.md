@@ -91,6 +91,10 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Fixed
 
+- Fewer end-to-end fix laps over a test that finds a list row by its text and then edits it. The
+  tests stage's instructions now say that a text filter reads rendered text only and finds its element
+  again on every use, so once the row becomes an edit form (its text moves into an input's value) the
+  filter matches nothing; such a test narrows by the row's position or a test id still rendered.
 - Fewer redone plan laps when a ticket's Specification reads differently from behaviour an earlier
   ticket delivered. The plan audit sent the plan back for a product decision no redraft could make
   (re-planning delivered work is refused, and the Specification is already approved), so every lap

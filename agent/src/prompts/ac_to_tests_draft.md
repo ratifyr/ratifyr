@@ -197,6 +197,13 @@ now rejects any non-testid locator in an e2e spec, so this is enforced, not just
 that writes the UI is instructed to put a `data-testid` on every element a test needs, so name the
 ids you expect in that AC's `coverage_plan` entry -- that is the handshake between the two stages.
 
+Narrowing a repeated element by its text (`.filter({ hasText: title })`) reads rendered text only,
+and a locator finds its element again on every use: once the element changes so that text moves into
+an input's value (a list row that turns into an edit form), the same filter matches nothing
+(observed: an edit-form test found its row by the note's title, clicked Edit, and then timed out
+looking inside that row for the title input). Narrow by something that stays true across the change
+-- the row's position (`.nth(i)`, read before the change) or a child test id still rendered after it.
+
 **If the screen an AC touches has a wireframe, assert against what it shows, not just that the page
 loads.** The Implementation Plan JSON above lists each wireframe's `ac_ids` -- any AC named there is
 exactly the criteria that wireframe is evidence for. When one covers the AC you're testing, its
