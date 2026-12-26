@@ -548,6 +548,12 @@ BADGES: tuple[tuple[str, str], ...] = (
     ("codescan", "codescan"), ("health", "code health"), ("security", "security"),
     ("complexity", "complexity"), ("duplication", "duplication"), ("maintainability", "maintainability"),
 )
+# The appscan badges the same workflow writes beside them (appscan's `--badges` names and labels). The platform
+# seeds none of these at exit: the README shows them once CI has run on main, like the codescan ones.
+APP_BADGES: tuple[tuple[str, str], ...] = (
+    ("appscan", "appscan"), ("app-scan", "app scan"), ("dast", "dast"),
+    ("accessibility", "accessibility"), ("performance", "performance"), ("routes", "route security"),
+)
 # The branch the badge images live on (codescan's README names the same one for its Action): never the work
 # branch, so publishing them never moves the branch under review.
 BADGES_BRANCH = "badges"
@@ -582,9 +588,9 @@ def badge_line(owner: str, repo: str) -> str:
     """The README's badge images: the ones the repository's CI writes on main (CI_BADGE_FOLDER), so the README
     shows the default branch's current numbers after a merge; a first pull request shows none until CI has run
     on main. Absolute github.com/<owner>/<repo>/raw/ URLs, which GitHub renders in a private repository too
-    (shields.io cannot read one, and a root-relative path does not render)."""
+    (shields.io cannot read one, and a root-relative path does not render). codescan's six, then appscan's."""
     base = f"https://github.com/{owner}/{repo}/raw/{BADGES_BRANCH}/{CI_BADGE_FOLDER}"
-    return " ".join(f"![{label}]({base}/{name}.svg)" for name, label in BADGES)
+    return " ".join(f"![{label}]({base}/{name}.svg)" for name, label in (*BADGES, *APP_BADGES))
 
 
 def _demo_badges() -> None:
@@ -604,8 +610,9 @@ def _demo_badges() -> None:
     degraded = badge_files({**section, "degraded": ["semgrep"]}, "f")
     assert json.loads(degraded["f/codescan.json"])["message"].startswith("incomplete (semgrep)"), degraded["f/codescan.json"]
     line = badge_line("o", "r")
-    assert line.count("![") == len(BADGES), line
+    assert line.count("![") == len(BADGES) + len(APP_BADGES) == 12, line
     assert line.startswith("![codescan](https://github.com/o/r/raw/badges/badges/codescan.svg)"), line
+    assert line.endswith("![route security](https://github.com/o/r/raw/badges/badges/routes.svg)"), line
     print("code_health badges self-check: all assertions passed")
 
 

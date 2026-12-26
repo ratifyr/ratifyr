@@ -74,6 +74,8 @@ All notable changes to ratifyr are recorded here. The format follows
   repository's `badges` branch, in a folder for that run's work branch, so a branch that is never
   merged does not change the badges `main` shows. GitHub shows them in private repositories too.
   A README written by a person gets no badges and no `badges` branch.
+  The README also shows the six appscan badges (appscan, app scan, DAST, accessibility, performance,
+  route security) that the repository's workflow writes beside them on every push to `main`.
 - **The app scan container**: the checks that need the running app (the signed-out route probe, the
   production route check, Lighthouse, the responsive and brand UI probe, and ZAP) run in one
   short-lived container per app boot, started from the pinned ratifyr/images appscan image
