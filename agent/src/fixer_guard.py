@@ -113,41 +113,51 @@ def _is_test_file(path: str) -> bool:
 
 
 # A relative import in a test: JS/TS `from './x'`, `import './x'`, `require('./x')`, `import('./x')`; Python
-# `from .x import` / `from ..pkg.x import`.
-_JS_RELATIVE_IMPORT = re.compile(r"""(?:\bfrom\s+|\bimport\s+|\brequire\(\s*|\bimport\(\s*)['"](\.{1,2}/[^'"]+)['"]""")
-_PY_RELATIVE_IMPORT = re.compile(r"^\s*from\s+(\.+)([\w.]*)\s+import\b", re.MULTILINE)
+# `from .x import` / `from ..pkg.x import` (horizontal whitespace only: no backtracking across lines).
+_JS_RELATIVE_IMPORT = re.compile(r"""(?:\bfrom[ \t]+|\bimport[ \t]+|\brequire\([ \t]*|\bimport\([ \t]*)['"](\.{1,2}/[^'"\n]+)['"]""")
+_PY_RELATIVE_IMPORT = re.compile(r"^[ \t]*from[ \t]+(\.+)([\w.]*)[ \t]+import\b", re.MULTILINE)
 _JS_SUFFIXES = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 
 
-def _import_candidates(content: str, directory: str) -> list[list[str]]:
-    """Per relative import in a test file's `content`: the repo paths it may resolve to from `directory`. Pure."""
-    out = []
-    for spec in _JS_RELATIVE_IMPORT.findall(content):
-        base = posixpath.normpath(posixpath.join(directory, spec))
-        out.append([base + s for s in _JS_SUFFIXES] + [f"{base}/index{s}" for s in _JS_SUFFIXES[1:]])
-    for dots, module in _PY_RELATIVE_IMPORT.findall(content):
-        if module:  # `from . import x` names no module path of its own
-            root = posixpath.normpath(posixpath.join(directory, *([".."] * (len(dots) - 1))))
-            base = posixpath.join(root, *module.split("."))
-            out.append([f"{base}.py", f"{base}/__init__.py"])
+def _in_repo(path: str) -> bool:
+    """Whether a normalised candidate path stays inside the repository. Pure."""
+    return not (path.startswith(("/", "../")) or path == "..")
+
+
+def _import_candidates(content: str, directory: str, test_path: str) -> list[list[str]]:
+    """Per relative import in a test file's `content` (read by the test file's own language): the repo paths it
+    may resolve to from `directory`, none outside the repository. Pure."""
+    out: list[list[str]] = []
+    if test_path.endswith(_JS_SUFFIXES[1:]):
+        for spec in _JS_RELATIVE_IMPORT.findall(content):
+            base = posixpath.normpath(posixpath.join(directory, spec))
+            out.append([c for c in [base + s for s in _JS_SUFFIXES] + [f"{base}/index{s}" for s in _JS_SUFFIXES[1:]]
+                        if _in_repo(c)])
+    elif test_path.endswith(".py"):
+        for dots, module in _PY_RELATIVE_IMPORT.findall(content):
+            if module:  # `from . import x` names no module path of its own
+                base = posixpath.normpath(posixpath.join(directory, *([".."] * (len(dots) - 1)), *module.split(".")))
+                out.append([c for c in (f"{base}.py", f"{base}/__init__.py") if _in_repo(c)])
     return out
 
 
-async def _follows_its_module(provider: Any, thread_id: str, old: str, new: str) -> bool:
-    """Whether a test file renamed from `old` to `new` followed the code it imports: one of its relative imports
-    resolves from the new folder and not from the old one, in the working tree. Moving a page also moves the
+async def _follows_its_module(provider: Any, thread_id: str, old_content: str, old: str, new: str) -> bool:
+    """Whether a test file renamed from `old` to `new` followed the code it imports. Its relative imports are read
+    from `old_content` (the copy before the turn, which the turn cannot rewrite) and resolved in the working tree:
+    at least one resolves from the new folder only, and none from the old folder only. Moving a page also moves the
     tests beside it; any other rename (out of the runner's reach, or merely another name) is still restored."""
     old_dir, new_dir = posixpath.dirname(old), posixpath.dirname(new)
     if old_dir == new_dir:
         return False
-    content = await repo_files.read_repo_file(provider, thread_id, new) or ""
-    pairs = list(zip(_import_candidates(content, old_dir), _import_candidates(content, new_dir), strict=True))
-    if not pairs:
-        return False
+    pairs = list(zip(_import_candidates(old_content, old_dir, old), _import_candidates(old_content, new_dir, new),
+                     strict=True))
     paths = sorted({p for olds, news in pairs for p in (*olds, *news)})
+    if not paths:
+        return False
     found = set((await _sh(provider, thread_id, "for p in " + " ".join(shlex.quote(p) for p in paths)
                            + '; do if [ -f "$p" ]; then printf "%s\\n" "$p"; fi; done\n')).splitlines())
-    return any(found.intersection(news) and not found.intersection(olds) for olds, news in pairs)
+    moved = [bool(found.intersection(news)) - bool(found.intersection(olds)) for olds, news in pairs]
+    return 1 in moved and -1 not in moved
 
 
 async def snapshot(provider: Any, thread_id: str, paths_globs: list[str], *, at: str | None = None) -> dict:
@@ -269,11 +279,13 @@ async def _guard_test_files(
     for status, path, old in entries:
         if path in reverted or not (_is_test_file(path) or (old and _is_test_file(old))):
             continue
-        if status == "R" and old and _is_test_file(path) and await _follows_its_module(provider, thread_id, old, path):
-            # Kept, and counted like an edit: the old copy at base_sha against the moved one.
-            before[path] = test_case_count({path: await _sh(provider, thread_id, f"git show {shlex.quote(f'{base_sha}:{old}')}\n")})
-            after[path] = test_case_count({path: await repo_files.read_repo_file(provider, thread_id, path) or ""})
-            continue
+        if status == "R" and old and _is_test_file(path):
+            old_content = await _sh(provider, thread_id, f"git show {shlex.quote(f'{base_sha}:{old}')}\n")
+            if await _follows_its_module(provider, thread_id, old_content, old, path):
+                # Kept, and counted like an edit: the copy at base_sha against the moved one.
+                before[path] = test_case_count({path: old_content})
+                after[path] = test_case_count({path: await repo_files.read_repo_file(provider, thread_id, path) or ""})
+                continue
         if status in ("D", "R"):
             await _revert(provider, thread_id, base_sha, status, path, old)
             reverted.add(path)
@@ -572,12 +584,14 @@ def _demo() -> None:
         assert read("apps/web/src/new.test.ts") == tests3.encode(), "an added test file is fine"
         assert violations == ["test file apps/web/src/a.test.ts was renamed to apps/web/src/b.test.ts -- restored"], violations
 
-        async def scenario_follow(moves: list[tuple[str, str]]) -> list[str]:
-            """A fixer turn that makes the given renames; returns the violations."""
+        async def scenario_follow(moves: list[tuple[str, str]], writes: dict[str, str] | None = None) -> list[str]:
+            """A fixer turn that makes the given renames, then writes the given files; returns the violations."""
             snap = await snapshot(provider, "t", [".ai-dev-workflow/**"])
             for src, dst in moves:
                 Path(tmp, dst).parent.mkdir(parents=True, exist_ok=True)
                 os.rename(Path(tmp, src), Path(tmp, dst))
+            for rel, text in (writes or {}).items():
+                write(rel, text)
             return await restore_and_check(provider, "t", snap, base_sha=base)
 
         # A test that moves with the page it imports is kept (its './page' resolves only from the new folder);
@@ -591,12 +605,19 @@ def _demo() -> None:
         os.rename(Path(tmp, "apps/web/src/moved/page.ts"), Path(tmp, "apps/web/src/feat/page.ts"))
         os.rename(Path(tmp, "apps/web/src/moved/page.test.ts"), Path(tmp, "apps/web/src/feat/page.test.ts"))
         with patch.object(git_ops, "ensure_gitignore", AsyncMock()), patch.object(git_ops, "ignore_generated_files", AsyncMock()):
-            violations = asyncio.run(scenario_follow([("apps/web/src/feat/page.test.ts", "apps/web/src/elsewhere/page.test.ts")]))
+            # The moved copy gains an import of a file beside its new place: the imports are read from the copy
+            # before the turn, so a written-in import never excuses a move.
+            violations = asyncio.run(scenario_follow(
+                [("apps/web/src/feat/page.test.ts", "apps/web/src/elsewhere/page.test.ts")],
+                {"apps/web/src/elsewhere/fake.ts": "export {};\n",
+                 "apps/web/src/elsewhere/page.test.ts": "import './fake';\n" + follower}))
         assert violations == ["test file apps/web/src/feat/page.test.ts was renamed to apps/web/src/elsewhere/page.test.ts"
                               " -- restored"], violations
         assert read("apps/web/src/feat/page.test.ts") == follower.encode(), violations
-        assert _import_candidates("from ..pkg.mod import x\nfrom . import y\n", "a/b/c")[0] == [
-            "a/b/pkg/mod.py", "a/b/pkg/mod/__init__.py"]
+        assert _import_candidates("from ..pkg.mod import x\nfrom . import y\n", "a/b/c", "a/b/c/t_test.py") == [
+            ["a/b/pkg/mod.py", "a/b/pkg/mod/__init__.py"]]
+        assert _import_candidates("import x from '../../../../etc/x'", "a/b", "a/b/x.test.ts") == [[]], "never outside"
+        assert _import_candidates("from .m import x", "a", "a/x.test.ts") == [], "each language its own pattern"
 
         async def scenario_clean() -> list[str]:
             """A fixer turn with only a legitimate source fix; returns the violations (none expected)."""
