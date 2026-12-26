@@ -110,7 +110,8 @@ const cwd = repoRoot(input);
 const active = Boolean(input.stop_hook_active);
 const coverage = active ? null : coverageProblem();
 const depth = depthProblem();
-const verdict = decide(HOOK_NAME, input, depth ? depth.findings : []);
+// Every depth finding is one test_coverage_gate.check_ac_depth rejects: a kept one uses the one re-nudge.
+const verdict = decide(HOOK_NAME, input, depth ? depth.findings : [], { gateBacked: depth ? depth.findings : [] });
 if (active ? verdict === "allow" : !(coverage || depth)) process.exit(0);
 process.stderr.write([coverage, depth?.text].filter(Boolean).join("\n\n") + `\n${FINAL_JSON_LINE}\n`);
 process.exit(2);

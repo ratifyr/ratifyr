@@ -300,7 +300,7 @@ const SHORT_CONTRACT = JSON.stringify({
   entries: [{ command: `echo ran >> replay-marker.txt; printf '%s' '${SHORT_XML}' > cov.xml`, artifact: "cov.xml", format: "cobertura" }],
 });
 
-test("re-nudge: first D blocks, active D allows, a new depth finding re-nudges once, the next hits the cap", { skip: SKIP_UNLESS_HOOK_DEPS }, () => {
+test("re-nudge: first D blocks, a kept D uses the one re-nudge (the gate rejects it), then the cap holds", { skip: SKIP_UNLESS_HOOK_DEPS }, () => {
   const h = harness(HOOK_PATH, makeRepo(E2E_ONLY), HOOK_ENV);
   const root = h.root;
   try {
@@ -310,20 +310,15 @@ test("re-nudge: first D blocks, active D allows, a new depth finding re-nudges o
     assert.ok(r.stderr.includes(FINAL_JSON_LINE), r.stderr);
 
     r = h.stop("active");
-    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /US-0001\.4: only 0 test\(s\) below the browser layer/);
+    assert.ok(r.stderr.includes(FINAL_JSON_LINE), r.stderr);
 
-    // Same kind, new count (0 -> 1 test below the browser layer, still short): not a new finding.
+    // Same kind, new count (0 -> 1 test below the browser layer, still short), then a new kind: the cap holds.
     writeFiles(root, CLEAN_UNIT);
     r = h.stop("active");
     assert.equal(r.status, 0, r.stderr);
-
     writeFiles(root, ABSENCE_FIRST_UNIT);
-    r = h.stop("active");
-    assert.equal(r.status, 2, r.stderr);
-    assert.match(r.stderr, /assert absence before any presence anchor/);
-    assert.ok(r.stderr.includes(FINAL_JSON_LINE), r.stderr);
-
-    writeFiles(root, ANOTHER_E2E_ONLY);
     r = h.stop("active");
     assert.equal(r.status, 0, r.stderr);
     assert.equal(failOpens(root), 0, "every allow was a real allow, never a fail-open");
@@ -332,7 +327,7 @@ test("re-nudge: first D blocks, active D allows, a new depth finding re-nudges o
   }
 });
 
-test("re-nudge: coverage short + depth D blocks; the active Stop with the same D allows and never replays", { skip: COV_SKIP }, () => {
+test("re-nudge: coverage short + depth D blocks; the active Stop with the same D re-nudges on depth alone and never replays", { skip: COV_SKIP }, () => {
   const h = harness(HOOK_PATH, makeRepo({ ...E2E_ONLY, ".ai-dev-workflow/coverage-commands.json": SHORT_CONTRACT }), HOOK_ENV);
   const marker = join(h.root, "replay-marker.txt");
   try {
@@ -345,8 +340,12 @@ test("re-nudge: coverage short + depth D blocks; the active Stop with the same D
 
     rmSync(marker);
     r = h.stop("active");
-    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /US-0001\.4: only 0 test\(s\) below the browser layer/);
+    assert.doesNotMatch(r.stderr, /Coverage 50\.0%/, "an active Stop judges depth only");
     assert.ok(!existsSync(marker), "an active Stop never replays the contract");
+    r = h.stop("active");
+    assert.equal(r.status, 0, r.stderr);
     assert.equal(failOpens(h.root), 0);
   } finally {
     h.cleanup();
