@@ -73,6 +73,7 @@ from . import run_event_store
 from . import run_event_stream
 from . import run_event_summary
 from .run_events import RunEvent, RunEventType, encode_io_text
+from .route_model import AUTH_PLUMBING_ROUTES
 from . import run_activity
 from . import run_failure
 from . import session_store
@@ -1080,6 +1081,7 @@ def _sign_in_segments(state: "GraphState", *, kind: PolicyKind) -> list[HumanMes
     personas = repo_test_users.effective_personas(state.get("test_users") or [], app_auth.get("roles") or [])
     messages = [HumanMessage(content=render_prompt(
         AUTH_REQUIREMENT_SEGMENT,
+        auth_plumbing=", ".join(f"`{route}`" for route in AUTH_PLUMBING_ROUTES),
         anonymous_routes=_anonymous_routes_text(app_auth),
         roles=_roles_table(app_auth.get("roles") or []),
         personas=repo_test_users.render_table(personas),
@@ -10613,6 +10615,8 @@ def _demo_policy_segment_text(state: Any, enforce: dict[str, Any], preserve: dic
     with patch.object(workflow_config, "AIDW_ROLE_DESCRIPTION_MAX_CHARS", 40):
         auth_text = str(policy_segments(enforce, kind="draft")[0].content)
     assert "  - /health" in auth_text and "<<" not in auth_text, auth_text
+    # The auth plumbing is the gate's own list (route_model), and a sign-in failure page goes at one of its paths.
+    assert "`/signin/error`, " in auth_text and "failure page at `/signin/error`" in auth_text, auth_text
     admin_row = next(line for line in auth_text.splitlines() if line.startswith("| `Admin` |"))
     assert "| Administrator |" in admin_row and "Runs \\| the whole place" in admin_row, admin_row
     assert admin_row.endswith("... |") and len(admin_row) < 120, admin_row

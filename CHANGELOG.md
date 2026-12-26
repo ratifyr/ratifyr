@@ -93,6 +93,13 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Fixed
 
+- A sign-in failure page no longer brings back the redirect loop it was built to end. The
+  authentication requirement now names the exact auth plumbing paths the sign-in checks accept, and
+  puts a page the sign-in flow must show signed out at one of them (a sign-in failure page at
+  `/signin/error`). Before, a plan could place it at a new path it took to be plumbing, the end-to-end
+  auth check failed that path, and the fixer closed the page and rewrote its criterion's tests to expect
+  sign-in. The fix guardrails now say to move such a page to a fitting plumbing path and keep its tests,
+  and never to invert an approved criterion's tests.
 - Fewer redone code laps over a new screen built bare. The code stage's instructions now say that a
   wireframe's containers and control kinds are not cosmetic: a card it draws is a container on the page,
   and a link drawn as a button is styled as one with the app's own classes and touch-target size; only
