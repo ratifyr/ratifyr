@@ -93,6 +93,11 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Fixed
 
+- A fix that moves a page can take its tests along. The fix guardrails restored every renamed test
+  file, so a page moved to a new folder left its tests behind importing a file that was gone, and the
+  production build failed every lap after. A test that moves with the code it imports (a relative
+  import resolves from its new folder and not its old one) is now kept; any other rename is still
+  restored, and lost test cases are still reverted.
 - A sign-in failure page no longer brings back the redirect loop it was built to end. The
   authentication requirement now names the exact auth plumbing paths the sign-in checks accept, and
   puts a page the sign-in flow must show signed out at one of them (a sign-in failure page at

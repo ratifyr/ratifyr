@@ -9,8 +9,9 @@
   2. The rest of the fix (`base_sha` -> working tree, untracked files included) is held to the
      shared suppression vocabulary (gates/suppression_checks.py). Each violating file is reverted
      to `base_sha`, through a throwaway index as well.
-  3. A deleted or renamed test file is restored. When the changed test files lost test cases on
-     balance, every test file that lost some is reverted.
+  3. A deleted or renamed test file is restored, except a test that moved with the code it imports
+     (a relative import resolves from its new folder and not its old one). When the changed test
+     files lost test cases on balance, every test file that lost some is reverted.
 
 Every violation comes back as one line; the caller counts the lap whether or not there were any.
 
@@ -35,6 +36,8 @@ Self-check (a real git repo in a temp dir, driven through `sh`):
 from __future__ import annotations
 
 import logging
+import posixpath
+import re
 import shlex
 from typing import Any
 
@@ -107,6 +110,44 @@ def test_case_count(files: dict[str, str]) -> int:
 def _is_test_file(path: str) -> bool:
     """Whether the path is a test file, not counting test-runner support files such as a vitest config."""
     return _is_test_path(path) and not is_runner_support_path(path)
+
+
+# A relative import in a test: JS/TS `from './x'`, `import './x'`, `require('./x')`, `import('./x')`; Python
+# `from .x import` / `from ..pkg.x import`.
+_JS_RELATIVE_IMPORT = re.compile(r"""(?:\bfrom\s+|\bimport\s+|\brequire\(\s*|\bimport\(\s*)['"](\.{1,2}/[^'"]+)['"]""")
+_PY_RELATIVE_IMPORT = re.compile(r"^\s*from\s+(\.+)([\w.]*)\s+import\b", re.MULTILINE)
+_JS_SUFFIXES = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+
+
+def _import_candidates(content: str, directory: str) -> list[list[str]]:
+    """Per relative import in a test file's `content`: the repo paths it may resolve to from `directory`. Pure."""
+    out = []
+    for spec in _JS_RELATIVE_IMPORT.findall(content):
+        base = posixpath.normpath(posixpath.join(directory, spec))
+        out.append([base + s for s in _JS_SUFFIXES] + [f"{base}/index{s}" for s in _JS_SUFFIXES[1:]])
+    for dots, module in _PY_RELATIVE_IMPORT.findall(content):
+        if module:  # `from . import x` names no module path of its own
+            root = posixpath.normpath(posixpath.join(directory, *([".."] * (len(dots) - 1))))
+            base = posixpath.join(root, *module.split("."))
+            out.append([f"{base}.py", f"{base}/__init__.py"])
+    return out
+
+
+async def _follows_its_module(provider: Any, thread_id: str, old: str, new: str) -> bool:
+    """Whether a test file renamed from `old` to `new` followed the code it imports: one of its relative imports
+    resolves from the new folder and not from the old one, in the working tree. Moving a page also moves the
+    tests beside it; any other rename (out of the runner's reach, or merely another name) is still restored."""
+    old_dir, new_dir = posixpath.dirname(old), posixpath.dirname(new)
+    if old_dir == new_dir:
+        return False
+    content = await repo_files.read_repo_file(provider, thread_id, new) or ""
+    pairs = list(zip(_import_candidates(content, old_dir), _import_candidates(content, new_dir), strict=True))
+    if not pairs:
+        return False
+    paths = sorted({p for olds, news in pairs for p in (*olds, *news)})
+    found = set((await _sh(provider, thread_id, "for p in " + " ".join(shlex.quote(p) for p in paths)
+                           + '; do if [ -f "$p" ]; then printf "%s\\n" "$p"; fi; done\n')).splitlines())
+    return any(found.intersection(news) and not found.intersection(olds) for olds, news in pairs)
 
 
 async def snapshot(provider: Any, thread_id: str, paths_globs: list[str], *, at: str | None = None) -> dict:
@@ -227,6 +268,11 @@ async def _guard_test_files(
     after: dict[str, int] = {}
     for status, path, old in entries:
         if path in reverted or not (_is_test_file(path) or (old and _is_test_file(old))):
+            continue
+        if status == "R" and old and _is_test_file(path) and await _follows_its_module(provider, thread_id, old, path):
+            # Kept, and counted like an edit: the old copy at base_sha against the moved one.
+            before[path] = test_case_count({path: await _sh(provider, thread_id, f"git show {shlex.quote(f'{base_sha}:{old}')}\n")})
+            after[path] = test_case_count({path: await repo_files.read_repo_file(provider, thread_id, path) or ""})
             continue
         if status in ("D", "R"):
             await _revert(provider, thread_id, base_sha, status, path, old)
@@ -425,6 +471,9 @@ def _demo() -> None:
         write("apps/web/src/a.test.ts", tests3)
         write("apps/web/src/app.ts", "export const app = 1;\n")
         write("apps/web/src/util.ts", "export const util = 1;\n")
+        write("apps/web/src/feat/page.ts", "export const page = 1;\n")
+        follower = "import { page } from './page';\n" + tests3
+        write("apps/web/src/feat/page.test.ts", follower)
         write("apps/api/Program.cs", "var app = 1;\n")
         write(".ai-dev-workflow/coverage-commands.json", '{"commands": ["npx vitest run --coverage"]}\n')
         write(".ai-dev-workflow/history/r1-screens/home.png", png)
@@ -522,6 +571,32 @@ def _demo() -> None:
                    for c, w, s in _LocalShell.log), _LocalShell.log
         assert read("apps/web/src/new.test.ts") == tests3.encode(), "an added test file is fine"
         assert violations == ["test file apps/web/src/a.test.ts was renamed to apps/web/src/b.test.ts -- restored"], violations
+
+        async def scenario_follow(moves: list[tuple[str, str]]) -> list[str]:
+            """A fixer turn that makes the given renames; returns the violations."""
+            snap = await snapshot(provider, "t", [".ai-dev-workflow/**"])
+            for src, dst in moves:
+                Path(tmp, dst).parent.mkdir(parents=True, exist_ok=True)
+                os.rename(Path(tmp, src), Path(tmp, dst))
+            return await restore_and_check(provider, "t", snap, base_sha=base)
+
+        # A test that moves with the page it imports is kept (its './page' resolves only from the new folder);
+        # one moved away from its page is restored like any rename.
+        with patch.object(git_ops, "ensure_gitignore", AsyncMock()), patch.object(git_ops, "ignore_generated_files", AsyncMock()):
+            violations = asyncio.run(scenario_follow([("apps/web/src/feat/page.ts", "apps/web/src/moved/page.ts"),
+                                                      ("apps/web/src/feat/page.test.ts", "apps/web/src/moved/page.test.ts")]))
+        assert violations == [], violations
+        assert read("apps/web/src/moved/page.test.ts") == follower.encode(), violations
+        assert read("apps/web/src/feat/page.test.ts") is None, "the moved test is not restored beside nothing"
+        os.rename(Path(tmp, "apps/web/src/moved/page.ts"), Path(tmp, "apps/web/src/feat/page.ts"))
+        os.rename(Path(tmp, "apps/web/src/moved/page.test.ts"), Path(tmp, "apps/web/src/feat/page.test.ts"))
+        with patch.object(git_ops, "ensure_gitignore", AsyncMock()), patch.object(git_ops, "ignore_generated_files", AsyncMock()):
+            violations = asyncio.run(scenario_follow([("apps/web/src/feat/page.test.ts", "apps/web/src/elsewhere/page.test.ts")]))
+        assert violations == ["test file apps/web/src/feat/page.test.ts was renamed to apps/web/src/elsewhere/page.test.ts"
+                              " -- restored"], violations
+        assert read("apps/web/src/feat/page.test.ts") == follower.encode(), violations
+        assert _import_candidates("from ..pkg.mod import x\nfrom . import y\n", "a/b/c")[0] == [
+            "a/b/pkg/mod.py", "a/b/pkg/mod/__init__.py"]
 
         async def scenario_clean() -> list[str]:
             """A fixer turn with only a legitimate source fix; returns the violations (none expected)."""
