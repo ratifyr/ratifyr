@@ -211,7 +211,6 @@ module = [
     "src.model_config",
     "src.pipeline_layout",
     "src.preflight_nodes",
-    "src.prod_boot",
     "src.provenance",
     "src.rebuild",
     "src.repo_auth_settings",

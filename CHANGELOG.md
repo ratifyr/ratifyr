@@ -187,6 +187,13 @@ All notable changes to ratifyr are recorded here. The format follows
   text, never in the fields the gates read (a session cookie whose value is `High` no longer hides
   every High ZAP alert's risk); a gate field holding a value outside its vocabulary fails that check
   (not measured).
+- **The end-to-end stage boots only from the start file**: it no longer works out how to start an app
+  by itself. A repository without `appscan.json` gets a draft from what discovery finds; when there is
+  nothing to draft one from, the run fails its "app startup" check and says so. The turn each lap that
+  used to start the app now only reads the routing source and lists the pages and API endpoints the
+  checks visit, and later laps of the same attempt reuse that list (`AIDW_E2E_REUSE_PROVEN_LAUNCH`). The
+  boot's own recipe table (a draft carries the production commands instead) and the reuse of a start
+  command an earlier stage or lap proved are gone.
 
 - License: ratifyr is now under the Business Source License 1.1 (`BUSL-1.1`), not MIT. Evaluation
   and non-production use are free for anyone; individuals, non-profit organizations, government

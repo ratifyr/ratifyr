@@ -351,8 +351,8 @@ _SETTINGS: dict[str, _Setting] = {
     ),
     "AIDW_E2E_REUSE_PROVEN_LAUNCH": _Setting(
         "bool", "AIDW_E2E_REUSE_PROVEN_LAUNCH", "1", "e2e",
-        "Whether a fix-cycle lap reuses a previously-confirmed start_command/port instead of re-running launch discovery.",
-        "On (default) skips a paid discovery turn per lap once a launch is proven; turn off only if a stale cache is suspected of masking a real app-source change.",
+        "Whether a fix-cycle lap reuses the routes an earlier lap of the same e2e attempt booted with instead of re-running route discovery.",
+        "On (default) skips a paid route-discovery turn per lap once a boot has used its routes; turn off only if a fix lap adds pages the reused list would miss.",
         "true/false",
     ),
     "AIDW_START_FILE_DIFF_LINES_MAX": _Setting(

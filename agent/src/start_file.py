@@ -117,7 +117,7 @@ def _startable(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _prod_recipe(candidate: dict[str, Any], cwd: str) -> dict[str, Any] | None:
     """How a candidate builds and starts the way it ships, run from `cwd`, with appscan's placeholders; None for a
     framework with no production server here (static SPAs, Express, Django, ...: the process keeps its development
-    start for production too, labelled "development" at boot, P9). The recipes prod_boot holds today, moved."""
+    start for production too, labelled "development" at boot, P9)."""
     framework = candidate.get("framework")
     target = candidate.get("app_target")
     if framework == "aspnet":

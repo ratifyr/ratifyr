@@ -100,8 +100,9 @@ def is_platform_identity_env(name: str) -> bool:
 
 # What the platform's test harness sets for every e2e run -- the suite's BASE_URL (e2e_nodes) and
 # the platform sign-in global setup's E2E_* -- and what every app boot command exports itself
-# (e2e_nodes: _with_port_env's PORT / ASPNETCORE_URLS, a supporting service's WEB_ORIGIN, the
-# _DEBUG_BOOT_ENV switches not already reserved; its self-check pins that list to this one). Never
+# (the start file's port variables PORT / ASPNETCORE_URLS and an api's WEB_ORIGIN, the tech-stack
+# probe's _with_port_env, e2e_nodes' _DEBUG_BOOT_ENV switches not already reserved; its self-check
+# pins that list to this one). Never
 # an app setting: never declared, harvested or listed, so never blank. Exact names, as set.
 _PLATFORM_HARNESS_NAMES = frozenset({
     "BASE_URL", "PORT", "ASPNETCORE_URLS", "WEB_ORIGIN",

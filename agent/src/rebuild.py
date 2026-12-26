@@ -1187,17 +1187,15 @@ def make_rebuild_node(spec: RebuildSpec):
             provider, thread_id, rb, build_ok, skip_toolchain_capture, used_persisted_build_command,
         )
 
-        # Deliberate asymmetry vs. e2e_nodes.py's start_command (Task 6 review, Important item):
-        # a persisted build_commands set that later FAILS a replay here is never invalidated. This
-        # is intentional, not an oversight: a build failure's own fix loop (make_fix_node, below)
-        # is written to FIX THE CODE so the SAME command succeeds -- that is what this whole
-        # placement's replay-then-fix cycle already did BEFORE Task 6 touched this file, persisted
-        # or not. A start_command, by contrast, can be genuinely WRONG in a way no code fix
-        # resolves (the app moved directories, needs a different port/flag) -- that asymmetry is
-        # why e2e's cache needs active forgetting and this one doesn't. The one real risk this
-        # accepts: a persisted build_commands set that becomes stale for a reason no code fix can
-        # repair (e.g. a later stage restructures the repo layout) will still burn a placement's
-        # fix cycles before escalating, same as a bad FRESH discovery already could pre-Task-6 --
+        # Deliberate (Task 6 review, Important item): a persisted build_commands set that later
+        # FAILS a replay here is never invalidated. This is intentional, not an oversight: a build
+        # failure's own fix loop (make_fix_node, below) is written to FIX THE CODE so the SAME
+        # command succeeds -- that is what this whole placement's replay-then-fix cycle already did
+        # BEFORE Task 6 touched this file, persisted or not. (How the app STARTS is not cached at
+        # all: e2e boots from the repository's start file.) The one real risk this accepts: a
+        # persisted build_commands set that becomes stale for a reason no code fix can repair
+        # (e.g. a later stage restructures the repo layout) will still burn a placement's fix
+        # cycles before escalating, same as a bad FRESH discovery already could pre-Task-6 --
         # not a new failure mode, just not actively short-circuited either.
 
         build_ok, red_failed, red_detail, red_passed = await _rebuild_red_gate(

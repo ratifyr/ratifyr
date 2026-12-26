@@ -215,8 +215,8 @@ def _add_python_entry(text: str, add: Any, path: str, name: str) -> None:
             "likely_class": "api",
             "runtime": "python",
             "marker": f"{name} instantiates FastAPI() as `{app_var}`",
-            # $PORT, not a literal number: e2e_nodes._with_port_env's generic (non-dotnet)
-            # fallback already does `export PORT={port}; {command}` before running this --
+            # $PORT, not a literal number: the boot exports PORT first (the start file's port_env,
+            # e2e_nodes._with_port_env for the tech-stack probe) before running this --
             # uvicorn has no PORT-env-var convention of its own (unlike Next/Express/Vite),
             # so the command reads the shell var itself instead of guessing a CLI flag name
             # that differs per framework. `_scanned_launch_command` prepends `cd {path} &&`
@@ -263,7 +263,7 @@ def _csproj_candidate(path: str, text: str) -> dict[str, Any] | None:
         return None
     if signals["likely_class"] in ("api", "web") and "start_command" not in signals:
         signals["start_command"] = f"dotnet run --project {_app_dir(path)}"
-    # Read here so prod_boot.recipe stays pure: the published dll is named after it.
+    # Read here so start_file._prod_recipe stays pure: the published dll is named after it.
     assembly = re.search(r"<AssemblyName>\s*([^<\s]+)\s*</AssemblyName>", text)
     if assembly:
         signals["assembly"] = assembly.group(1)

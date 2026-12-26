@@ -225,10 +225,9 @@ async def read_toolchain_value(provider: SandboxProvider, thread_id: str, key: s
     tools/available/security_tools/playwright_version/... -- see its docstring), or None when the
     manifest, the section, or the key itself is absent/unreadable.
 
-    Task 6 (toolchain-command reuse): rebuild.py's build command and e2e_nodes.py's proven start
-    command are persisted into this same section (via `persist_toolchain_value` below) so a later
-    rebuild placement / a fresh e2e attempt can read a previously-proven value instead of
-    independently re-asking the model every time.
+    Task 6 (toolchain-command reuse): rebuild.py's build command is persisted into this same
+    section (via `persist_toolchain_value` below) so a later rebuild placement can read a
+    previously-proven value instead of independently re-asking the model every time.
     """
     raw = await repo_files.read_repo_file(provider, thread_id, MANIFEST_PATH)
     if not raw:
@@ -249,9 +248,8 @@ async def persist_toolchain_value(provider: SandboxProvider, thread_id: str, key
     `update_manifest(provider, thread_id, {"toolchain": {key: value}})` call would silently wipe
     every sibling field record_toolchain already wrote (or a sibling key THIS function itself wrote
     for a different key), so this reads the section fresh and merges in Python first. `value=None`
-    forgets a previously-persisted value (e.g. a proven command that just failed to boot again --
-    see e2e_nodes.py's own call site) rather than leaving a stale entry that would keep being read
-    back as though it were still good.
+    forgets a previously-persisted value rather than leaving a stale entry that would keep being
+    read back as though it were still good.
     """
     raw = await repo_files.read_repo_file(provider, thread_id, MANIFEST_PATH)
     try:
@@ -1065,12 +1063,10 @@ async def _boot_candidates(
             "path": candidate.get("path"),
             "started": started,
             "reason": reason,
-            # Task 6 synergy: the exact, already port-bound command this probe just proved boots --
-            # e2e_nodes.py reads this (start_command + port together; the command has a specific
-            # port baked in via _with_port_env, so the two are read together, never separately) as
-            # its own first choice, ahead of its manifest-persisted proven-launch cache, since this
-            # is independently boot-proven by an earlier stage. None when this candidate did not
-            # start -- discovered separately for a future placement, never a stale guess.
+            # The exact, already port-bound command this probe just proved boots, and its port (the
+            # command has the port baked in via _with_port_env, so the two are read together, never
+            # separately): the approval's record of what booted. e2e boots from the start file, not
+            # from this. None when this candidate did not start -- never a stale guess.
             "start_command": launch_command,
             "port": port,
         })

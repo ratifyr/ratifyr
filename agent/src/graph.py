@@ -4845,9 +4845,9 @@ def _fresh_e2e_state(state: GraphState, reset_e2e: bool) -> dict[str, Any]:
     # counter needs the exact same unconditional per-run reset as verify_cycle_count above -- a run
     # that escalated at the cap must not re-enter every later run already AT it. A fired reset-e2e
     # goes further and rebuilds the WHOLE e2e sub-state from e2e_nodes.default_e2e_state() (not
-    # just attempt), so Fix 2's cached proven_start_command/proven_port/proven_routes/
-    # proven_api_routes clear too -- a stale cached launch config carried over from the very run
-    # being reset is exactly the kind of thing this lever exists to discard.
+    # just attempt), so the reused proven_routes/proven_api_routes clear too -- stale routes
+    # carried over from the very run being reset are exactly the kind of thing this lever exists
+    # to discard.
     """The e2e sub-state for a new run: the attempt counter reset and last run's evidence cleared, or rebuilt
     from scratch when reset-e2e fired."""
     e2e_state = dict(e2e_nodes.default_e2e_state()) if reset_e2e else dict(state.get("e2e") or {})
@@ -6251,19 +6251,16 @@ def _demo_reset_e2e_lever() -> None:
     are exactly these extracted pure helpers), and stubbing its session_store/sandbox_registry/
     tech_stack_signals dependencies would be new scaffolding this repo doesn't use elsewhere."""
     # e2e: a fired reset must discard the WHOLE sub-state via default_e2e_state(), not just zero
-    # "attempt" the way every ordinary intake call does -- Fix 2's proven_* launch cache is exactly
+    # "attempt" the way every ordinary intake call does -- the reused proven_* routes are exactly
     # the kind of carryover this lever exists to clear.
     dirty_e2e = dict(e2e_nodes.default_e2e_state())
     dirty_e2e["attempt"] = 4
-    dirty_e2e["proven_start_command"] = "npm run dev"
-    dirty_e2e["proven_port"] = 3000
     dirty_e2e["proven_routes"] = ["/"]
+    dirty_e2e["proven_api_routes"] = ["/api/x"]
     reset_e2e_state = dict(e2e_nodes.default_e2e_state())
     reset_e2e_state["attempt"] = 0
     assert reset_e2e_state != dirty_e2e, "sanity: the dirtied fixture must actually differ from a fresh reset"
-    assert reset_e2e_state["proven_start_command"] is None
-    assert reset_e2e_state["proven_port"] is None
-    assert reset_e2e_state["proven_routes"] == []
+    assert reset_e2e_state["proven_routes"] == [] and reset_e2e_state["proven_api_routes"] == []
     assert reset_e2e_state["attempt"] == 0
 
     # Stages + rebuild placements: drive the REAL _apply_reset_e2e, not a hand-typed duplicate of

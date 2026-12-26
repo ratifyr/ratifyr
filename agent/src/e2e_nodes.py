@@ -53,7 +53,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from pydantic import Field
 
-from . import agent_sweep, app_config, app_discovery, config_harvest, prod_boot, start_file
+from . import agent_sweep, app_config, app_discovery, config_harvest, start_file
 from . import config as workflow_config
 from . import access_rules, fake_idp, fixer_guard, git_ops, sandbox_env, model_config, repo_auth_settings, repo_design_settings, repo_files, repo_test_config, repo_test_users, route_model, run_failure, session_store, spec_ledger
 from . import app_scan
@@ -63,7 +63,7 @@ from . import run_activity, workflow_persistence
 from .chat_model import get_chat_model_for_thread, lap_role
 from .cli_agent_exec import write_scratch_file
 from .exit_nodes import HISTORY_DIR
-from .preflight_nodes import MANIFEST_PATH, persist_toolchain_value, read_toolchain_value
+from .preflight_nodes import MANIFEST_PATH
 from .prompt_loader import load_prompt_pair, render_prompt
 from .schemas import presence_values
 from .text_truncate import truncate_middle
@@ -106,7 +106,8 @@ class E2EState(TypedDict):
     lighthouse: dict[str, Any] | None  # worst-of-routes perf/a11y scores + failing audits, or None
     # when lighthouse never produced a score (non-UI repo, tool/browser gap, a failed production
     # boot) -- fail-open, same contract as the skill gate: an infra gap must never read as a score of
-    # zero. Its "boot" says which boot it scored: "production", or "development" (no recipe, P9).
+    # zero. Its "boot" says which boot it scored: "production", or "development" (a process with no production
+    # start of its own, P9).
     # This lap's production boot (_production_boot_checks): {status: booted|failed|held, tiers:
     # [{path, port, boot: production|development}], error, log (the tier log its failure points at),
     # failures_before (the dev checks' count, _fix_log_path)}, or None (the lap ended before it).
@@ -127,25 +128,11 @@ class E2EState(TypedDict):
     # E2E_REPORT_PATH right after the suite wrote it; the Eval layer's only browser evidence (spec
     # 2026-10-08 §6.1: never a find over the tree). None = no report this lap.
     browser_outcomes: dict[str, Any] | None
-    # A start_command/port/routes/api_routes tuple a PREVIOUS lap this e2e stage attempt actually
-    # booted and confirmed ready (see e2e_run_node's `ready` check) -- lets a retry lap skip the
-    # paid GHCP launch-discovery turn and reboot straight from a known-good command. None/[] means
-    # "nothing proven yet" (fresh stage entry, or a prior lap's cache-hit came back not-ready and
-    # was cleared). Reset by e2e_gate_check_node on every fresh stage entry (see its own comment).
-    proven_start_command: str | None
-    proven_port: int | None
+    # The routes and api_routes a PREVIOUS lap of this e2e stage attempt booted with (the route-discovery
+    # turn's report, widened with the specs' routes) -- lets a retry lap skip the paid route-discovery turn
+    # (_discover_routes). [] means "nothing yet". Reset by e2e_gate_check_node on every fresh stage entry.
     proven_routes: list[str]
     proven_api_routes: list[str]
-    # Task 6 fix-round (Bug B): tech-stack approval's boot_evidence (unlike proven_start_command
-    # above) has no in-process self-invalidation -- it lives in tech-stack.approved.json, a document
-    # this stage doesn't own, and _resolve_cold_start_hint unconditionally prefers it whenever it's
-    # present. Without this flag, a boot_evidence-sourced command that fails to boot under e2e's own
-    # stricter conditions (a missing secret, a different port, a slower cold start) would be
-    # re-hydrated and re-tried IDENTICALLY on every subsequent lap of the same attempt, never
-    # reaching real LLM discovery. Set True the moment a boot_evidence-sourced hydration fails its
-    # boot proof this attempt; checked before even reading boot_evidence again. Reset only at a
-    # genuine fresh stage entry (e2e_gate_check_node), same lifecycle as proven_start_command above.
-    boot_evidence_exhausted: bool
     # The fake IdP THIS lap booted (None = it didn't run). Reset at the top of every lap: the previous
     # lap's IdP died in _finalize_run, and a stale port would make the auth gate read a redirect to it
     # as "protected".
@@ -169,11 +156,10 @@ class E2EState(TypedDict):
     config_not_applicable: dict[str, list[str]]
 
 
-class AppLaunchReport(StageReport):
-    """What the app-launch discovery agent must report (prompts/e2e_run.md)."""
+class AppRoutesReport(StageReport):
+    """What the route-discovery agent must report (prompts/e2e_run.md): the app's pages and API endpoints, read
+    from its routing source. How every process starts is the start file's (start_file), never this turn's."""
 
-    start_command: str = ""
-    port: int = 0
     routes: list[str] = Field(
         default_factory=list,
         description="Every user-facing route path the app serves, e.g. ['/', '/expenses']. Used to "
@@ -220,11 +206,8 @@ def default_e2e_state() -> E2EState:
         "service_urls": [],
         "auth_check": None,
         "browser_outcomes": None,
-        "proven_start_command": None,
-        "proven_port": None,
         "proven_routes": [],
         "proven_api_routes": [],
-        "boot_evidence_exhausted": False,
         "idp_port": None,
         "idp_url": None,
         # The config names this lap's boot got from the platform's sign-in setup (the fake IdP's settings and
@@ -474,8 +457,8 @@ def _extract_route_from_goto(call_text: str) -> str | None:
 async def _discover_routes_from_specs(provider: Any, thread_id: str) -> list[str]:
     """Best-effort additional routes for Lighthouse, mined from the e2e suite's OWN test source
     (root-caused 2026-09-12, user-reported: a real WCAG-contrast failure on the poll-detail screen
-    went unnoticed because Lighthouse only ever scans `AppLaunchReport.routes` -- an LLM's
-    pre-declared guess at launch time, confirmed to be the ONLY route list this pipeline has;
+    went unnoticed because Lighthouse only ever scans `AppRoutesReport.routes` -- an LLM's
+    pre-declared guess, confirmed to be the ONLY route list this pipeline has;
     there is no independent record anywhere of what the suite's browser session actually
     navigated to). Rather than building new runtime instrumentation (a real trace/network capture,
     a materially bigger change), grep the suite's own spec files for `.goto(...)` calls -- the
@@ -515,8 +498,8 @@ async def _rechecked_tech_stack(
         # (`next: not found`), and e2e then skipped for the whole run on a verdict about a tree
         # that no longer exists. Re-probe once, live, now that the code stages have run
         # (recheck_tech_stack_startability: a fresh app_discovery scan, the same boot probe, the
-        # approved sidecar rewritten). The fresh verdict goes back into state too -- e2e_run's
-        # proven-launch cache reads its boot_evidence. Skipped only if it still doesn't start.
+        # approved sidecar rewritten). The fresh verdict goes back into state too. Skipped only if it
+        # still doesn't start.
         from . import preflight_nodes  # lazy: preflight_nodes imports this module
 
         try:
@@ -588,8 +571,8 @@ async def e2e_gate_check_node(state: dict[str, Any], config: RunnableConfig) -> 
     e2e["config_dir"] = config_dir or ""
     e2e["status"] = "running"
     # app_check_record ran pre-scaffold, so its recorded apps list reflects a possibly-empty (or
-    # since-changed) repo -- always re-derive start_command/port fresh against the now-scaffolded
-    # repo for e2e_run to use (exit_nodes.py's own verify_exit_readiness established this same
+    # since-changed) repo -- always re-derive the candidates fresh against the now-scaffolded
+    # repo, for e2e_run to draft a start file from (exit_nodes.py's own verify_exit_readiness established this same
     # "re-scan now that the code exists" precedent). No longer greenfield-only: a brownfield repo
     # that had zero startable apps before scaffolding has the exact same staleness problem.
     scan = await app_discovery.collect_evidence(provider, thread_id)
@@ -600,14 +583,10 @@ async def e2e_gate_check_node(state: dict[str, Any], config: RunnableConfig) -> 
         return {"e2e": e2e, **extra}
     # Fresh stage entry -- e2e_run_node's `dict(state.get("e2e") or default_e2e_state())` PRESERVES
     # the existing e2e dict, so without this explicit reset a second stage entry within the same run
-    # (e.g. a remediation-triggered redo) could reuse a launch config proven against now-stale app
-    # source. Explicit, not "start from default_e2e_state()" here: this function only re-derives
+    # (e.g. a remediation-triggered redo) could reuse routes discovered against now-stale app source.
+    # Explicit, not "start from default_e2e_state()" here: this function only re-derives
     # app_candidates fresh, same precedent -- everything else in `e2e` still carries forward.
-    _clear_proven_launch(e2e)
-    # Same fresh-entry lifecycle as proven_start_command just above, but a SEPARATE reset point
-    # (not folded into _clear_proven_launch, which also fires on an ordinary same-attempt boot
-    # failure below -- that path must NOT forgive boot_evidence, or it would be re-tried forever).
-    e2e["boot_evidence_exhausted"] = False
+    _clear_proven_routes(e2e)
 
     return {"e2e": e2e, **extra}
 
@@ -990,39 +969,6 @@ def _is_api_url_env_name(name: str) -> bool:
     return not name.endswith(_CREDENTIAL_ENV_SUFFIXES) and any(hint in name for hint in _API_ENV_HINTS)
 
 
-def _service_name_tokens(candidate: dict[str, Any]) -> set[str]:
-    """Identifying words for a service, from its name and the last segments of its path.
-
-    `apps/orders-api` -> {"apps", "orders", "api", "orders-api"} minus the noise words below, so
-    "orders" survives as the distinguishing token and "api"/"apps" do not. Pure, so the matching
-    below is testable without a repo.
-    """
-    raw = f"{candidate.get('name') or ''} {candidate.get('path') or ''}"
-    tokens = {t for t in re.split(r"[^A-Za-z0-9]+", raw.lower()) if len(t) > 2}
-    # Words shared by every service in a monorepo carry no signal and would match everything.
-    return tokens - {"apps", "app", "api", "src", "srv", "service", "services", "server", "backend", "web"}
-
-
-def _url_for_env_name(env_name: str, services: list[tuple[dict[str, Any], str]], fallback: str) -> str:
-    """The booted service this env var is asking for, or `fallback` when nothing distinguishes it.
-
-    Every discovered env name used to receive service_urls[0] -- the FIRST booted service. With one
-    API that is correct and this function returns the same answer. With two it silently wired the
-    frontend to whichever sorted first and left the other unreachable: it booted, passed its
-    readiness probe, and nothing ever told the app where it was.
-
-    Matched on the service's own distinguishing tokens appearing in the variable name, which is how
-    these are conventionally spelled (ORDERS_API_URL for apps/orders-api, AUTH_BASE_URL for
-    apps/auth). No match means no evidence, and inventing one would be worse than the documented
-    single-service behaviour -- so the fallback is preserved exactly.
-    """
-    lowered = env_name.lower()
-    matches = [url for candidate, url in services if any(tok in lowered for tok in _service_name_tokens(candidate))]
-    # Exactly one service claims this name -> unambiguous. Two or more -> the name does not actually
-    # distinguish them, so guessing would be arbitrary; fall back rather than pick.
-    return matches[0] if len(matches) == 1 else fallback
-
-
 async def _api_env_names(provider: Any, thread_id: str) -> list[str]:
     """Env var names this repo reads to find its backend.
 
@@ -1058,7 +1004,7 @@ def _with_port_env(command: str, port: int, runtime: str) -> str:
     ASPNETCORE_URLS by any ASP.NET Core host -- whereas the flag spelling differs per framework and
     guessing it wrong is the brittleness this pipeline keeps removing.
     """
-    # `export VAR=..; cmd`, never a `VAR=.. cmd` prefix: proven/scanned commands routinely chain
+    # `export VAR=..; cmd`, never a `VAR=.. cmd` prefix: scanned commands routinely chain
     # (`cd apps/web && next dev`), and a prefix assignment scopes to the FIRST word only -- the
     # variable is gone after `&&`. Observed live (s04 run 18): API_BASE_URL was injected exactly
     # this way, evaporated at the `&&`, and the app fell back to a dead default port -- every SSR
@@ -1284,8 +1230,8 @@ def _scanned_launch_command(candidate: dict[str, Any]) -> str:
     app_discovery records what a marker file PROVES, not a runnable invocation: a package.json with a
     dev script yields the bare `npm run dev`, with no idea of its own directory. Executed from the
     repo root that dies with `ENOENT ... open '/workspace/repo/package.json'` -- observed live on a
-    generated monorepo, where the app lives in apps/web. Only the PRIMARY app gets a GHCP-proven
-    command (which includes its own cd); supporting services use this.
+    generated monorepo, where the app lives in apps/web. The tech-stack startability probe
+    (probe_candidate_boot) boots a candidate with it; e2e boots from the start file.
 
     Left alone when the command already changes directory or names its project explicitly (e.g.
     `dotnet run --project apps/api`), which is already root-relative.
@@ -1297,72 +1243,6 @@ def _scanned_launch_command(candidate: dict[str, Any]) -> str:
     if command.startswith("cd ") or "--project" in command or "--prefix" in command:
         return command
     return f"cd {shlex.quote(path)} && {command}"
-
-
-async def _boot_evidence_start_command(provider: Any, thread_id: str, target_path: str) -> tuple[str, int] | None:
-    """(start_command, port) tech-stack approval's own boot probe (preflight_nodes.
-    probe_tech_stack_startability, brownfield-only) already independently proved boots FOR THE
-    CANDIDATE AT `target_path`, or None.
-
-    `target_path` must match the SPECIFIC candidate e2e_run_node itself selected as `app` (its own
-    "web class wins over API" selection, `_candidate_class(a) == "web"` above) -- `boot_evidence` is
-    built in alphabetical-path order by probe_tech_stack_startability, entirely independent of that
-    selection. Bug fix (Task 6 review): the first version of this function returned the first
-    STARTED entry regardless of which candidate it was, so a brownfield full-stack repo where BOTH
-    an API and a web candidate booted during tech-stack approval could hydrate the API's
-    command/port into the slot meant for the web app -- the supporting-services loop then boots the
-    API a second time on a different port while the real web app is never booted, and Playwright
-    ends up pointed at the wrong service. Matching on path (falling back to `candidate`/name when a
-    legacy boot_evidence entry has no path) ties the hydrated value to the exact candidate it was
-    proven for.
-
-    Task 6 synergy: that probe used to keep only the `started` bool per candidate and discard
-    which command string (and port -- it is already baked into the command via `_with_port_env`)
-    actually worked; it now records both in `boot_evidence`, read here as e2e_run_node's own FIRST
-    choice on a cold attempt -- ahead of its manifest-persisted proven-launch cache (see that call
-    site's own comment), since this is independently boot-proven by an earlier stage. Still
-    re-proven by a real boot before e2e_run_node trusts it (never skipped) -- this only supplies
-    the candidate value to try.
-    """
-    raw = await repo_files.read_repo_file(provider, thread_id, workflow_persistence.TECH_STACK_APPROVED_PATH)
-    if not raw:
-        return None
-    try:
-        approved = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(approved, dict):
-        return None
-    target = str(target_path or ".").strip()
-    for entry in approved.get("boot_evidence") or []:
-        if not isinstance(entry, dict) or not entry.get("started"):
-            continue
-        entry_path = str(entry.get("path") or entry.get("candidate") or "").strip()
-        if entry_path != target:
-            continue
-        command = str(entry.get("start_command") or "").strip()
-        port = entry.get("port")
-        if command and isinstance(port, int):
-            return command, port
-    return None
-
-
-def _resolve_cold_start_hint(
-    boot_evidence_hint: tuple[str, int] | None, persisted_command: Any, requested_port: int,
-) -> tuple[str, int] | None:
-    """Pure decision half of the cold-attempt hydration above: which (command, port) pair to try
-    FIRST, before a real discovery turn -- boot_evidence_hint (already independently boot-proven,
-    WITH the exact port it was proven against) wins over persisted_command (this stage's own
-    manifest-persisted proven-launch cache, a bare command string with no port of its own, paired
-    here with whatever port THIS attempt already picked). Neither is trusted without still being
-    re-proven by a real boot (the caller's existing `ready` check, unchanged) -- this only decides
-    which candidate earns that proof first. None when neither source has anything to offer.
-    """
-    if boot_evidence_hint is not None:
-        return boot_evidence_hint
-    if isinstance(persisted_command, str) and persisted_command.strip():
-        return persisted_command, requested_port
-    return None
 
 
 def _report_path_for(config_dir: str) -> str:
@@ -1656,7 +1536,7 @@ def _playwright_suite_command(
 # own documented switch and is inert where meaningless. ASP.NET's Development environment turns a
 # bare 500 into a developer exception page with the real stack. NODE_ENV is deliberately absent:
 # dev servers set their own, and forcing it corrupts a `next build`. The frontend half of
-# legibility (unminified React errors) comes from the launch prompt preferring dev servers.
+# legibility (unminified React errors) comes from the start file's development start (a dev server).
 _DEBUG_BOOT_ENV = (
     "ASPNETCORE_ENVIRONMENT=Development DOTNET_ENVIRONMENT=Development "
     "ASPNETCORE_DETAILEDERRORS=true NEXT_TELEMETRY_DISABLED=1 FLASK_DEBUG=1 PYTHONUNBUFFERED=1"
@@ -1806,7 +1686,7 @@ async def probe_candidate_boot(
     this, a genuinely startable app whose boot path reads such a value would probe as permanently
     not-startable, and the "Recheck" action (whose own docstring names exactly this scenario) would
     re-probe with the same gap and never actually fix it. Deliberately still lighter than
-    e2e_run_node's real boot otherwise: no GHCP launch-discovery turn, no cross-service env wiring
+    e2e_run_node's real boot otherwise: no start file, no cross-service env wiring
     (WEB_ORIGIN/API_BASE_URL), no fake IdP -- this only needs to answer "does this one
     candidate's OWN start_command bring up a process that opens its port," the static-vs-real gap
     app_discovery.py's own docstring names. Reuses E2E_APP_LOG_PATH and the app's launch files (not
@@ -1814,11 +1694,9 @@ async def probe_candidate_boot(
     same one-container-per-session sandbox.
 
     Returns (started, reason, launch_command, port) -- reason is populated on failure only;
-    launch_command/port are populated on SUCCESS only (Task 6 synergy: the caller, preflight_nodes.
-    probe_tech_stack_startability, used to keep only the `started` bool and discard which exact,
-    already port-bound command string actually worked -- this is that command, runnable as-is, and
-    the port it was proven against, which e2e_nodes.py's own proven-launch cache needs alongside it
-    since the command has a specific port baked in via `_with_port_env`).
+    launch_command/port are populated on SUCCESS only: the exact, already port-bound command that
+    worked and the port it was proven against, which the caller records in the tech-stack approval's
+    boot_evidence (the command has its port baked in via `_with_port_env`).
     """
     name = str(candidate.get("name") or candidate.get("path") or "app")
     command = str(candidate.get("start_command") or "").strip()
@@ -1898,141 +1776,39 @@ async def e2e_run_node(state: dict[str, Any], config: RunnableConfig) -> dict[st
                 await _mask_collected_logs(provider, thread_id)
 
 
-def _startable_candidates(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """(startable, app): the candidates with a start_command, one per directory, backend first; `app`
-    is the one playwright drives (the UI candidate when there is one, else the single process)."""
-    # Deduplicate by directory FIRST. app_discovery emits one candidate per marker file, so a single
-    # Next.js app yields two records for apps/web (its package.json and its next.config.ts). Without
-    # this, one copy became the primary app and its own duplicate was booted a second time as a
-    # "supporting service", which then failed its readiness probe against the port the primary
-    # already held -- reported as "the supporting app at apps/web never answered".
-    startable: list[dict[str, Any]] = []
-    seen_paths: set[str] = set()
-    for candidate in candidates:
-        if not str(candidate.get("start_command") or "").strip():
-            continue
-        path = str(candidate.get("path") or ".")
-        if path in seen_paths:
-            continue
-        seen_paths.add(path)
-        startable.append(candidate)
-    # BACKEND FIRST, then the UI app. A full-stack repo has two processes, and the previous code
-    # booted only the first startable candidate -- for a generated monorepo that is the web app,
-    # leaving the API down. Every screenshot then showed a UI whose fetch calls failed, which still
-    # satisfied "screenshots exist" and shipped visual "evidence" of a working app that wasn't.
-    # A dependency ordering, not a preference: the UI's first render may call the API.
-    startable.sort(key=lambda a: 0 if _candidate_class(a) in ("api", "service", "azure_function") else 1)
-    # The app to point playwright at is the UI one when there is one (that's what has routes to
-    # screenshot); otherwise whatever single process exists.
-    app = next((a for a in startable if _candidate_class(a) == "web"), None) or (
-        startable[0] if startable else None
+async def _discover_routes(
+    state: dict[str, Any], e2e: dict[str, Any], *, run_id: Any, thread_id: str,
+) -> tuple[AppRoutesReport, bool]:
+    """(the routes report, whether it came from an earlier lap). The start file says how every process starts; this
+    turn only reads the app's routing source and lists its pages and API endpoints -- it never starts the app. A
+    later lap of this e2e stage attempt reuses the routes the first one booted with (_cache_proven_routes) instead
+    of paying the turn again; AIDW_E2E_REUSE_PROVEN_LAUNCH off always runs the turn."""
+    if workflow_config.AIDW_E2E_REUSE_PROVEN_LAUNCH and e2e.get("proven_routes"):
+        return AppRoutesReport(routes=list(e2e["proven_routes"]), api_routes=list(e2e.get("proven_api_routes") or [])), True
+    report = await stack_runner.run_and_report(
+        thread_id,
+        stage_key="e2e-run",
+        prompt_name="e2e_run",
+        schema=AppRoutesReport,
+        provider=state["provider"],
+        run_id=run_id,
+        # Session-poisoning fix: this node "re-runs against the SAME run_id" every e2e fix cycle
+        # (see _e2e_run_attempt's own comment), so a static stage_key+role would
+        # --resume the same growing session e2e_fix_node's own attempt-numbered key already avoids.
+        # Same e2e["attempt"] counter, same reasoning.
+        lap=e2e.get("attempt", 0),
     )
-    return startable, app
-
-
-async def _hydrate_proven_launch(
-    provider: Any, thread_id: str, state: dict[str, Any], e2e: dict[str, Any], app: dict[str, Any], requested_port: int,
-    *, from_file: bool = False,
-) -> bool:
-    """Task 6 (requirement 4): a FRESH e2e attempt (a rewind, a retry, a resumed run) starts the
-    in-memory proven-launch cache cold every time, paying the discovery turn again even when the exact
-    same command would still work -- hydrate it from a value proven OUTSIDE this attempt before
-    falling through to a real discovery turn, same "prefer known, discover on miss" shape as
-    requirement 1's test-command wiring. Two sources, most-proven first: tech-stack approval's
-    own already-boot-proven candidate for THIS SPECIFIC selected `app` (brownfield only --
-    probe_tech_stack_startability never runs for a greenfield repo -- and not if it already failed
-    to boot earlier THIS attempt, see boot_evidence_exhausted), then this stage's own
-    manifest-persisted proven-launch cache (an earlier e2e attempt THIS run, or a past run's, that
-    got as far as `_cache_proven_launch`). Only when the in-memory cache is itself empty --
-    a lap that already proved something THIS attempt always wins, unchanged.
-    Returns whether the hydrated value came from boot evidence. Never with a start file (`from_file`): it
-    names how every process starts, and a hydrated command would only stand in for the route report."""
-    if from_file or not workflow_config.AIDW_E2E_REUSE_PROVEN_LAUNCH or e2e.get("proven_start_command"):
-        return False
-    boot_evidence_hint = (
-        None if is_greenfield_repo(state) or e2e.get("boot_evidence_exhausted")
-        else await _boot_evidence_start_command(provider, thread_id, str(app.get("path") or "."))
-    )
-    persisted_command = await read_toolchain_value(provider, thread_id, "start_command")
-    hydrated = _resolve_cold_start_hint(boot_evidence_hint, persisted_command, requested_port)
-    if hydrated is None:
-        return False
-    command, port = hydrated
-    _cache_proven_launch(e2e, command, port, [], [])
-    return boot_evidence_hint is not None and hydrated == boot_evidence_hint
-
-
-async def _discover_launch(
-    state: dict[str, Any], e2e: dict[str, Any], app: dict[str, Any], *, run_id: Any, thread_id: str, requested_port: int,
-    from_file: bool = False,
-) -> tuple[Any, int, str, bool]:
-    """(launch, port, start_command, used_proven_launch). Skips the paid GHCP proving turn when a
-    previous lap THIS stage attempt already proved a start_command/port pair boots and answers (see the
-    cache write at `ready` in _e2e_run_attempt, and its clear on a stale-cache failure): retries then
-    only re-pay the reboot, not the discovery. AIDW_E2E_REUSE_PROVEN_LAUNCH is the operator
-    kill-switch; a falsy cached command (nothing proven yet this attempt, or e2e_gate_check_node's
-    fresh-stage-entry reset just cleared it) always falls through to the real discovery turn,
-    unchanged. A value hydrated from OUTSIDE this attempt takes the identical path from here on --
-    boot it, curl it, and only trust it once that proof actually passes (`ready`); never skipped,
-    same guarantee as a same-attempt cache hit."""
-    used_proven_launch = _should_reuse_proven_launch(e2e)
-    if used_proven_launch:
-        launch = _synthesized_launch_from_cache(e2e, requested_port)
-    else:
-        # GHCP discovers AND proves the launch values (it actually starts the app, curls it, then
-        # stops it) instead of Python trusting app_discovery's static guess -- the same wrong-root /
-        # wrong-command failure family that broke every other stack-specific invocation. Python still
-        # owns the launch itself: this app must outlive the GHCP turn, and a detached process started
-        # inside a finished tool call has no defined lifetime.
-        launch = await stack_runner.run_and_report(
-            thread_id,
-            stage_key="e2e-run",
-            prompt_name="e2e_run",
-            schema=AppLaunchReport,
-            provider=state["provider"],
-            run_id=run_id,
-            # Session-poisoning fix: this node "re-runs against the SAME run_id" every e2e fix cycle
-            # (see _e2e_run_attempt's own comment), so a static stage_key+role would
-            # --resume the same growing session e2e_fix_node's own attempt-numbered key already avoids.
-            # Same e2e["attempt"] counter, same reasoning.
-            lap=e2e.get("attempt", 0),
-            requested_port=str(requested_port),  # render_prompt substitutes strings only
-            # Task 6 (requirement 5): app_discovery's deterministic scan already produced a static
-            # start_command guess for this exact candidate -- a genuinely cold discovery turn (no
-            # proven value at all yet, unlike the hydration branch above) used to omit it entirely
-            # and tell the model to "work out how to start this repository's web app yourself" from
-            # zero. Handed over as a labeled HINT, not a trusted answer -- e2e_run.md still requires
-            # the model to prove it boots, same as always.
-            scanned_start_command_hint=str(app.get("start_command") or "").strip() or "(none found)",
-        )
-    if launch.success and launch.start_command:
-        port = int(launch.port or requested_port)
-        start_command = launch.start_command
-    else:
-        # Fall back to the scan's own candidate rather than failing outright: a proven command is
-        # better, but an unproven one is still better than not trying to boot at all.
-        logger.warning("e2e: launch discovery failed (%s) -- falling back to scanned candidate", launch.error)
-        port = requested_port
-        # Same cd-injection the supporting services need: a scanned command is not root-runnable,
-        # plus an explicit port so it cannot drift onto one the probe is not watching.
-        start_command = _with_port_env(
-            _scanned_launch_command(app), port, str(app.get("runtime") or "")
-        )
-    if from_file:
-        # A start file boots every process: the turn's routes are what this attempt keeps, and the
-        # primary process runs on the port chosen for it (the IdP's redirect URIs name it).
-        port = requested_port
-    return launch, port, start_command, used_proven_launch
+    return report, False
 
 
 async def _widened_routes(provider: Any, thread_id: str, launch: Any) -> list[str]:
-    """The launch report's routes, widened with routes mined from the suite's own spec files."""
+    """The route report's routes, widened with routes mined from the suite's own spec files."""
     routes = [r for r in (launch.routes or []) if str(r).startswith("/")] or ["/"]
     # Root-caused 2026-09-12: widen with routes mined from the suite's own spec files (see
-    # _discover_routes_from_specs) -- AppLaunchReport.routes alone missed the poll-detail and
-    # results pages in the real incident that motivated this, since the LLM launch-report step
+    # _discover_routes_from_specs) -- AppRoutesReport.routes alone missed the poll-detail and
+    # results pages in the real incident that motivated this, since the LLM route-report step
     # never named them even though the suite's own tests visit both. Union, not replace: the
-    # launch report can still name pages no spec happens to visit directly.
+    # route report can still name pages no spec happens to visit directly.
     for extra_route in await _discover_routes_from_specs(provider, thread_id):
         if extra_route not in routes:
             routes.append(extra_route)
@@ -2114,166 +1890,11 @@ async def _start_test_idp(
     return idp_overrides, personas
 
 
-async def _boot_supporting_services(
-    provider: Any, thread_id: str, e2e: dict[str, Any], *,
-    startable: list[dict[str, Any]], app: dict[str, Any], reserved_ports: set[int], requested_port: int,
-) -> tuple[list[tuple[dict[str, Any], str]], list[tuple[dict[str, Any], int, str, str]]] | None:
-    """Boot the SUPPORTING processes (an API/service the UI calls) before the app playwright drives.
-    Their readiness is required, not best-effort: a UI screenshotted against a dead API renders
-    error states or empty lists, and that image would still satisfy exit's "screenshots exist"
-    check -- shipping visual evidence of an app that does not work. Failing here with the API's own
-    log tail is strictly more useful than a green run with misleading pictures.
-    Returns (booted_services, tiers) -- booted services in boot order as (candidate, url), so the env
-    injection can match a discovered env-var name to the RIGHT service; and every process brought up,
-    in the order each became ready, as (candidate, port, the exports in front of its command, the
-    command it ran), which the production boot stops and boots again. None when a service never
-    answered (`e2e` carries the failure)."""
-    booted_services: list[tuple[dict[str, Any], str]] = []
-    # Services that failed readiness on the first pass. NOT a failure yet: with no declared
-    # dependency graph anywhere in app_discovery's candidates (they carry name/path/port/class and
-    # nothing else), boot order among several APIs is arbitrary, so a service that needs a sibling
-    # during startup can fail purely because that sibling had not been booted yet. Retried once
-    # after every other service is up, which resolves any acyclic dependency chain without needing
-    # to know the graph. Only a service still dead after that is a real failure.
-    deferred: list[tuple[int, dict[str, Any], int, str]] = []
-    tiers: list[tuple[dict[str, Any], int, str, str]] = []
-    # The reverse of the api_env injection: tell the SERVICE where the UI is. Only the
-    # forward direction existed, which is asymmetric in a way that bites -- a browser-side
-    # framework needs the API's URL, but an API enforcing CORS needs the UI's ORIGIN, and
-    # nothing supplied it. blazor-dotnet's template pins that origin to http://localhost:5150,
-    # so the moment the web app landed on any other port every browser request was rejected by
-    # CORS and the suite reported a working app as broken.
-    #
-    # A FIXED name, not discovery: `_api_env_names` greps JS/TS only, so it can never see what a
-    # .cs file reads. `localhost`, not `127.0.0.1` -- a CORS origin is compared as a STRING
-    # against the browser's Origin header, and the browser sends the host the page was loaded
-    # from, which is what playwright navigates to.
-    #
-    # WEB_ORIGIN ONLY, deliberately. An earlier version also exported CORS_ALLOWED_ORIGINS, and
-    # that is a common enough convention that a BROWNFIELD API may already read it -- plausibly
-    # as a comma-separated list of several origins. Overwriting it with this single value would
-    # silently break a working repo, which is a far worse failure than the greenfield problem
-    # this exists to solve. WEB_ORIGIN is niche enough to be safe, and for the canned stacks
-    # both ends are ours, so one name is sufficient.
-    web_origin = f"http://localhost:{requested_port}"
-    service_prefix = f"export WEB_ORIGIN={shlex.quote(web_origin)}; "
-    for index, other in enumerate([a for a in startable if a is not app], start=1):
-        other_log = f"agent-work/e2e-service-{index}.log"
-        # An explicit, verified-free port for every service too -- otherwise a .NET API takes the
-        # framework default (5000/5080) which may already be held, and drifts exactly as the web app
-        # did. Probed unconditionally now: a supporting service we booted has an HTTP surface by
-        # definition, since app_discovery only gives a start_command to something it can serve.
-        other_port = await _pick_free_port(
-            provider, thread_id, int(other.get("port") or 0), reserved_ports
-        )
-        reserved_ports.add(other_port)
-        service_command = service_prefix + _with_port_env(
-            _scanned_launch_command(other), other_port, str(other.get("runtime") or "")
-        )
-        await _boot_process(provider, thread_id, service_command, other_log, f"e2e-service-{index}")
-        if await _wait_ready(provider, thread_id, other_port):
-            booted_services.append((other, f"http://127.0.0.1:{other_port}"))
-            tiers.append((other, other_port, service_prefix, service_command))
-        else:
-            logger.info(
-                "e2e: service %s not ready yet on port %d -- deferring one retry until its siblings are up",
-                other.get("name") or other.get("path"), other_port,
-            )
-            deferred.append((index, other, other_port, service_command))
-
-    # Second pass for anything that lost the ordering race. Same command, same port -- the only
-    # thing that changed is that every other service is now listening.
-    for index, other, other_port, service_command in deferred:
-        other_log = f"agent-work/e2e-service-{index}.log"
-        await _boot_process(provider, thread_id, service_command, other_log, f"e2e-service-{index}")
-        if await _wait_ready(provider, thread_id, other_port):
-            logger.info(
-                "e2e: service %s came up on the dependency-ordering retry",
-                other.get("name") or other.get("path"),
-            )
-            booted_services.append((other, f"http://127.0.0.1:{other_port}"))
-            tiers.append((other, other_port, service_prefix, service_command))
-            continue
-        log_tail = await _boot_log_tail(
-            provider, thread_id, other_log,
-            workflow_config.E2E_BOOT_FAILURE_LOG_HEAD_CHARS, workflow_config.E2E_BOOT_FAILURE_LOG_TAIL_CHARS,
-        )
-        e2e.update(
-            status="failed", total=0, passed=0, screenshots=[],
-            failed_tests=[{
-                "title": f"{other.get('name') or other.get('path')} readiness", "kind": BOOT_FAILURE,
-                "error": (
-                    f"the {_candidate_class(other) or 'supporting'} app at {other.get('path')} never "
-                    f"answered on port {other_port} within "
-                    f"{workflow_config.E2E_APP_READY_TIMEOUT_SECONDS}s, even on a second attempt "
-                    f"made after every other service was listening (so this is not a start-order "
-                    f"problem), so the UI would be exercised against a dead backend -- log tail:\n{log_tail}"
-                ),
-            }],
-        )
-        return None
-    return booted_services, tiers
-
-
-def _api_env_prefix(
-    api_env_names: list[str], booted_services: list[tuple[dict[str, Any], str]], service_urls: list[str],
-) -> str:
-    """The exports that point the UI at the API we actually started, or "". Without this the app keeps
-    its baked-in default (a port nothing is listening on, since Python chose the API's port), every
-    request fails, and the suite reports a healthy app as broken."""
-    if not service_urls:
-        return ""
-    # export, not a prefix assignment -- see _with_port_env's comment: a `VAR=x cd .. && cmd`
-    # prefix dies at the `&&` and the app never hears about the API's real port.
-    api_env = "; ".join(
-        f"export {name}={shlex.quote(_url_for_env_name(name, booted_services, service_urls[0]))}"
-        for name in api_env_names
-    )
-    if not api_env:
-        return ""
-    logger.info("e2e: pointing app env at booted service: %s", api_env)
-    return f"{api_env}; "
-
-
 async def _record_app_boot_failure(
-    provider: Any, thread_id: str, e2e: dict[str, Any], *,
-    port: int, used_proven_launch: bool, hydrated_via_boot_evidence: bool, sess_row: dict[str, Any] | None,
+    provider: Any, thread_id: str, e2e: dict[str, Any], *, port: int, sess_row: dict[str, Any] | None,
 ) -> None:
-    """The app never answered: clear a stale proven-launch cache (so the next lap re-discovers), read
-    the boot log, surface a missing config key on the settings page, and record the failure."""
-    cache_note = ""
-    if used_proven_launch:
-        # RULING: no same-lap retry against a fresh discovery turn -- port selection and the
-        # supporting-services boot loop already baked in requested_port/WEB_ORIGIN
-        # assumptions a same-lap swap would need to unwind. Instead, clear the stale cache so
-        # the NEXT e2e_fix -> e2e_run lap redoes full discovery instead of retrying the same
-        # bad command -- self-heals within one extra lap rather than looping forever.
-        _clear_proven_launch(e2e)
-        # Also forget the manifest-persisted value (Task 6): unlike the in-memory cache, that
-        # key is not implicitly cold-started by a fresh attempt/lap, so a bad persisted command
-        # would otherwise be re-hydrated and re-tried forever instead of self-healing here.
-        # None on a value hydrated from boot_evidence too -- harmless (that key was never set
-        # from this side), and a rare false failure here (a transient port/cold-start hiccup,
-        # not a genuinely broken command) costs one extra discovery turn next time, the same
-        # cost a same-attempt cache-clear already accepts.
-        await persist_toolchain_value(provider, thread_id, "start_command", None)
-        if hydrated_via_boot_evidence:
-            # Bug fix (Task 6 review): boot_evidence itself has no self-invalidation -- it
-            # lives in tech-stack.approved.json, a document this stage doesn't own, and
-            # _resolve_cold_start_hint unconditionally prefers it whenever present. Without this
-            # flag the NEXT lap's hydration would read the exact same (command, port) out of
-            # boot_evidence again and retry it identically, up to E2E_MAX_FIX_CYCLES times,
-            # never reaching real LLM discovery -- exactly the loop the brief's "only fall
-            # through to discovery if the boot/curl check fails" line rules out.
-            e2e["boot_evidence_exhausted"] = True
-        # Told to the fix model below, not just logged: without this, "app never answered"
-        # reads identically to a fresh-discovery boot failure and burns a real fix-cycle
-        # (E2E_MAX_FIX_CYCLES is capped) diagnosing what may just be a stale cache that
-        # self-corrects next lap via the fresh discovery the line above just triggered.
-        cache_note = (
-            " (this boot reused a cached launch command from an earlier lap; that cache has "
-            "just been cleared, so the next attempt will re-discover the launch command fresh)"
-        )
+    """The app never answered: read the boot log, surface a missing config key on the settings page, and record
+    the failure."""
     log_tail = await _boot_log_tail(
         provider, thread_id, workflow_config.E2E_APP_LOG_PATH,
         workflow_config.E2E_BOOT_FAILURE_LOG_HEAD_CHARS, workflow_config.E2E_BOOT_FAILURE_LOG_TAIL_CHARS,
@@ -2298,7 +1919,7 @@ async def _record_app_boot_failure(
         status="failed", total=0, passed=0, screenshots=[],
         failed_tests=[{
             "title": "app readiness", "kind": BOOT_FAILURE,
-            "error": f"app never answered on port {port} within {workflow_config.E2E_APP_READY_TIMEOUT_SECONDS}s{cache_note} -- log tail:\n{log_tail}{hint}",
+            "error": f"app never answered on port {port} within {workflow_config.E2E_APP_READY_TIMEOUT_SECONDS}s -- log tail:\n{log_tail}{hint}",
         }],
     )
 
@@ -2767,32 +2388,6 @@ async def _record_failure_page_state(
         )
 
 
-async def _boot_primary_app(
-    provider: Any, thread_id: str, e2e: dict[str, Any], *,
-    start_command: str, base_start_command: str, port: int, routes: list[str], launch: Any, used_proven_launch: bool,
-) -> bool:
-    """Boot the app playwright drives and wait for it; a fresh proof earns the proven-launch cache."""
-    await _boot_process(provider, thread_id, start_command, workflow_config.E2E_APP_LOG_PATH, "e2e-app")
-    ready = await _wait_ready(provider, thread_id, port)
-
-    if ready and not used_proven_launch:
-        # A live boot + readiness check just empirically proved this start_command/port pair
-        # works -- whether it came from a fresh GHCP proving turn or the scanned-candidate
-        # fallback, either way it earns the cache. `routes` is the widened list (spec-mined
-        # routes unioned in), not the raw `launch.routes`, so a cache-hit lap restores the
-        # same targeting a fresh discovery lap would have produced. `base_start_command`, NOT
-        # `start_command`: the latter is decorated with THIS LAP's own api_env prefix by now,
-        # and caching that would replay a stale service-url export ahead of a
-        # future lap's freshly-prefixed one (see the comment where base_start_command is captured).
-        _cache_proven_launch(e2e, base_start_command, port, routes, list(launch.api_routes or []))
-        # Task 6 (requirement 4): persist into manifest.json's shared `toolchain` section the
-        # moment the in-memory cache above fires, so a FUTURE cold attempt (this run's own next
-        # e2e lap after a rewind, or a resumed run) can hydrate from it too, not just a later lap
-        # of THIS same attempt (see _hydrate_proven_launch).
-        await persist_toolchain_value(provider, thread_id, "start_command", base_start_command)
-    return ready
-
-
 async def _attempt_start_file(
     provider: Any, thread_id: str, state: dict[str, Any], e2e: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, str]:
@@ -2800,7 +2395,8 @@ async def _attempt_start_file(
     boot-failure fix lap may have changed it); else a draft (start_file.draft: the stack's sample, else the
     development commands app_discovery found with the production recipes), written once its boot proves it
     (_boot_from_start_file). Returns (file, ""); (None, why) when the repository's own file cannot be used, which
-    is this attempt's "app startup" failure; (None, "") when nothing can start (the candidates path reports it)."""
+    is this attempt's "app startup" failure; (None, "") when there is none and nothing to draft one from (the
+    attempt fails "app startup" too: NO_START_FILE)."""
     app_file, why = await start_file.read(provider, thread_id)
     e2e["start_file_drafted"] = False
     stack_id = ((state.get("stages") or {}).get("tech-stack", {}).get("approved_content") or {}).get("catalog_stack")
@@ -2817,71 +2413,40 @@ async def _attempt_start_file(
     return drafted, ""
 
 
-def _attempt_apps(
-    e2e: dict[str, Any], app_file: dict[str, Any] | None, file_error: str,
-) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """(startable, app) for this attempt. With a start file: its primary process alone, as the app the suite drives
-    (the file wires its own processes: no supporting-service discovery, no API env names). A file that cannot be
-    used: none (the attempt fails "app startup"). Otherwise app_discovery's candidates (_startable_candidates)."""
-    if file_error:
-        return [], None
-    if app_file is None:
-        return _startable_candidates(e2e.get("app_candidates") or [])
+NO_START_FILE = (
+    f"there is no start file ({start_file.PATH}) and none could be drafted from what discovery found: no application "
+    "with a start command"
+)
+
+
+def _attempt_app(app_file: dict[str, Any] | None, file_error: str) -> dict[str, Any] | None:
+    """The app the suite drives this attempt: the start file's primary process (the file wires its own processes).
+    None when there is no usable file (the attempt fails "app startup"). Pure."""
+    if file_error or app_file is None:
+        return None
     name = start_file.primary(app_file)
     process = app_file["processes"][name]
-    app = {"name": name, "path": process["cwd"], "likely_class": "web" if process["tier"] == "ui" else "api"}
-    return [app], app
+    return {"name": name, "path": process["cwd"], "likely_class": "web" if process["tier"] == "ui" else "api"}
 
 
 async def _boot_development(
     provider: Any, thread_id: str, e2e: dict[str, Any], app_slot: contextlib.AsyncExitStack, *,
-    app_file: dict[str, Any] | None, startable: list[dict[str, Any]], app: dict[str, Any], reserved_ports: set[int],
-    requested_port: int, port: int, start_command: str, base_start_command: str, routes: list[str], launch: Any,
-    used_proven_launch: bool, hydrated_via_boot_evidence: bool, sess_row: dict[str, Any] | None, api_env_names: list[str],
+    app_file: dict[str, Any], reserved_ports: set[int], port: int, routes: list[str], launch: Any, reused_routes: bool,
+    sess_row: dict[str, Any] | None,
 ) -> list[dict[str, Any]] | None:
-    """The development boot, every process up and answering: from the start file (_boot_from_start_file), else the
-    discovered supporting services then the primary app. Returns the production boot's plan on the same ports, or
-    None when a process never answered (`e2e` carries the failure)."""
+    """The development boot from the start file (_boot_from_start_file), every process up and answering. Returns the
+    production boot's plan on the same ports, or None when a process never answered (`e2e` carries the failure)."""
     # From the first boot until _finalize_run, this attempt's apps are agent work in flight: the
     # slot keeps any end-of-turn sweep off them (it waits for the slot), and _finalize_run's own
     # sweep, after releasing it, is what stops them.
     await app_slot.enter_async_context(agent_sweep.agent_slot(thread_id, "agent:app"))
-    if app_file is not None:
-        plan = await _boot_from_start_file(
-            provider, thread_id, e2e, app_file, port=port, reserved_ports=reserved_ports, sess_row=sess_row,
-        )
-        if plan is not None and not used_proven_launch:
-            # The route report is what a later lap reuses; the file, not this marker, says how it starts.
-            _cache_proven_launch(e2e, start_file.PATH, port, routes, list(launch.api_routes or []))
-        return plan
-
-    booted = await _boot_supporting_services(
-        provider, thread_id, e2e, startable=startable, app=app, reserved_ports=reserved_ports, requested_port=requested_port,
+    plan = await _boot_from_start_file(
+        provider, thread_id, e2e, app_file, port=port, reserved_ports=reserved_ports, sess_row=sess_row,
     )
-    if booted is None:
-        return None
-    booted_services, tiers = booted
-    # Boot order is no longer meaningful after the retry pass, but url ORDER still is: service_urls
-    # keeps the single-service fallback below pointing at the one service a repo actually has.
-    service_urls = [url for _candidate, url in booted_services]
-    # Persisted for the auth gate below (API probes go to the service that owns them -- a Blazor
-    # UI port would 404 every /api/* probe, a false pass) and for the exit report.
-    e2e["service_urls"] = service_urls
-
-    api_prefix = _api_env_prefix(api_env_names, booted_services, service_urls)
-    start_command = f"{api_prefix}{start_command}"
-    ready = await _boot_primary_app(
-        provider, thread_id, e2e, start_command=start_command, base_start_command=base_start_command, port=port,
-        routes=routes, launch=launch, used_proven_launch=used_proven_launch,
-    )
-    if not ready:
-        await _record_app_boot_failure(
-            provider, thread_id, e2e, port=port, used_proven_launch=used_proven_launch,
-            hydrated_via_boot_evidence=hydrated_via_boot_evidence, sess_row=sess_row,
-        )
-        return None
-    tiers.append((app, port, api_prefix, start_command))
-    return _production_plan(tiers)
+    if plan is not None and not reused_routes:
+        # The routes this lap booted with (the widened list): a later lap of this attempt reuses them.
+        _cache_proven_routes(e2e, routes, list(launch.api_routes or []))
+    return plan
 
 
 async def _boot_from_start_file(
@@ -2912,8 +2477,7 @@ async def _boot_from_start_file(
         if await _wait_ready(provider, thread_id, step["port"], ready=step["ready"]):
             continue
         if is_primary:
-            await _record_app_boot_failure(provider, thread_id, e2e, port=step["port"], used_proven_launch=False,
-                                           hydrated_via_boot_evidence=False, sess_row=sess_row)
+            await _record_app_boot_failure(provider, thread_id, e2e, port=step["port"], sess_row=sess_row)
             return None
         log_tail = await _boot_log_tail(provider, thread_id, log, head, tail)
         e2e.update(status="failed", total=0, passed=0, screenshots=[], failed_tests=[{
@@ -2934,14 +2498,13 @@ async def _boot_from_start_file(
 def _start_file_plan(app_file: dict[str, Any], ports: dict[str, int]) -> list[dict[str, Any]]:
     """The production boot of the start file on the development boot's ports, in its order: per process its build
     (its out dir cleared first) and start with the production switches set last (P21), its log, its readiness, its
-    tier and whether it is the primary -- the shape _production_plan gives. A process with no production start of
+    tier and whether it is the primary. A process with no production start of
     its own (start_file.development_only) boots its development command, labelled "development" (P9). A process
     another one serves in production (prod_via: no start of its own) boots nothing: its entry, on that server's port
     and log, is waited for and scanned there. Pure."""
     prod = start_file.steps(app_file, "prod", ports, PROD_OUT_ROOT)
     dev = {s["name"]: s for s in start_file.steps(app_file, "dev", ports, PROD_OUT_ROOT)}
-    # NODE_ENV=production as prod_boot's Next recipe set it, on every process: the file names no framework, and the
-    # switch is inert outside Node.
+    # NODE_ENV=production on every process: the file names no framework, and the switch is inert outside Node.
     switches = f"{_PROD_BOOT_ENV} NODE_ENV=production"
     primary = start_file.primary(app_file)
     plan: list[dict[str, Any]] = []
@@ -2980,7 +2543,7 @@ def _start_file_item(tiers: list[dict[str, Any]]) -> dict[str, Any]:
     """What a production sign-in or route failure adds when the start file booted the tiers: a note naming its
     commands, and the boot-failure kind, so the fix lap may change the file (a person's command that does not
     serve the app is fixable only there; the platform checks the changed file against how the app ships,
-    start_file.production_gap). {} when the platform's recipes booted them. Pure."""
+    start_file.production_gap). {} when no tier carries its commands. Pure."""
     commands = [str(t["file_commands"]) for t in tiers if t.get("file_commands")]
     if not commands:
         return {}
@@ -3137,7 +2700,7 @@ def _prod_scan_groups(
     """(targets, checks) of each app_scan.run of the production boot, checks in PROD_CHECKS order. One run
     while the app the suite drives (`primary_url`, on localhost) is a production-booted ui target: every
     target, the primary first (appscan's browser checks open the first ui target). A primary that booted for
-    development (no recipe, P9) gets the browser checks in a run of its own, first (the order Lighthouse and
+    development (no production start of its own, P9) gets the browser checks in a run of its own, first (the order Lighthouse and
     the UI probe always ran in), so the route check and ZAP never scan a development boot. Pure."""
     targets = sorted(app_scan.prod_targets(rows), key=lambda t: not (t["tier"] == "ui" and t["url"] == primary_url))
     browser = tuple(c for c, wanted in (("lighthouse", lighthouse), ("ui", ui)) if wanted)
@@ -3158,7 +2721,7 @@ async def _production_scans(
     (or it says why not). appscan's checks of this boot, through app_scan.run: the route check and ZAP on
     every production-booted tier (_prod_scan_targets; appscan runs ZAP last, so its active scan disturbs
     nothing before it) and, on a UI stack, Lighthouse and the runtime UI probe on the app the suite drives.
-    Every route the run knows goes in (the launch report's, the specs', the plan's access rules), each page
+    Every route the run knows goes in (the route report's, the specs', the plan's access rules), each page
     with the session its audits load (_route_storage_states) and touched as this run's scope says
     (_touched_routes). A scan that could not run is not measured: no failed_tests entry, no fix lap. Then each
     record is stored as e2e kept it before appscan, and blocking results become their failed_tests entries:
@@ -3206,9 +2769,8 @@ async def _production_scans(
     e2e["dast_ever_blocking"] = {**(e2e.get("dast_ever_blocking") or {}), **zap_report.fixable_fingerprints(zap)}
 
 
-
 def _known_paths(routes: list[str], rules: list[dict[str, Any]]) -> list[str]:
-    """Every route the run knows, once each: the launch report's and the specs' (`routes`), then each plan access
+    """Every route the run knows, once each: the route report's and the specs' (`routes`), then each plan access
     rule's route as written."""
     rule_paths = [str(r.get("route_as_written") or r.get("route")) for r in rules
                   if isinstance(r, dict) and (r.get("route_as_written") or r.get("route"))]
@@ -3399,18 +2961,14 @@ async def _boot_env_and_hold(
 
 
 async def _attempt_boot_env(
-    provider: Any, thread_id: str, e2e: dict[str, Any], *, app: dict[str, Any], startable: list[dict[str, Any]],
-    sess_row: dict[str, Any] | None, idp_overrides: dict[str, str], app_file: dict[str, Any] | None = None,
+    provider: Any, thread_id: str, e2e: dict[str, Any], *, app_file: dict[str, Any],
+    sess_row: dict[str, Any] | None, idp_overrides: dict[str, str],
 ) -> tuple[list[str], Any, Any]:
-    """This attempt's boot env: the names the app reads to find its backend (only when there is one), the
-    repo's config list written with the platform's values last, and the hold a setting the app needs to start
-    still blank puts on the run (falsy when nothing holds). Returns (api_env_names, app_env, hold)."""
-    # The env names the app reads to find its backend, exported below once the supporting services are
-    # up (only when there is one). Found now, before the env is written: this boot supplies them, so a
-    # listed one is never blank for it (I3).
-    # With a start file, the names its processes' env sets (the file's wiring supplies them).
-    api_env_names = (start_file.env_names(app_file) if app_file is not None
-                     else await _api_env_names(provider, thread_id) if any(a is not app for a in startable) else [])
+    """This attempt's boot env: the names the start file's wiring sets (its processes' env), the repo's config list
+    written with the platform's values last, and the hold a setting the app needs to start still blank puts on the
+    run (falsy when nothing holds). Returns (api_env_names, app_env, hold)."""
+    # Found now, before the env is written: this boot supplies them, so a listed one is never blank for it (I3).
+    api_env_names = start_file.env_names(app_file)
 
     # A platform-owned identity name only ever comes from the platform. Always written, empty or not:
     # every boot below gets exactly this env, never an earlier lap's.
@@ -3507,7 +3065,7 @@ async def _e2e_run_attempt(
     e2e["commit"] = await git_ops.head_commit(provider, thread_id)
 
     app_file, file_error = await _attempt_start_file(provider, thread_id, state, e2e)
-    startable, app = _attempt_apps(e2e, app_file, file_error)
+    app = _attempt_app(app_file, file_error)
 
     # Tree housekeeping as the agent: the platform never writes through a path the agent can
     # redirect (R5), and the agent may change these anyway.
@@ -3519,17 +3077,16 @@ async def _e2e_run_attempt(
     screens_dir = f"{HISTORY_DIR}/{run_id}-screens"
     await provider.exec_in_sandbox(thread_id, f"rm -rf {shlex.quote(screens_dir)}", runs_as="agent")
 
-    if app is None:
+    if app is None or app_file is None:
         e2e.update(
             status="failed", total=0, passed=0, screenshots=[],
-            failed_tests=[{"title": "app startup", "kind": BOOT_FAILURE,
-                           "error": file_error or "no application with a start_command was found for e2e to exercise"}],
+            failed_tests=[{"title": "app startup", "kind": BOOT_FAILURE, "error": file_error or NO_START_FILE}],
         )
         return await _finalize_run(provider, thread_id, e2e, app_slot)
 
-    # The port is chosen HERE, before the agent runs, and handed to it -- rather than letting each
-    # side guess: a dev server that finds its preferred port busy silently moves to another one,
-    # which reads as a dead app to the readiness probe watching the port we asked for.
+    # The primary's port is chosen HERE, by the platform, and the start file's boot exports it: a dev
+    # server that finds its preferred port busy silently moves to another one, which reads as a dead
+    # app to the readiness probe watching the port we asked for.
     # One set for the whole invocation: every port handed out below is added to it, so no two
     # processes can be given the same one regardless of which binds first (see _pick_free_port).
     # Sweep leftovers BEFORE choosing: a dev server an earlier session left running (a launch check,
@@ -3539,31 +3096,14 @@ async def _e2e_run_attempt(
     # timed out; the same app on its declared port passed 19/19.
     # THE attempt's one blocking agent sweep (R6): every agent process, all listeners included, and
     # it waits until they are gone. Never one per service boot -- it would take the services already
-    # up. The launch-discovery turn below ends in its own end-of-turn sweep, which stops whatever it
-    # started (the boot-time sweep that used to follow it); the fake IdP is vscode's and survives.
+    # up. The route-discovery turn below ends in its own end-of-turn sweep, which stops whatever it
+    # started; the fake IdP is vscode's and survives.
     await agent_sweep.sweep(provider, thread_id)
     reserved_ports: set[int] = set()
-    requested_port = await _pick_free_port(
-        provider, thread_id, int(app.get("port") or 0), reserved_ports
-    )
-    reserved_ports.add(requested_port)
-    hydrated_via_boot_evidence = await _hydrate_proven_launch(
-        provider, thread_id, state, e2e, app, requested_port, from_file=app_file is not None,
-    )
-    launch, port, start_command, used_proven_launch = await _discover_launch(
-        state, e2e, app, run_id=run_id, thread_id=thread_id, requested_port=requested_port, from_file=app_file is not None,
-    )
-    # `port` can differ from `requested_port` (a cache hit or a GHCP report naming a different one),
-    # so it must join `reserved_ports` too -- otherwise a supporting service picked below could be
-    # handed this exact port before the app binds it.
+    # The primary's port, chosen before anything boots: AUTH_URL and the IdP's redirect URIs name it.
+    port = await _pick_free_port(provider, thread_id, 0, reserved_ports)
     reserved_ports.add(port)
-    # Captured BEFORE the api_env prefix below mutates `start_command` further: that prefix embeds
-    # THIS LAP's freshly-chosen service port, so caching the decorated string would replay a stale
-    # `export API_URL=...` on a future cache-hit lap ahead of that lap's own freshly-prefixed one --
-    # shell exports run left-to-right, so the stale value would silently win while the app still
-    # boots "ready" against the wrong backend. The cache only ever needs the base, port-bound
-    # command; every lap re-applies its own prefix on top.
-    base_start_command = start_command
+    launch, reused_routes = await _discover_routes(state, e2e, run_id=run_id, thread_id=thread_id)
 
     # Hoisted from the screenshot section below (this is its only other consumer): needed earlier
     # now that the connectivity preflight probes the same base route before the suite runs.
@@ -3576,14 +3116,11 @@ async def _e2e_run_attempt(
     # The session row names the repo whose config list app_config.prepare_app_env writes below.
     # SQL-backed, so a resumed run in a fresh process still gets it.
     sess_row = await session_store.get_session(thread_id)
-    # A fix cycle re-enters this node, and the launch-discovery agent is asked to stop whatever it
-    # starts but does not reliably do so -- a survivor holding the port makes a dev server silently
-    # pick a DIFFERENT port ("Port 3000 is in use ... using 3002") while the readiness probe watches
-    # the one we asked for, reporting a healthy app as never answering. The discovery turn's own
-    # end-of-turn agent sweep stops it now (cli_agent_exec.run_turn), before this point.
+    # A process any agent turn left behind is gone: the route-discovery turn's own end-of-turn agent sweep
+    # (cli_agent_exec.run_turn) ran before this point, so nothing holds a port a dev server would then dodge.
     # Every boot starts from build state no earlier process left. Booting on the cache an earlier
-    # dev-server session left in the app dir (a previous lap, the fixer's own dev run, launch
-    # discovery above) sometimes came up broken: a warm Turbopack `.next/dev` full-reloaded `/` in a
+    # dev-server session left in the app dir (a previous lap, the fixer's own dev run, any agent
+    # turn) sometimes came up broken: a warm Turbopack `.next/dev` full-reloaded `/` in a
     # loop ("HMR hash mismatch") in 3 of 7 boots, 0 of 10 cold. After the sweep, so nothing is still
     # writing it; only the browser-facing app's own path.
     await _clear_build_output(provider, thread_id, str(app.get("path") or "."))
@@ -3594,17 +3131,14 @@ async def _e2e_run_attempt(
     idp_overrides, personas = idp
 
     api_env_names, app_env, hold = await _attempt_boot_env(
-        provider, thread_id, e2e, app=app, startable=startable, sess_row=sess_row, idp_overrides=idp_overrides,
-        app_file=app_file,
+        provider, thread_id, e2e, app_file=app_file, sess_row=sess_row, idp_overrides=idp_overrides,
     )
     if hold:
         return await _hold_for_config(provider, thread_id, state, e2e, app_slot, hold)
 
     plan = await _boot_development(
-        provider, thread_id, e2e, app_slot, app_file=app_file, startable=startable, app=app,
-        reserved_ports=reserved_ports, requested_port=requested_port, port=port, start_command=start_command,
-        base_start_command=base_start_command, routes=routes, launch=launch, used_proven_launch=used_proven_launch,
-        hydrated_via_boot_evidence=hydrated_via_boot_evidence, sess_row=sess_row, api_env_names=api_env_names,
+        provider, thread_id, e2e, app_slot, app_file=app_file, reserved_ports=reserved_ports, port=port, routes=routes,
+        launch=launch, reused_routes=reused_routes, sess_row=sess_row,
     )
     if plan is None:
         return await _finalize_run(provider, thread_id, e2e, app_slot)
@@ -3967,7 +3501,6 @@ async def _store_ui_probe(
         e2e["failed_tests"], e2e["status"] = [*(e2e.get("failed_tests") or []), entry], "failed"
 
 
-
 async def _ui_probe_measured(
     provider: Any, thread_id: str, state: dict[str, Any], probe: dict[str, Any], *, scope: _RunScope, port: int,
     runner: str, sessions: Any,
@@ -3995,8 +3528,8 @@ async def _ui_probe_measured(
 
 
 # Where the production builds publish: under the repo's gitignored out/ (git_ops.BUILD_OUTPUT_DIRS),
-# absolute because prod_boot.recipe requires it. /workspace/repo is the sandbox's repo root, an image
-# fact (sandbox/provider.py's GIT_WORK_TREE), not a tunable.
+# absolute because a process's build and start `cd` into its own folder first (the start file's {out}).
+# /workspace/repo is the sandbox's repo root, an image fact (sandbox/provider.py's GIT_WORK_TREE), not a tunable.
 PROD_OUT_ROOT = "/workspace/repo/out/ratifyr-prod"
 PROD_BOOT_FAILED = "production boot failed"
 
@@ -4012,36 +3545,6 @@ def boot_failure(failed_tests: list[dict[str, Any]] | None) -> bool:
     e2e fix lap may change the start file (fixer_guard.START_FILE). Pure."""
     return any(f.get("kind") == BOOT_FAILURE for f in failed_tests or [])
 PROD_SIGN_IN_FAILED = "production boot sign-in"
-
-
-def _production_plan(tiers: list[tuple[dict[str, Any], int, str, str]]) -> list[dict[str, Any]]:
-    """Per tier the development boot brought up (candidate, port, its exports, its command), in boot
-    order: how the production boot builds and starts it -- on that same port (P2), with the same
-    exports in front (WEB_ORIGIN, the API URLs; a build bakes some in, as Next inlines NEXT_PUBLIC_*),
-    and its log (the build's output, then the boot's). A tier prod_boot.recipe has no recipe for boots
-    its development command again, with the development switches, labelled "development" (P9).
-
-    P21: a production tier's switches -- _PROD_BOOT_ENV plus the recipe's own (NODE_ENV=production,
-    ASPNETCORE_URLS, ...) -- are its `env`, set last on the build and the boot alike (`env ... sh -c`,
-    after the launcher loads app.env), so no app.env value can flip either into another mode. Each
-    build clears its own out dir first. Pure."""
-    plan: list[dict[str, Any]] = []
-    for index, (candidate, port, prefix, dev_command) in enumerate(tiers, start=1):
-        out_dir = f"{PROD_OUT_ROOT}/{index}"
-        log = f"agent-work/e2e-prod-{index}.log"  # masked with the other app logs (app_config)
-        recipe = prod_boot.recipe(candidate, port, out_dir)
-        if recipe is None:
-            plan.append({"candidate": candidate, "port": port, "boot": "development", "build": None,
-                         "start": dev_command, "env": _DEBUG_BOOT_ENV, "log": log})
-            continue
-        env = " ".join([_PROD_BOOT_ENV, *(f"{name}={shlex.quote(value)}" for name, value in recipe["env"].items())])
-        build = None
-        if recipe["build"]:
-            inner = f"{prefix}rm -rf {shlex.quote(out_dir)} && {recipe['build']}"
-            build = f"env {env} sh -c {shlex.quote(inner)} > {shlex.quote(log)} 2>&1"
-        plan.append({"candidate": candidate, "port": port, "boot": "production", "build": build,
-                     "start": f"{prefix}{recipe['start']}", "env": env, "log": log})
-    return plan
 
 
 def _fix_log_path(e2e: dict[str, Any]) -> str:
@@ -4218,7 +3721,7 @@ async def _production_boot_checks(
 ) -> tuple[str | None, set[str]]:
     """The production boot (design 2026-10-24), after every development-boot check: stop the dev app,
     write the app env again and hold on a blank required value (P22: before the build, which reads it),
-    build each tier (`plan`: _production_plan's, or _start_file_plan's), boot each on its development port (P2: AUTH_URL and the IdP's
+    build each tier (`plan`: _start_file_plan's), boot each on its development port (P2: AUTH_URL and the IdP's
     redirect URIs stay valid), and sign the personas in afresh (P3). Returns (the config hold's reason,
     else None -- the caller holds; the persona sessions saved on this boot, which _production_scans loads);
     everything else lands on `e2e`. The appscan checks of this boot (Lighthouse, the UI probe, the route
@@ -4467,7 +3970,7 @@ async def _prod_scan_targets(
     prod = e2e.get("prod_boot") or {}
     booted = [t for t in (prod.get("tiers") or []) if t.get("boot") == "production"]
     if prod.get("status") != "booted" or not booted:
-        # The production boot didn't come up (or only a no-recipe development boot): nothing to check
+        # The production boot didn't come up (or only a development boot, P9): nothing to check
         # here. The boot failure is already its own failed_tests entry.
         return [], f"no production boot to scan ({prod.get('status') or 'none'})"
     try:
@@ -4501,8 +4004,8 @@ async def _record_prod_route_failures(
 
 
 def _unchecked_tiers(e2e: dict[str, Any]) -> list[str]:
-    """The production boot's tiers that booted for development (no production recipe): the route check does
-    not check them. Pure."""
+    """The production boot's tiers that booted for development (no production start of their own): the route check
+    does not check them. Pure."""
     return [str(t.get("path") or ".") for t in ((e2e.get("prod_boot") or {}).get("tiers") or [])
             if t.get("boot") != "production"]
 
@@ -4773,50 +4276,15 @@ def _build_screenshot_copy_script(screens_dir: str, found: list[tuple[str, str]]
     return "\n".join(script_lines)
 
 
-def _should_reuse_proven_launch(e2e: dict[str, Any]) -> bool:
-    """True when a previous lap this e2e stage attempt already booted a start_command/port pair
-    and confirmed it answers (see `_cache_proven_launch`'s call site), and the operator has not
-    disabled reuse via AIDW_E2E_REUSE_PROVEN_LAUNCH. A falsy cached command -- nothing proven yet
-    this attempt, or a fresh stage entry / stale-cache failure just cleared it -- always falls
-    through to the real GHCP discovery turn."""
-    return bool(workflow_config.AIDW_E2E_REUSE_PROVEN_LAUNCH and e2e.get("proven_start_command"))
-
-
-def _synthesized_launch_from_cache(e2e: dict[str, Any], fallback_port: int) -> AppLaunchReport:
-    """Build the AppLaunchReport a cache-hit lap uses in place of the GHCP proving turn.
-
-    A REAL AppLaunchReport, not a duck-typed stand-in or a new downstream branch -- every line
-    after the launch call (success/start_command/port/routes/api_routes) then works completely
-    unchanged, cache-hit or not.
-    """
-    return AppLaunchReport(
-        success=True,
-        start_command=e2e.get("proven_start_command") or "",
-        port=int(e2e.get("proven_port") or fallback_port),
-        routes=list(e2e.get("proven_routes") or []),
-        api_routes=list(e2e.get("proven_api_routes") or []),
-    )
-
-
-def _cache_proven_launch(
-    e2e: dict[str, Any], start_command: str, port: int, routes: list[str], api_routes: list[str]
-) -> None:
-    """Record a start_command/port/routes/api_routes tuple a lap just booted and confirmed ready
-    (mutates `e2e` in place), so the NEXT lap this e2e stage attempt can skip the GHCP proving
-    turn via `_should_reuse_proven_launch`."""
-    e2e["proven_start_command"] = start_command
-    e2e["proven_port"] = port
+def _cache_proven_routes(e2e: dict[str, Any], routes: list[str], api_routes: list[str]) -> None:
+    """Record the routes and api_routes a lap just booted with (mutates `e2e` in place), so the NEXT lap of this e2e
+    stage attempt skips the route-discovery turn (_discover_routes)."""
     e2e["proven_routes"] = list(routes)
     e2e["proven_api_routes"] = list(api_routes)
 
 
-def _clear_proven_launch(e2e: dict[str, Any]) -> None:
-    """Reset the proven-launch cache in place. Called on a fresh e2e stage entry
-    (e2e_gate_check_node) and when a cache-hit lap's cached command failed readiness
-    (e2e_run_node) -- either way, a later lap must not reuse a config that's stale or was never
-    actually proven."""
-    e2e["proven_start_command"] = None
-    e2e["proven_port"] = None
+def _clear_proven_routes(e2e: dict[str, Any]) -> None:
+    """Forget the reused routes in place: a fresh e2e stage entry (e2e_gate_check_node) discovers them again."""
     e2e["proven_routes"] = []
     e2e["proven_api_routes"] = []
 
@@ -5179,9 +4647,8 @@ def _run_attempt_source() -> str:
     """_e2e_run_attempt as the steps it runs, its helpers inlined where they are called."""
     return _inlined_source(_e2e_run_attempt, (
         _attempt_boot_env, _boot_env_and_hold, _suite_and_development_checks,
-        _attempt_start_file, _attempt_apps, _startable_candidates, _hydrate_proven_launch, _discover_launch,
-        _widened_routes, _start_test_idp, _boot_development, _boot_from_start_file,
-        _boot_supporting_services, _api_env_prefix, _boot_primary_app, _record_app_boot_failure,
+        _attempt_start_file, _attempt_app, _discover_routes,
+        _widened_routes, _start_test_idp, _boot_development, _boot_from_start_file, _record_app_boot_failure,
         _prepare_suite_run, _run_suite, _audit_route_states, _suite_infra_failure, _parsed_report,
         _harvest_screenshots, _flag_blank_screenshots, _development_checks, _ui_development_checks, _append_failures,
         _record_wireframe_coverage,
@@ -5419,22 +4886,18 @@ def _demo_agent_boot() -> None:
 
 
 class _ProdBootFixture:
-    """Shared fixtures of the production-boot self-checks: two tiers (an API and a web app), two
-    personas, a secret that must never reach a fix item, and the event log every fake appends to."""
+    """Shared fixtures of the production-boot self-checks: a drafted start file of two processes (an API and a web
+    app), two personas, a secret that must never reach a fix item, and the event log every fake appends to."""
 
     def __init__(self) -> None:
-        """Builds the production-boot scenario: two apps (API and web) with their ports, prefixes and dev
-        commands, a planted secret, and an empty event log."""
+        """Builds the production-boot scenario: two apps (API and web) found by discovery, a planted secret, and an
+        empty event log."""
         self.secret = "s3cr3t-prod-boot-value"
         self.tid = "t-prod"
         self.api = {"path": "apps/api", "likely_class": "api", "runtime": "dotnet", "framework": "aspnet",
                     "source": "apps/api/Api.csproj", "start_command": "dotnet run --project apps/api"}
         self.web = {"path": "apps/web", "likely_class": "web", "runtime": "node", "framework": "next", "start_command": "npm run dev"}
-        self.express = {**self.web, "framework": "express"}
-        self.api_prefix = "export WEB_ORIGIN='http://localhost:3100'; "
-        self.web_prefix = "export API_BASE_URL='http://127.0.0.1:3101'; "
-        self.api_dev = f"{self.api_prefix}export ASPNETCORE_URLS=http://127.0.0.1:3101; dotnet run --project apps/api"
-        self.web_dev = f"{self.web_prefix}export PORT=3100; cd apps/web && npm run dev"
+        self.express = {**self.web, "framework": "express"}  # no production server of its own (P9)
         self.personas = [{"name": "Ada", "email": "ada@x.test", "roles": ["Admin"], "slug": "ada"},
                          {"name": "Nora", "email": "", "roles": [], "slug": "nora"}]
         self.files = [_auth_file("apps/web", p) for p in self.personas]
@@ -5443,10 +4906,15 @@ class _ProdBootFixture:
         self.saved: set[str] = set()  # the sessions the last run's production boot returned
         self.dev_entry = {"title": "dev check", "error": "kept"}
 
-    def tiers(self, primary: dict[str, Any] | None = None) -> list[tuple[dict[str, Any], int, str, str]]:
-        """The boot tiers: the API, then `primary` (default the web app), each with its port, path prefix and
-        dev command."""
-        return [(self.api, 3101, self.api_prefix, self.api_dev), (primary or self.web, 3100, self.web_prefix, self.web_dev)]
+    def app(self, primary: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The start file drafted for the API and `primary` (default the web app), the UI reading API_BASE_URL."""
+        drafted = start_file.draft([self.api, primary or self.web], ["API_BASE_URL"])
+        assert drafted is not None and sorted(drafted["processes"]) == ["api", "web"], drafted
+        return drafted
+
+    def plan(self, primary: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        """The production boot of app(primary) on the development ports: the API on 3101, then the web app on 3100."""
+        return _start_file_plan(self.app(primary), {"api": 3101, "web": 3100})
 
     def sbx(self, **kw: Any) -> _ProdBootSbx:
         """A production-boot sandbox for this fixture with the given behaviour."""
@@ -5468,12 +4936,12 @@ class _ProdBootFixture:
 
     def run(self, sbx: _ProdBootSbx, primary: dict[str, Any] | None = None, required_blank: set[str] = frozenset(),
             dev_failed: bool = True, sweep: Any = None, file_commands: str = "") -> tuple[str | None, dict[str, Any], int]:
-        """Runs the production boot step on `sbx` from a failed dev lap (unless told otherwise), the primary tier
-        started by the start file's `file_commands` when given; returns the skip reason, the e2e state and the
-        sandbox's call count."""
+        """Runs the production boot step on `sbx` from a failed dev lap (unless told otherwise), the primary tier's
+        commands worded as `file_commands` when given; returns the skip reason, the e2e state and the sandbox's call
+        count."""
         import asyncio as _aio
 
-        plan = _production_plan(self.tiers(primary))
+        plan = self.plan(primary)
         plan[-1].update({"file_commands": file_commands} if file_commands else {})
 
         self.events.clear()
@@ -5561,37 +5029,19 @@ class _ProdBootSbx:
         return ExecResult(0, "", "")
 
 
-def _demo_production_boot_plan(fx: _ProdBootFixture) -> None:
-    """The plan (pure): each tier on its development port (P2), its exports in front of the build too,
-    and (P21) its switches -- _PROD_BOOT_ENV plus the recipe's own -- set last on build and boot alike."""
+def _demo_production_boot_switches() -> None:
+    """P21: the production switches, set last like the debug ones -- never a debug switch among them -- so an
+    app.env value (the launcher loads it first) can't flip the build or the boot into another mode. The start
+    file's plan itself is _demo_start_file_plan's."""
     import os
     import shutil
     import subprocess
 
-    tiers, api_prefix, web_prefix, web_dev, express = fx.tiers, fx.api_prefix, fx.web_prefix, fx.web_dev, fx.express
-    plan = _production_plan(tiers())
-    api_env = f"{_PROD_BOOT_ENV} ASPNETCORE_ENVIRONMENT=Production DOTNET_ENVIRONMENT=Production ASPNETCORE_URLS=http://127.0.0.1:3101"
     web_env = f"{_PROD_BOOT_ENV} NODE_ENV=production"
-    assert [(t["port"], t["boot"], t["env"], t["log"]) for t in plan] == [
-        (3101, "production", api_env, "agent-work/e2e-prod-1.log"), (3100, "production", web_env, "agent-work/e2e-prod-2.log")], plan
-    api_inner = f"{api_prefix}rm -rf {PROD_OUT_ROOT}/1 && dotnet publish apps/api/Api.csproj -c Release -o {PROD_OUT_ROOT}/1"
-    assert plan[0]["build"] == f"env {api_env} sh -c {shlex.quote(api_inner)} > agent-work/e2e-prod-1.log 2>&1", plan[0]
-    assert plan[0]["start"] == f"{api_prefix}cd {PROD_OUT_ROOT}/1 && dotnet Api.dll", plan[0]
-    assert plan[1]["build"].startswith(f"env {web_env} sh -c ") and "cd apps/web && npm run build" in plan[1]["build"], plan[1]
-    _build_argv = shlex.split(plan[1]["build"])
-    assert _build_argv[_build_argv.index("-c") + 1].startswith(f"{web_prefix}rm -rf "), "the tier's exports reach its build"
-    assert _build_argv[-3:] == [">", "agent-work/e2e-prod-2.log", "2>&1"], "the build's output is the tier's log"
-    assert plan[1]["start"] == f"{web_prefix}cd apps/web && npx next start -p 3100", plan[1]
-    assert PROD_OUT_ROOT.startswith("/workspace/repo/out/"), "absolute, under the repo's gitignored out/"
-    # No recipe (P9): its development command and switches again, labelled development.
-    dev_plan = _production_plan(tiers(express))
-    assert (dev_plan[1]["start"], dev_plan[1]["env"], dev_plan[1]["boot"], dev_plan[1]["build"]) == (
-        web_dev, _DEBUG_BOOT_ENV, "development", None), dev_plan[1]
-    # The production switches, set last like the debug ones -- never a debug switch among them -- and an
-    # app.env value (the launcher loads it first) can't flip the build or the boot into another mode.
     assert "Production" in _PROD_BOOT_ENV and not any(
         bad in _PROD_BOOT_ENV for bad in ("Development", "DETAILEDERRORS", "FLASK_DEBUG")), _PROD_BOOT_ENV
     assert _boot_command("x", "l.log", web_env).startswith(f"env {web_env} sh -c "), "set last, as _DEBUG_BOOT_ENV"
+    assert PROD_OUT_ROOT.startswith("/workspace/repo/out/"), "absolute, under the repo's gitignored out/"
 
     sh = shutil.which("sh")
     if sh:
@@ -5606,7 +5056,7 @@ def _demo_production_boot_happy(fx: _ProdBootFixture) -> None:
     from .tree_build_lock import TIMEOUT_KILL_GRACE_SECONDS
 
     _Sbx, run, events = fx.sbx, fx.run, fx.events
-    plan = _production_plan(fx.tiers())
+    plan = fx.plan()
     sbx = _Sbx()
     hold, e2e, inflight = run(sbx)
     assert hold is None and inflight == 1, (hold, inflight)  # the production apps hold the slot until _finalize_run
@@ -5646,9 +5096,13 @@ def _demo_production_boot_happy_record(fx: _ProdBootFixture, sbx: _ProdBootSbx, 
     assert "test-results*" in git_ops._GITIGNORE_ENTRIES and fnmatch.fnmatch(out_dir, "test-results*"), "managed-ignored"  # noqa: SLF001
     clear_at = next(i for i, c in enumerate(sbx.calls) if c[0].startswith("rm -f -- "))
     assert sbx.calls[clear_at][0] == "rm -f -- " + " ".join(files) and clear_at < sbx.calls.index(next(c for c in sbx.calls if c[0] == signin))
+    app = fx.app()
     assert e2e["prod_boot"] == {"status": "booted", "error": None, "log": "agent-work/e2e-prod-2.log", "failures_before": 1, "tiers": [
-        {"path": "apps/api", "port": 3101, "boot": "production", "log": "agent-work/e2e-prod-1.log"},
-        {"path": "apps/web", "port": 3100, "boot": "production", "log": "agent-work/e2e-prod-2.log"}]}, e2e["prod_boot"]
+        {"path": "apps/api", "port": 3101, "boot": "production", "log": "agent-work/e2e-prod-1.log", "tier": "api",
+         "file_commands": _file_commands(app, "api")},
+        {"path": "apps/web", "port": 3100, "boot": "production", "log": "agent-work/e2e-prod-2.log", "tier": "ui",
+         "file_commands": _file_commands(app, "web")}]}, e2e["prod_boot"]
+    assert e2e["prod_boot"]["tiers"][1]["file_commands"] == "web: start `npx next start -p {port}`, build `npm run build`"
     assert fx.saved == set(files) and files[0] == _auth_file("apps/web", personas[0]), fx.saved  # the fresh sessions
     assert e2e["storage_state"] == files[0] and new_entries(e2e) == [], e2e
     # A dev failure this lap: the fix prompt keeps the development app's log.
@@ -5664,8 +5118,8 @@ def _demo_production_boot_sign_in(fx: _ProdBootFixture) -> None:
     assert entry["title"] == PROD_SIGN_IN_FAILED and "Nora" in entry["error"] and secret not in entry["error"], entry
     assert "<redacted>" in entry["error"] and events[-1] == "signin" and fx.saved == set(files[:1]), (entry, events)
     assert _fix_log_path(e2e) == "agent-work/e2e-prod-2.log", e2e["prod_boot"]
-    assert "kind" not in entry and start_file.PATH not in entry["error"], "a recipe boot: the start file stays frozen"
-    # The start file booted it: the item names the file's command, masked in the item and in the record alike.
+    assert entry["kind"] == BOOT_FAILURE and start_file.PATH in entry["error"], "the fix lap may change the start file"
+    # A command carrying a registered secret: masked in the item and in the record alike.
     _, e2e, _ = run(_Sbx(saved=files[:1]), dev_failed=False, file_commands=f"web: start `serve --token {secret}`")
     (entry,) = e2e["failed_tests"]
     assert entry["kind"] == BOOT_FAILURE and "web: start `serve --token <redacted>`" in entry["error"], entry
@@ -5729,13 +5183,13 @@ def _demo_production_boot_stops(fx: _ProdBootFixture) -> None:
 
 def _demo_production_boot_unready(fx: _ProdBootFixture) -> None:
     """A tier that never answers: the same entry, with its masked log, and that log in the fix prompt.
-    P9: no recipe -> its development command again, labelled development (Lighthouse's boot then says so:
-    _demo_app_scan_development_primary)."""
+    P9: a process with no production start of its own -> its development command again, labelled development
+    (Lighthouse's boot then says so: _demo_app_scan_development_primary)."""
     import inspect
     import sys
     from unittest.mock import AsyncMock
 
-    _Sbx, run, events, web_dev, express = fx.sbx, fx.run, fx.events, fx.web_dev, fx.express
+    _Sbx, run, events, express = fx.sbx, fx.run, fx.events, fx.express
     this = sys.modules[__name__]
     with patch.object(this, "_wait_ready", AsyncMock(return_value=False)):
         _, e2e, _ = run(_Sbx(), dev_failed=False)
@@ -5746,11 +5200,13 @@ def _demo_production_boot_unready(fx: _ProdBootFixture) -> None:
     assert "_fix_log_path(e2e)" in inspect.getsource(e2e_fix_node), "the fix prompt's log comes from _fix_log_path"
     assert _fix_log_path({"prod_boot": e2e["prod_boot"], "failed_tests": []}) == workflow_config.E2E_APP_LOG_PATH
 
-    # P9: no recipe -> its development command again, labelled development.
+    # P9: no production start of its own -> its development command again, labelled development.
     sbx = _Sbx()
     _, e2e, _ = run(sbx, primary=express)
     web_boot = [c for c, _r, d, _t in sbx.calls if d][1]
-    assert web_boot == _boot_command(web_dev, "agent-work/e2e-prod-2.log", _DEBUG_BOOT_ENV), web_boot
+    dev_start = fx.plan(express)[1]["start"]
+    assert dev_start.endswith("&& npm run dev") and "PORT=3100" in dev_start, dev_start
+    assert web_boot == _boot_command(dev_start, "agent-work/e2e-prod-2.log", _DEBUG_BOOT_ENV), web_boot
     assert e2e["prod_boot"]["tiers"][1]["boot"] == "development" and e2e["prod_boot"]["status"] == "booted", e2e
     assert events.count("build") == 1, "the API alone has a build"
 
@@ -5779,7 +5235,6 @@ def _demo_production_boot_wiring() -> None:
     assert at < run_src.rindex("return await _hold_for_config(provider, thread_id, state, e2e, app_slot, hold)") \
         < run_src.index("PRODUCTION-BOOT CHECKS") < run_src.index("await _prod_scan_results(") \
         < run_src.rindex("return await _finalize_run(provider, thread_id, e2e, app_slot)"), "the scans, before teardown"
-    assert run_src.count("tiers.append(") == 3, "every booted tier is recorded: services (both passes) and the app"
 
 
 def _demo_production_boot_crash(fx: _ProdBootFixture) -> None:
@@ -5788,7 +5243,7 @@ def _demo_production_boot_crash(fx: _ProdBootFixture) -> None:
     import asyncio as _aio
     import sys
 
-    _Sbx, tiers, tid = fx.sbx, fx.tiers, fx.tid
+    _Sbx, tid = fx.sbx, fx.tid
     this = sys.modules[__name__]
     cleanup: list[str] = []
 
@@ -5797,7 +5252,7 @@ def _demo_production_boot_crash(fx: _ProdBootFixture) -> None:
         await slot.enter_async_context(agent_sweep.agent_slot(tid, "agent:app"))
         e2e = {**default_e2e_state(), "suite": False}
         await _production_boot_checks(
-            crashing, tid, {}, e2e, slot, plan=_production_plan(tiers()), idp_overrides={"AUTH_URL": "http://localhost:3100"},
+            crashing, tid, {}, e2e, slot, plan=fx.plan(), idp_overrides={"AUTH_URL": "http://localhost:3100"},
             api_env_names=["API_BASE_URL"], sess_row=None, personas=[], config_dir="", runner="global",
             routes=["/"], anonymous=[],
         )
@@ -5831,11 +5286,11 @@ def _demo_production_boot() -> None:
     writes the env (holding on a blank required value), builds with the boot's env (P21/P22), boots
     each tier on its dev port and signs the personas in again, handing the saved sessions to the scans of
     that boot (_production_scans), then finalizes. A failed step is one PROD_BOOT_FAILED entry carrying its
-    masked log, and Lighthouse is not measured; a lock wait that ran out is cannot_verify; a tier with no
-    recipe boots its dev command again, labelled development; the fix prompt carries the production log
+    masked log, and Lighthouse is not measured; a lock wait that ran out is cannot_verify; a process with no
+    production start of its own boots its dev command again, labelled development; the fix prompt carries the production log
     when only this phase failed; and a crash mid-boot still sweeps and masks."""
     fx = _ProdBootFixture()
-    _demo_production_boot_plan(fx)
+    _demo_production_boot_switches()
     _demo_production_boot_happy(fx)
     _demo_production_boot_sign_in(fx)
     _demo_production_boot_build_failures(fx)
@@ -6603,7 +6058,7 @@ def _demo_app_scan_pages() -> None:
 
 
 def _demo_app_scan_development_primary() -> None:
-    """Case 3, and a primary with no production recipe (P9): the route check and ZAP scan the production-booted
+    """Case 3, and a primary with no production start of its own (P9): the route check and ZAP scan the production-booted
     API alone (no development boot is ever scanned), and Lighthouse and the UI probe score the primary in a
     scan of their own, first, without the API's bearer; Lighthouse says which boot it scored. With a tier
     unchecked, a rule route 404ing on every checked tier is `absent`, never `missing`: it blocks nothing and
@@ -7044,18 +6499,18 @@ def _demo_waiting_on_config(route_after_run: Any) -> None:
     env_at = run_src.index("app_env = await app_config.prepare_app_env(")
     required_at = run_src.index("app_config.startup_blocker(app_env, store_signature=False, boot_failed=False)")
     assert env_at < required_at < run_src.index("_boot_process("), "required hold: after the env, before any boot"
-    # I3: what this attempt's commands export is supplied, so never blank for it. The discovered API URL
-    # names (listable: production needs them) are found before the env is written and passed to it --
-    # the very list exported later; the fixed names (the port, WEB_ORIGIN, the debug switches) are the
-    # harness's, never listed at all (config_names._PLATFORM_HARNESS_NAMES).
-    names_at = run_src.index("else await _api_env_names(provider, thread_id) if any(a is not app for a in startable)")
+    # I3: what this attempt's start file exports is supplied, so never blank for it. Its wiring names (each
+    # {url:<api>} name -- listable: production needs them) are found before the env is written and passed to
+    # it; the fixed names (the port, WEB_ORIGIN, the debug switches) are the harness's, never listed at all
+    # (config_names._PLATFORM_HARNESS_NAMES).
+    names_at = run_src.index("api_env_names = start_file.env_names(app_file)")
     assert names_at < env_at and "supplied=api_env_names" in run_src[env_at:required_at], run_src[env_at:required_at]
-    # The other call is the start-file draft's, which wires the same names to {url:<api>} in the file.
-    assert run_src.count("_api_env_names(") == 2 and "for name in api_env_names" in run_src
+    # The one discovery of the API URL names is the start-file draft's, which wires them to {url:<api>} in the file.
+    assert run_src.count("_api_env_names(") == 1
     assert run_src.count("start_file.draft(e2e.get(\"app_candidates\") or [], await _api_env_names(provider, thread_id), stack_id)") == 1
     exported = [a.split("=", 1)[0] for a in _DEBUG_BOOT_ENV.split()] + ["WEB_ORIGIN"] + [
         _with_port_env("x", 1, rt).split()[1].split("=", 1)[0] for rt in ("node", "dotnet")]
-    assert "export WEB_ORIGIN=" in run_src and set(exported) >= {"PORT", "ASPNETCORE_URLS"}, exported
+    assert set(exported) >= {"PORT", "ASPNETCORE_URLS"}, exported
     for name in exported:
         assert sandbox_env.is_reserved_env_name(name) or config_names.is_platform_harness_env(name), name
     # I5: no config-store hold at e2e -- the tech-stack probe holds a store-bound app at its first
@@ -7227,8 +6682,8 @@ def _demo_run_attempt_wiring() -> None:
 
 
 def _demo_build_output_and_launch_prompt() -> None:
-    """The build-output clear keeps dependencies and refuses a path outside the repo; the launch prompt
-    forbids the skip flags."""
+    """The build-output clear keeps dependencies and refuses a path outside the repo; the route-discovery prompt
+    starts nothing and takes no placeholder."""
     _clear_cmd = _build_output_clear_command("apps/my web/")
     for _name in git_ops.BUILD_OUTPUT_DIRS:
         assert shlex.quote(f"apps/my web/{_name.rstrip('/')}") in _clear_cmd, (_name, _clear_cmd)
@@ -7238,9 +6693,10 @@ def _demo_build_output_and_launch_prompt() -> None:
     for _outside in ("../other", "/workspace", "apps/../../x"):
         assert _build_output_clear_command(_outside) is None, _outside
     _demo_clear_build_output()
-    # The boot starts with bin/ and obj/ (.NET's restore output) gone: the proven command may skip neither.
-    _launch_prompt = "".join(load_prompt_pair("e2e_run"))
-    assert "--no-build" in _launch_prompt and "--no-restore" in _launch_prompt, "e2e_run.md must forbid skip flags"
+    # The start file says how the app starts: the turn only reads the routing source, and nothing fills it in.
+    _routes_prompt = "".join(load_prompt_pair("e2e_run"))
+    assert "<<" not in _routes_prompt and "`routes`" in _routes_prompt and "`api_routes`" in _routes_prompt, _routes_prompt
+    assert "never start" in _routes_prompt and "start_command" not in _routes_prompt, "e2e_run.md starts nothing"
 
 
 def _demo_api_env_and_report_parsing() -> None:
@@ -7461,8 +6917,8 @@ def _demo_routing() -> None:
 
 
 def _demo_launch_ports_and_preflight() -> None:
-    """Scanned launch commands, candidate classes, port choice, backend-first ordering, config keys from
-    a boot error, the connectivity preflight and goto route extraction."""
+    """Scanned launch commands (the tech-stack probe's), candidate classes, port choice, config keys from a boot
+    error, the connectivity preflight and goto route extraction."""
     # A scanned start_command must be runnable FROM THE REPO ROOT. app_discovery records `npm run
     # dev` with no directory, which died with ENOENT on /workspace/repo/package.json when the app
     # actually lived in apps/web.
@@ -7530,16 +6986,6 @@ def _demo_launch_ports_and_preflight() -> None:
     _a, _b = _asyncio.run(_same_preferred_twice())
     assert _a == 3105 and _b != 3105, (_a, _b)
 
-    # Primary selection over realistic raw candidates: the UI app is chosen, APIs boot first.
-    _raw = [
-        {"path": "apps/api", "likely_class": "api", "start_command": "dotnet run --project apps/api"},
-        {"path": "apps/web", "likely_class": "web", "start_command": "npm run dev", "port": 3000},
-    ]
-    _sorted = sorted(_raw, key=lambda a: 0 if _candidate_class(a) in ("api", "service", "azure_function") else 1)
-    assert _sorted[0]["path"] == "apps/api", _sorted
-    _primary = next((a for a in _sorted if _candidate_class(a) == "web"), None)
-    assert _primary is not None and _primary["path"] == "apps/web", _primary
-
     # boot-error config mop-up: named keys are extracted; connection-string names get the section.
     assert _config_keys_from_boot_error("'Stripe:Key' is not configured") == ["Stripe:Key"]
     assert _config_keys_from_boot_error("No connection string named 'Ledger' was found") == ["ConnectionStrings:Ledger"]
@@ -7604,168 +7050,58 @@ def _demo_screenshot_copy_script() -> None:
     )
 
 
-def _demo_proven_launch_cache() -> None:
-    """The proven-launch cache, the cold-start hint and boot evidence, and its exhaustion flag."""
-    import asyncio as _asyncio
+def _demo_boot_development_caches_routes(turn: AppRoutesReport) -> None:
+    """_boot_development records the routes a fresh lap booted with (widened, with the turn's api_routes); a boot
+    that failed, or a lap that reused them, records nothing."""
+    import sys
+    from unittest.mock import AsyncMock
 
-    # Proven-launch cache (skip-decision logic for e2e_run_node's GHCP proving turn). Uses
-    # patch.object, not a direct `workflow_config.AIDW_E2E_REUSE_PROVEN_LAUNCH = value` assignment:
-    # config.py resolves this purely via module __getattr__ now (no real __dict__ entry), so a
-    # plain assignment would create one and permanently defeat live-override for this key for the
-    # rest of this process's life (must-fix #4 in the Org Settings migration plan) -- patch.object
-    # correctly delattrs on exit instead, restoring dynamic resolution.
-    with patch.object(workflow_config, "AIDW_E2E_REUSE_PROVEN_LAUNCH", True):
-        fresh = default_e2e_state()
-        assert not _should_reuse_proven_launch(fresh), "nothing proven yet -- must not reuse"
+    this = sys.modules[__name__]
 
-        cached = default_e2e_state()
-        _cache_proven_launch(cached, "npm run dev", 3101, ["/", "/expenses"], ["/api/expenses"])
-        assert _should_reuse_proven_launch(cached), "a proven command with reuse enabled must be used"
-        launch = _synthesized_launch_from_cache(cached, fallback_port=9999)
-        # A REAL AppLaunchReport (StageReport subclass): success/start_command/port/routes/
-        # api_routes all read exactly the way a fresh GHCP-produced report would be read below.
-        assert launch.success is True and launch.error is None
-        assert launch.start_command == "npm run dev"
-        assert launch.port == 3101, "must restore the cached port, not the fallback"
-        assert launch.routes == ["/", "/expenses"]
-        assert launch.api_routes == ["/api/expenses"]
+    async def _boot(plan: Any, reused: bool) -> dict[str, Any]:
+        """Runs _boot_development over a stubbed start-file boot returning `plan`; returns the e2e state."""
+        e2e = default_e2e_state()
+        with patch.object(this, "_boot_from_start_file", AsyncMock(return_value=plan)):
+            async with contextlib.AsyncExitStack() as slot:
+                got = await _boot_development(None, "t-routes", e2e, slot, app_file={}, reserved_ports=set(), port=3100,
+                                              routes=["/", "/a"], launch=turn, reused_routes=reused, sess_row=None)
+        assert got == plan, got
+        return e2e
 
-        # Regression guard for the production bug this fix addresses: the cache must hold the
-        # BASE (undecorated) start_command, never the api_env-prefixed string a lap
-        # actually boots with -- caching the decorated form would let a stale, previous-lap service
-        # URL survive under a future lap's own freshly-prefixed export (shell exports run
-        # left-to-right, so the STALE one would silently win while the app still boots "ready").
-        base_cmd = "cd apps/web && npm run dev"
-        base_cache = default_e2e_state()
-        _cache_proven_launch(base_cache, base_cmd, 3000, ["/"], [])
-        assert base_cache["proven_start_command"] == base_cmd, "cache must hold the base command"
-        assert "export" not in base_cache["proven_start_command"], (
-            "a decorated command must never reach the cache"
-        )
-        # Two laps, two different freshly-chosen service ports, decorating the SAME restored base
-        # command: each lap's own prefix wins outright, no earlier lap's export lingers underneath.
-        restored = _synthesized_launch_from_cache(base_cache, fallback_port=3000).start_command
-        assert restored == base_cmd, "a cache-hit lap must restore the base command, not a decorated one"
-        lap1_decorated = f"export API_URL={shlex.quote('http://127.0.0.1:5150')}; {restored}"
-        lap2_decorated = f"export API_URL={shlex.quote('http://127.0.0.1:5151')}; {restored}"
-        assert lap1_decorated.count("export API_URL") == 1
-        assert lap2_decorated.count("export API_URL") == 1
-        assert lap1_decorated != lap2_decorated, "each lap's own service port must actually take effect"
+    booted = asyncio.run(_boot([], False))
+    assert booted["proven_routes"] == ["/", "/a"] and booted["proven_api_routes"] == ["POST /api/expenses"], booted
+    assert asyncio.run(_boot(None, False))["proven_routes"] == [], "a failed boot proves nothing"
+    assert asyncio.run(_boot([], True))["proven_routes"] == [], "reused routes are not written again"
 
-        # Operator kill-switch: AIDW_E2E_REUSE_PROVEN_LAUNCH=0 disables reuse even with a cache hit.
+
+def _demo_proven_routes() -> None:
+    """The route-discovery turn: its render args (no placeholder to fill), reuse of an earlier lap's routes, the
+    kill-switch, and the fresh stage entry's clear."""
+    from unittest.mock import AsyncMock
+
+    turn = AppRoutesReport(routes=["/", "/expenses"], api_routes=["POST /api/expenses"])
+    state = {"provider": "claude"}
+    # patch.object, never a plain assignment: config.py resolves the setting through its module __getattr__.
+    with patch.object(workflow_config, "AIDW_E2E_REUSE_PROVEN_LAUNCH", True), \
+            patch.object(stack_runner, "run_and_report", AsyncMock(return_value=turn)) as ran:
+        fresh = {**default_e2e_state(), "attempt": 2}
+        got, reused = asyncio.run(_discover_routes(state, fresh, run_id="r1", thread_id="t"))
+        assert got is turn and not reused, "nothing proven yet: the turn runs"
+        assert ran.await_args.args == ("t",) and ran.await_args.kwargs == {
+            "stage_key": "e2e-run", "prompt_name": "e2e_run", "schema": AppRoutesReport, "provider": "claude",
+            "run_id": "r1", "lap": 2}, ran.await_args
+        _cache_proven_routes(fresh, ["/", "/expenses", "/reports"], ["POST /api/expenses"])
+        got, reused = asyncio.run(_discover_routes(state, fresh, run_id="r1", thread_id="t"))
+        assert reused and ran.await_count == 1, "a later lap of the attempt reuses them, no turn"
+        assert got.routes == ["/", "/expenses", "/reports"] and got.api_routes == ["POST /api/expenses"], got
         with patch.object(workflow_config, "AIDW_E2E_REUSE_PROVEN_LAUNCH", False):
-            assert not _should_reuse_proven_launch(cached), "kill-switch off must force fresh discovery"
-
-        # Cache miss/failure clears the cache: a stale-cache lap whose readiness probe failed (or a
-        # fresh e2e_gate_check_node stage entry) must leave the next lap with nothing to reuse.
-        _clear_proven_launch(cached)
-        assert not _should_reuse_proven_launch(cached), "a cleared cache must not be reused"
-        assert cached["proven_start_command"] is None
-        assert cached["proven_port"] is None
-        assert cached["proven_routes"] == []
-        assert cached["proven_api_routes"] == []
-
-    # Task 6 (requirement 4): cold-attempt hydration priority -- boot_evidence (already
-    # independently boot-proven, WITH its own proven port) wins over the manifest-persisted bare
-    # command (which carries no port of its own, so it's paired with whatever port this attempt
-    # already picked); neither is used when the corresponding source has nothing to offer.
-    assert _resolve_cold_start_hint(("cd apps/api && dotnet run", 4001), "npm run dev", 9999) == (
-        "cd apps/api && dotnet run", 4001,
-    ), "boot_evidence must win over the persisted command"
-    assert _resolve_cold_start_hint(None, "npm run dev", 9999) == ("npm run dev", 9999), (
-        "the persisted command is paired with THIS attempt's own requested_port"
-    )
-    assert _resolve_cold_start_hint(None, None, 9999) is None
-    assert _resolve_cold_start_hint(None, "   ", 9999) is None, "a blank persisted command must not be used"
-
-    # _boot_evidence_start_command: reads tech-stack.approved.json's own boot_evidence, MATCHING ON
-    # target_path -- a failed candidate's leftover start_command/port (or one carrying no
-    # start_command at all, or one for a DIFFERENT candidate) must never be returned.
-    class _FakeReadOnlyProvider:
-        """Stand-in provider that serves the given files to cat and nothing else."""
-        def __init__(self, files: dict[str, str]) -> None:
-            """Holds the files cat can read."""
-            self.files = files
-
-        async def exec_in_sandbox(self, _thread_id: str, command: str, **_kw: object) -> Any:
-            """Answers cat of a known file with its text, anything else as a failure."""
-            class _Result:
-                """The fake exec result: ok flag, stdout, stderr and exit code."""
-                def __init__(self, ok: bool, stdout: str, stderr: str = "") -> None:
-                    """Sets the result's fields; exit code 0 when ok, else 1."""
-                    self.ok, self.stdout, self.stderr = ok, stdout, stderr
-                    self.returncode = 0 if ok else 1
-
-            for path, content in self.files.items():
-                if command == f"cat {shlex.quote(path)}":
-                    return _Result(True, content)
-            return _Result(False, "", "No such file or directory")
-
-    # Bug fix (Task 6 review, Bug A): a brownfield full-stack repo where BOTH the API and the web
-    # candidate booted during tech-stack approval. e2e_run_node always selects the WEB candidate as
-    # `app` when one exists (its own "web class wins" rule) -- the API's own started=True entry,
-    # listed FIRST (boot_evidence is alphabetical by path, "apps/api" < "apps/web"), must never be
-    # returned for a web-targeted lookup just because it happens to come first.
-    approved_doc = json.dumps({
-        "boot_evidence": [
-            {"candidate": "apps/api", "path": "apps/api", "started": True, "reason": None, "start_command": "cd apps/api && dotnet run", "port": 4090},
-            {"candidate": "apps/web", "path": "apps/web", "started": True, "reason": None, "start_command": "cd apps/web && npm run dev", "port": 4100},
-        ],
-    })
-    boot_evidence_provider = _FakeReadOnlyProvider({workflow_persistence.TECH_STACK_APPROVED_PATH: approved_doc})
-    web_hint = _asyncio.run(_boot_evidence_start_command(boot_evidence_provider, "t", "apps/web"))
-    assert web_hint == ("cd apps/web && npm run dev", 4100), (
-        f"a web-targeted lookup must return the WEB candidate's own proof, not the API's (got {web_hint})"
-    )
-    api_hint = _asyncio.run(_boot_evidence_start_command(boot_evidence_provider, "t", "apps/api"))
-    assert api_hint == ("cd apps/api && dotnet run", 4090), api_hint
-
-    # A candidate that failed to start (or one with no start_command at all) must never be
-    # returned, even though it's a real entry AT the requested path.
-    mixed_doc = json.dumps({
-        "boot_evidence": [
-            {"candidate": "apps/api", "path": "apps/api", "started": False, "reason": "boom", "start_command": None, "port": None},
-            {"candidate": "apps/web", "path": "apps/web", "started": True, "reason": None, "start_command": "cd apps/web && npm run dev", "port": 4100},
-        ],
-    })
-    mixed_provider = _FakeReadOnlyProvider({workflow_persistence.TECH_STACK_APPROVED_PATH: mixed_doc})
-    assert _asyncio.run(_boot_evidence_start_command(mixed_provider, "t", "apps/api")) is None, (
-        "this candidate never started -- must not be returned even though its path matches"
-    )
-    assert _asyncio.run(_boot_evidence_start_command(mixed_provider, "t", "apps/web")) == (
-        "cd apps/web && npm run dev", 4100,
-    )
-    # No candidate at all for the requested path (e.g. a candidate app_discovery only found AFTER
-    # tech-stack approval ran) -- must not fall back to some OTHER candidate's proof.
-    assert _asyncio.run(_boot_evidence_start_command(mixed_provider, "t", "apps/mobile")) is None, (
-        "no boot_evidence entry for this candidate at all -- must not substitute a different one's"
-    )
-
-    assert _asyncio.run(_boot_evidence_start_command(_FakeReadOnlyProvider({}), "t", "apps/web")) is None, (
-        "no tech-stack.approved.json at all -- nothing to hydrate from"
-    )
-    all_failed_provider = _FakeReadOnlyProvider({
-        workflow_persistence.TECH_STACK_APPROVED_PATH: json.dumps({
-            "boot_evidence": [{"candidate": "apps/api", "path": "apps/api", "started": False, "reason": "boom"}],
-        }),
-    })
-    assert _asyncio.run(_boot_evidence_start_command(all_failed_provider, "t", "apps/api")) is None, (
-        "every candidate failed to start -- nothing proven to hydrate"
-    )
-
-    # Bug fix (Task 6 review, Bug B): boot_evidence_exhausted defaults False (a fresh attempt is
-    # allowed to try boot_evidence) and is a genuinely separate flag from proven_start_command/
-    # proven_port/... -- _clear_proven_launch (fired on every same-attempt boot failure, not just a
-    # fresh stage entry) must NOT also clear it, or a failed boot_evidence hint would be re-offered
-    # on the very next lap of the same attempt, defeating the whole point of the flag.
-    assert default_e2e_state()["boot_evidence_exhausted"] is False
-    exhausted_e2e = default_e2e_state()
-    exhausted_e2e["boot_evidence_exhausted"] = True
-    _clear_proven_launch(exhausted_e2e)
-    assert exhausted_e2e["boot_evidence_exhausted"] is True, (
-        "_clear_proven_launch must never reset boot_evidence_exhausted -- only a genuine fresh "
-        "stage entry (e2e_gate_check_node) may, or a failed hint would be retried every lap"
-    )
+            assert asyncio.run(_discover_routes(state, fresh, run_id="r1", thread_id="t")) == (turn, False), "kill-switch"
+        _clear_proven_routes(fresh)
+        assert fresh["proven_routes"] == [] and fresh["proven_api_routes"] == []
+        assert asyncio.run(_discover_routes(state, fresh, run_id="r1", thread_id="t"))[1] is False, "cleared: the turn"
+    assert [k for k in default_e2e_state() if k.startswith("proven_")] == ["proven_routes", "proven_api_routes"]
+    _demo_boot_development_caches_routes(turn)
+    assert "start_command" not in AppRoutesReport.model_fields and "port" not in AppRoutesReport.model_fields
 
     # --- traceability-matrix plan: e2e-fix's mechanical file-to-AC attribution -------------------
     assert _e2e_fix_related_ac_ids([{"title": "US-0001.1 shows error"}, {"title": "smoke test"}]) == ["US-0001.1"]
@@ -8074,9 +7410,21 @@ def _demo_start_file_attempt(drafted: dict[str, Any]) -> None:
     with patch.object(start_file, "read", read_dev_only), patch.object(start_file, "person_authored", AsyncMock(return_value=True)):
         got = asyncio.run(_attempt_start_file(None, "t", state, {"app_candidates": _DEMO_PAIR}))
     assert got == (dev_only, ""), "a file a person committed is theirs"
-    assert _attempt_apps({"app_candidates": _DEMO_PAIR}, None, "bad") == ([], None), "a file that cannot be used starts nothing"
-    assert _attempt_apps({"app_candidates": _DEMO_PAIR}, drafted, "")[1] == {"name": "web", "path": "apps/web", "likely_class": "web"}
-    assert _attempt_apps({"app_candidates": _DEMO_PAIR}, None, "")[1]["path"] == "apps/web", "no file: the candidates"
+    assert _attempt_app(None, "bad") is None, "a file that cannot be used starts nothing"
+    assert _attempt_app(drafted, "") == {"name": "web", "path": "apps/web", "likely_class": "web"}
+    assert _attempt_app(None, "") is None, "no file and nothing to draft: nothing starts"
+    lone_api = start_file.draft([_DEMO_PAIR[1]], [])
+    assert lone_api is not None and _attempt_app(lone_api, "") == {"name": "api", "path": "apps/api", "likely_class": "api"}
+    assert start_file.PATH in NO_START_FILE and "drafted" in NO_START_FILE, NO_START_FILE
+
+    async def absent(_p: Any, _t: str) -> Any:
+        """No start file in the repository."""
+        return None, "absent"
+    with patch.object(start_file, "read", absent), patch(f"{__name__}._api_env_names", names), \
+            patch.object(start_file, "sample", lambda stack: None):
+        nothing = asyncio.run(_attempt_start_file(None, "t", state, {"app_candidates": []}))
+    assert nothing == (None, "") and _attempt_app(*nothing) is None, "nothing to draft from: no app"
+    assert '"error": file_error or NO_START_FILE}' in _run_attempt_source(), "...and the attempt fails app startup saying so"
 
 
 def _demo_start_file_plan(drafted: dict[str, Any]) -> None:
@@ -8141,7 +7489,7 @@ def _demo_start_file_targets(plan: list[dict[str, Any]]) -> None:
     # a person's stub start.prod was frozen, and two fix laps could only work around it).
     item = _start_file_item(record["tiers"])
     assert item["kind"] == BOOT_FAILURE and start_file.PATH in item["note"] and plan[1]["file_commands"] in item["note"], item
-    assert _start_file_item([{"path": "apps/web", "port": 3100, "boot": "production", "log": "x"}]) == {}, "a recipe boot: nothing"
+    assert _start_file_item([{"path": "apps/web", "port": 3100, "boot": "production", "log": "x"}]) == {}, "no tier carries its commands: nothing"
     stub = {"prod_boot": record, "failed_tests": []}
     missing = [{"origin": "http://127.0.0.1:3101", "tier": "api", "path": "/api/notes", "verdict": "missing", "status": 404}]
     asyncio.run(_record_prod_route_failures(None, "t", stub, [], missing))
@@ -8298,7 +7646,7 @@ def _demo() -> None:
     _demo_routing()
     _demo_launch_ports_and_preflight()
     _demo_screenshot_copy_script()
-    _demo_proven_launch_cache()
+    _demo_proven_routes()
     _demo_diff_and_suite_command()
     _demo_sign_in_rules()
     _demo_per_persona_audits()

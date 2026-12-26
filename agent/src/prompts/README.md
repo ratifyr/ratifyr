@@ -64,7 +64,7 @@ node (`record_raw_requirements` in `src/graph.py`) and the specification stage d
 | `license_audit_draft.md` | license-audit | license compliance |
 | `test_hardening_run.md` / `test_hardening_fix.md` | test-hardening | run the suite N× / fix the flakes it caught |
 | `test_hardening_flake_triage.md` | test-hardening | flaky-test triage |
-| `e2e_run.md` | e2e | app-launch discovery: start command, port, routes + API routes |
+| `e2e_run.md` | e2e | route discovery: routes + API routes, read from the routing source (never starts the app) |
 | `e2e_fix.md` | e2e | fix failing Playwright tests |
 | `rebuild_verify.md` | rebuild (R placements) | verify the build/lint state before and after fixes |
 | `readme_draft.md` | metrics-exit (readme leg) | write/update the repo README per standard-readme |
