@@ -55,6 +55,16 @@ test("first Stop blocks, a repeat allows, one new item re-nudges, the next new i
   assert.equal(failOpens(s.root), 0, "every allow was a real allow, never a fail-open");
 });
 
+test("a gate-backed finding still present re-nudges once, inside the same cap", () => {
+  const s = session();
+  const gated = (input, findings) => (begin(HOOK, input) ? decide(HOOK, input, findings, { gateBacked: findings.filter((f) => f.startsWith("near-duplicate:")) }) : "allow (begin)");
+  assert.equal(gated(s.first, ["near-duplicate:a", "near-duplicate:b", "catch-all-throw:c"]), "block");
+  assert.equal(gated(s.active, ["catch-all-throw:c"]), "allow", "a seen finding that is not gate-backed allows, as before");
+  assert.equal(gated(s.active, ["near-duplicate:a", "catch-all-throw:c"]), "block", "the kept near-duplicate uses the one re-nudge");
+  assert.equal(gated(s.active, ["near-duplicate:a"]), "allow", "the cap still holds");
+  assert.equal(failOpens(s.root), 0);
+});
+
 test("a strict subset (a partial fix) never re-nudges", () => {
   const s = session();
   assert.equal(s.stop(s.first, ["k:a", "k:b", "k:c"]), "block");

@@ -29,12 +29,8 @@ const PADDED = [
   "test('[US-0009.2] adds once the cache is warm', async () => {\n  cache.warm(['a', 'b']);\n  await scheduler.drain();\n  clock.tick(500);\n  expect(add(3, 3)).toBe(6);\n});\n",
 ];
 const padded = (n) => ({ "apps/web/src/calc.test.ts": PADDED.slice(0, n).join("") });
-const ANOTHER_ABSENCE_FIRST = {
-  "apps/web/tests/e2e/toast.spec.ts":
-    "test('[US-0003.1] hides the toast', async ({ page }) => {\n  await expect(page.getByTestId('toast')).not.toBeVisible();\n});\n",
-};
 
-test("first F1 blocks, active F1 allows, a new finding re-nudges once, the next one hits the cap", { skip: SKIP }, () => {
+test("first F1 blocks, a kept gate-backed F1 uses the one re-nudge, then the cap holds", { skip: SKIP }, () => {
   const root = makeRepo({ ...ABSENCE_FIRST, ...padded(3) });
   const h = harness(HOOK_PATH, root, ENV);
   try {
@@ -45,21 +41,17 @@ test("first F1 blocks, active F1 allows, a new finding re-nudges once, the next 
     assert.match(r.stderr, /US-0009\.2: 3 asserting test\(s\)/);
     assert.ok(r.stderr.includes(FINAL_JSON_LINE), r.stderr);
 
+    // Nothing fixed: absence-first and padding are gate-backed, so ending the turn on them costs a lap.
     r = h.stop("active");
-    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /hides the banner/);
+    assert.ok(r.stderr.includes(FINAL_JSON_LINE), r.stderr);
 
-    // Same kind, new count (3 -> 4 asserting tests): not a new finding.
+    // Same kind, new count (3 -> 4 asserting tests), then a new finding: the cap holds for both.
     writeFiles(root, padded(4));
     r = h.stop("active");
     assert.equal(r.status, 0, r.stderr);
-
     writeFiles(root, FIAT);
-    r = h.stop("active");
-    assert.equal(r.status, 2, r.stderr);
-    assert.match(r.stderr, /totals the cart/);
-    assert.ok(r.stderr.includes(FINAL_JSON_LINE), r.stderr);
-
-    writeFiles(root, ANOTHER_ABSENCE_FIRST);
     r = h.stop("active");
     assert.equal(r.status, 0, r.stderr);
     assert.equal(failOpens(root), 0, "every allow was a real allow, never a fail-open");

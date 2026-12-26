@@ -202,7 +202,9 @@ const findings = [
   ...duplicates.map(([dup]) => `near-duplicate:${dup}`),
   ...paddingByAc.map(([ac]) => `padding:${ac}`),
 ];
-if (decide(HOOK_NAME, input, findings) === "allow") process.exit(0);
+// Every kind but the catch-all throws is one ac_coverage_gate rejects (see the comments above).
+const gateBacked = findings.filter((f) => !f.startsWith("catch-all-throw:"));
+if (decide(HOOK_NAME, input, findings, { gateBacked }) === "allow") process.exit(0);
 
 process.stderr.write(
   "The test suite has problems the deterministic ac-to-tests gate will reject at verify time -- " +

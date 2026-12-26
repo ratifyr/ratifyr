@@ -93,8 +93,9 @@ All notable changes to ratifyr are recorded here. The format follows
   check; its own audit already held it to that. The absence-first check also reads `toHaveLength(0)`,
   `toHaveBeenCalledTimes(0)` and `toHaveReturnedTimes(0)` as absence, and the Testing Library matchers
   (`toBeInTheDocument()`, `toHaveTextContent(...)`, `toBeDisabled()` and the like) as a presence anchor,
-  so a test anchored with them is no longer flagged. The same-turn hook needs the sandbox image built
-  from this release.
+  so a test anchored with them is no longer flagged. When a turn ends with a test finding the tests
+  gate rejects still in place (a kept near-duplicate, say), the same-turn hook now blocks once more
+  instead of letting a lap be spent on it. Both need the sandbox image built from this release.
 - A repository's config values and a person's own Claude subscription token reach the sandbox again.
   The agent launcher runs as root without the capabilities to look inside the platform user's private
   home, so it treated `app.env`, `config.env` and `cli.env` as absent: apps booted and tests ran

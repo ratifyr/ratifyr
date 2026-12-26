@@ -1,5 +1,5 @@
 // Shared helper for the OPT-IN Stop hooks (ruling R3): one extra nudge when a fix introduces a NEW
-// finding. Every other Stop hook in this image still exits at once on `stop_hook_active` (one nudge
+// finding, or leaves a gate-backed one in place (decide's `gateBacked`). Every other Stop hook in this image still exits at once on `stop_hook_active` (one nudge
 // per turn); the five that import this re-run their check on an active Stop instead and block once
 // more only if it finds something the earlier Stops of this turn did not.
 //
@@ -52,8 +52,12 @@ export function begin(hook, input) {
   return path !== null;
 }
 
-/** "block" or "allow" for this Stop's `findings` (an array of `<kind>:<subject>` strings). */
-export function decide(hook, input, findings) {
+/** "block" or "allow" for this Stop's `findings` (an array of `<kind>:<subject>` strings). `gateBacked`
+ * names findings a deterministic gate rejects: one of those still present at an active Stop uses the same
+ * single re-nudge as a new finding (seen or not), since letting the turn end on it costs a whole redraft lap.
+ * Observed live: an ac-to-tests turn fixed five of six nudged findings, kept a near-duplicate pair, and the
+ * gate sent the stage back for it. */
+export function decide(hook, input, findings, { gateBacked = [] } = {}) {
   const path = statePath(hook, input);
   const found = [...new Set(findings)];
   if (!input?.stop_hook_active) return firstStop(path, found);
@@ -67,7 +71,8 @@ export function decide(hook, input, findings) {
   if (reason) return failOpen(reason);
 
   const seen = new Set(state.seen);
-  const block = found.some((f) => !seen.has(f)) && state.renudges < RENUDGE_CAP;
+  const persisting = new Set(gateBacked);
+  const block = found.some((f) => !seen.has(f) || persisting.has(f)) && state.renudges < RENUDGE_CAP;
   try {
     // A block that can't be recorded would repeat forever, so it allows instead.
     writeState(path, { seen: [...new Set([...state.seen, ...found])].sort(), renudges: state.renudges + (block ? 1 : 0) });
