@@ -257,6 +257,10 @@ def all_tests(test_files: dict[str, str]) -> list[tuple[str, str]]:
 # blank, and would have passed identically had the app been completely broken.
 _ABSENCE_ASSERTION_RE = re.compile(
     r"toHaveCount\s*\(\s*0\s*\)"
+    # Zero counts: what the presence list's `(?!\s*0\s*\))` leaves out is an absence, not nothing. Observed
+    # live: `expect(screen.queryAllByTestId('note-row')).toHaveLength(0)` before any anchor, missed here and
+    # caught by the stage audit a lap later.
+    r"|to(?:HaveLength|HaveBeenCalledTimes|HaveReturnedTimes)\s*\(\s*0\s*\)"
     r"|\.not\s*\.\s*to\w+"
     r"|toBeNull\s*\(\s*\)"
     r"|toBeUndefined\s*\(\s*\)"
@@ -294,10 +298,13 @@ _PRESENCE_ASSERTION_RE = re.compile(
     r"(?:Throw(?:Error)?|HaveBeenCalled(?:With)?|HaveBeenLastCalledWith|HaveBeenNthCalledWith"
     r"|HaveReturned(?:With)?|HaveLastReturnedWith|HaveProperty|StrictEqual|MatchObject|ContainEqual"
     r"|BeTruthy|BeInstanceOf|BeCloseTo|BeGreaterThan|HaveClass|HaveCSS|HaveId|HaveJSProperty"
-    r"|HaveAccessibleName|HaveRole)\s*\("
+    r"|HaveAccessibleName|HaveRole"
+    # jest-dom (Testing Library): each throws on a `queryBy*` miss, so it cannot pass on a blank render.
+    r"|HaveTextContent|HaveDisplayValue|HaveStyle|HaveFormValues|HaveAccessibleDescription|HaveErrorMessage)\s*\("
     # Option-taking boolean matchers: only the empty-paren form, since `{ visible: false }`,
     # `{ attached: false }`, `{ ratio: 0 }` or `{ editable: false }` spells an absence.
-    r"|(?:BeVisible|BeEnabled|BeChecked|BeFocused|BeAttached|BeInViewport|BeEditable)\s*\(\s*\)"
+    r"|(?:BeVisible|BeEnabled|BeChecked|BeFocused|BeAttached|BeInViewport|BeEditable"
+    r"|BeInTheDocument|BeDisabled|HaveFocus|BeRequired|BeInvalid|BeValid|BePartiallyChecked)\s*\(\s*\)"
     # A count or lower bound of 0 holds when nothing rendered (`toBeGreaterThan(0)` does not).
     r"|(?:HaveBeenCalledTimes|HaveReturnedTimes|HaveLength|BeGreaterThanOrEqual)\s*\((?!\s*0\s*\))"
     r")",
@@ -1030,12 +1037,25 @@ def _demo() -> None:
                        "expect(screen.queryByTestId('x')).toBeDefined(); expect(screen.queryByTestId('y')).toBeNull();",
                        # a bound that zero satisfies
                        "expect(rows.length).toBeLessThan(1); await expect(page.getByTestId('x')).toHaveCount(0);",
-                       "expect(rows.length).toBeLessThanOrEqual(5); expect(rows.length).toBeGreaterThanOrEqual(0); expect(x).not.toBeNull();"):
+                       "expect(rows.length).toBeLessThanOrEqual(5); expect(rows.length).toBeGreaterThanOrEqual(0); expect(x).not.toBeNull();",
+                       # zero counts, before any anchor (the live shape) or with none
+                       "await user.type(box, 'zzz'); expect(screen.queryAllByTestId('note-row')).toHaveLength(0); "
+                       "expect(screen.getByTestId('notes-no-matches')).toHaveTextContent('No matching notes');",
+                       "expect(onSave).toHaveBeenCalledTimes( 0 );", "expect(fetchSpy).toHaveReturnedTimes(0);"):
             assert absence_only_labels([("a", absent)]) == ["a"], absent
         for anchored in ("expect(rows.length).toBeGreaterThan(0); expect(x).not.toBeNull();",
                          "expect(rows.length).toBeGreaterThanOrEqual(1); expect(x).not.toBeNull();",
-                         "await expect(page.getByTestId('x')).toBeAttached(); await expect(page.getByTestId('y')).toHaveCount(0);"):
+                         "await expect(page.getByTestId('x')).toBeAttached(); await expect(page.getByTestId('y')).toHaveCount(0);",
+                         "expect(screen.getByTestId('notes-no-matches')).toBeVisible(); expect(rows).toHaveLength(0);",
+                         "expect(rows).toHaveLength(10); expect(onSave).toHaveBeenCalledTimes(1);",
+                         # jest-dom anchors (Testing Library)
+                         "expect(screen.getByTestId('a')).toBeInTheDocument(); expect(screen.queryByTestId('b')).not.toBeInTheDocument();",
+                         "expect(screen.getByTestId('notes-count')).toHaveTextContent('3 notes'); expect(rows).toHaveLength(0);",
+                         "expect(screen.getByTestId('clear')).toBeDisabled(); expect(rows).toHaveLength(0);"):
             assert absence_only_labels([("a", anchored)]) == [], anchored
+        for negated in ("expect(screen.queryByTestId('b')).not.toBeInTheDocument(); expect(x).toBeInTheDocument();",
+                        "expect(el).not.toHaveTextContent('x'); expect(rows).toHaveLength(0);"):
+            assert absence_only_labels([("a", negated)]) == ["a"], negated
         # Ruling P32: source ORDER decides, not co-occurrence. The live shape: a `.not.toBe` on the
         # origin first (its `toBe(` must not read as an anchor), then a row count of 0, then a late anchor.
         presence = "await expect(page.getByTestId('note-list')).toBeVisible();"

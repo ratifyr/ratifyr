@@ -139,7 +139,7 @@ if (catchAllThrows.length > 0) {
 if (absenceOnly.length > 0) {
   const named = absenceOnly.slice(0, 3).join("; ") + (absenceOnly.length > 3 ? `; and ${absenceOnly.length - 3} more` : "");
   problems.push(
-    `${absenceOnly.length} test(s) assert absence (toHaveCount(0), .not.*, ` +
+    `${absenceOnly.length} test(s) assert absence (toHaveCount(0), toHaveLength(0), .not.*, ` +
       "expect(...).resolves.toBeUndefined(), Assert.Null/False and friends) before any assertion " +
       `that something is present: ${named} -- an anchor that only comes AFTER the absence checks ` +
       "proves nothing about the state they ran against, and when nothing rendered or nothing was " +

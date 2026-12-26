@@ -217,6 +217,14 @@ laps all blocked on "Missing direct tests for reload sync, reset behavior, and z
 restart-persistence test. Plan explicitly called for it" -- every one writable here, in the stage
 that owns tests.
 
+**A test you add here meets the tests stage's bar; this stage's audit checks it.** Its body asserts
+everything its name and its criterion claim: every value either one names is read (a test named
+"keeps the count" reads the count), and the action it names is performed (a test named "a disabled
+button ignores clicks" clicks the disabled button). Before any absence check (`toHaveCount(0)`,
+`toHaveLength(0)`, `.not.*`, `toBeNull()`), it asserts something that is present, so it cannot pass
+against a blank screen. Observed live: a whole lap redone over one added test file, where three tests
+named checks they never made and one checked that the rows were gone before showing anything was there.
+
 ## Rules the adversarial audit will hold you to
 
 - **Invariants are enforced, never just displayed.** A requirement phrased as an invariant ("must

@@ -88,6 +88,13 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Fixed
 
+- Fewer redone code laps over tests the code stage adds. Its instructions now say that a test it adds
+  asserts what its name and its criterion claim, and anchors on something present before any absence
+  check; its own audit already held it to that. The absence-first check also reads `toHaveLength(0)`,
+  `toHaveBeenCalledTimes(0)` and `toHaveReturnedTimes(0)` as absence, and the Testing Library matchers
+  (`toBeInTheDocument()`, `toHaveTextContent(...)`, `toBeDisabled()` and the like) as a presence anchor,
+  so a test anchored with them is no longer flagged. The same-turn hook needs the sandbox image built
+  from this release.
 - A repository's config values and a person's own Claude subscription token reach the sandbox again.
   The agent launcher runs as root without the capabilities to look inside the platform user's private
   home, so it treated `app.env`, `config.env` and `cli.env` as absent: apps booted and tests ran
