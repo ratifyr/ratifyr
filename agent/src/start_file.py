@@ -467,15 +467,18 @@ def with_routes(app: dict[str, Any], routes: list[dict[str, Any]], anonymous: li
 
 
 def with_platform_config(app: dict[str, Any], names: list[str]) -> dict[str, Any]:
-    """The file with each of `names` (what the platform's sign-in setup gave the run's boot) added to its config as
-    needed at startup, placeholder_ok: CI boots without that setup, and appscan's launch fills such a name with a
-    placeholder when the environment has none. A name the config already lists, one its own wiring supplies
-    (env_names), a reserved or harness name and an invalid one are left out. Pure."""
-    have = {c["name"] for c in app.get("config") or []} | set(env_names(app))
-    added = [{"name": n, "required_at_startup": True, "placeholder_ok": True} for n in sorted(set(names))
-             if n not in have and config_names.ENV_NAME_RE.fullmatch(n)
-             and not config_names.is_reserved_env_name(n) and not config_names.is_platform_harness_env(n)]
-    return {**app, "config": [*(app.get("config") or []), *added]} if added else app
+    """The file with each of `names` (what the platform's sign-in setup gave the run's boot) in its config as needed
+    at startup, placeholder_ok: CI boots without that setup, and appscan's launch fills such a name with a
+    placeholder when the environment has none. A name the config already lists as needed at startup gains
+    placeholder_ok in place (the agent listing it does not give CI a value: the platform supplied it); one its own
+    wiring supplies (env_names), a reserved or harness name and an invalid one are left out. Pure."""
+    supplied = {n for n in names if config_names.ENV_NAME_RE.fullmatch(n) and not config_names.is_reserved_env_name(n)
+                and not config_names.is_platform_harness_env(n)} - set(env_names(app))
+    config = [{**c, "placeholder_ok": True} if c["name"] in supplied and c.get("required_at_startup")
+              and not c.get("placeholder_ok") else c for c in app.get("config") or []]
+    have = {c["name"] for c in config}
+    added = [{"name": n, "required_at_startup": True, "placeholder_ok": True} for n in sorted(supplied - have)]
+    return {**app, "config": [*config, *added]} if added or config != (app.get("config") or []) else app
 
 
 def dumps(app: dict[str, Any]) -> str:
@@ -764,16 +767,23 @@ def _demo_workflow() -> None:
 
 
 def _demo_platform_config() -> None:
-    """with_platform_config: the sign-in names go in as placeholder_ok, once; listed, wired, reserved, harness and
-    invalid names stay out; the result is a valid start file that holds nothing for a person."""
-    app = {**_demo_pair(), "config": [{"name": "Db__Conn", "required_at_startup": True}]}
+    """with_platform_config: the sign-in names go in as placeholder_ok, once; a listed one needed at startup gains
+    placeholder_ok in place, a listed optional one stays as written; wired, reserved, harness and invalid names
+    stay out; the result is a valid start file that holds nothing for a person."""
+    app = {**_demo_pair(), "config": [{"name": "Db__Conn", "required_at_startup": True},
+                                      {"name": "AzureAd__Instance", "required_at_startup": True},
+                                      {"name": "AzureAd__Audience"}]}
     wired = next(iter(env_names(app)))
-    out = with_platform_config(app, ["AzureAd__ClientId", "AUTH_SECRET", "AUTH_SECRET", "Db__Conn", wired,
-                                     "SSL_CERT_FILE", "E2E_IDP_URL", "PORT", "bad name"])
+    out = with_platform_config(app, ["AzureAd__ClientId", "AUTH_SECRET", "AUTH_SECRET", "AzureAd__Instance",
+                                     "AzureAd__Audience", wired, "SSL_CERT_FILE", "E2E_IDP_URL", "PORT", "bad name"])
     assert out["config"] == [{"name": "Db__Conn", "required_at_startup": True},
+                             {"name": "AzureAd__Instance", "required_at_startup": True, "placeholder_ok": True},
+                             {"name": "AzureAd__Audience"},
                              {"name": "AUTH_SECRET", "required_at_startup": True, "placeholder_ok": True},
                              {"name": "AzureAd__ClientId", "required_at_startup": True, "placeholder_ok": True}], out["config"]
     assert appscan_app.load(out) and config_hold(out, set()) == ["Db__Conn"], "placeholders hold nothing"
+    text = render_workflow("angular-dotnet", out, "main", set())
+    assert text and "AzureAd__Instance" not in text, "a listed sign-in name is neither hand-added nor passed"
     assert with_platform_config(out, ["AUTH_SECRET"]) is out and with_platform_config(app, []) is app, "unchanged"
     held = {**app, "config": [{"name": "AUTH_SECRET", "required_at_startup": True, "placeholder_ok": True}]}
     text = render_workflow("nextjs-dotnet", held, "main", set())

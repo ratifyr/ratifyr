@@ -35,18 +35,21 @@ All notable changes to ratifyr are recorded here. The format follows
   setting a person set in ratifyr; any other is named in the file for a person to add), in one commit.
   The sign-in settings the platform's test identity provider gave the run's boot (and `AUTH_SECRET`) go
   into the start file's `config` as startup settings that take a placeholder, so CI, which has no such
-  provider, still starts the app.
+  provider, still starts the app; one the agent already listed as a startup setting takes the
+  placeholder too, rather than being named in the workflow for a person to add.
   A workflow without ratifyr's marker line is a person's and is left as written; a stack with no
   sample gets none. The platform's broad commits never take a change under `.github/workflows`, and
   self-hosted GitHub Apps now need **Workflows: Read and write** ([SELF_HOSTING.md](SELF_HOSTING.md)). The
   Metrics Report, and so the pull request, shows how the start file differs from its stack's sample and
   whether the run changed it. The app scan's per-framework filters still come from discovery, never
   from the file. The stack
-  templates move to ratifyr/stacks v1.4.0, whose stacks all carry a proven sample
+  templates move to ratifyr/stacks v1.4.1, whose stacks all carry a proven sample
   (`samples/<id>/appscan.json` and `ci.yml`); the agent refuses a templates checkout where a stack has
   one sample file without the other. In the angular-dotnet and blazor-dotnet samples the API serves the
   built web app in production (`prod_via`): the production boot starts only the API and scans the web
-  app as the primary UI on the API's port.
+  app as the primary UI on the API's port. The Next.js stacks send a failed sign-in to `/signin/error`,
+  which never starts another sign-in (the old `/signin` error page looped when no identity provider
+  answered), and the angular-dotnet development proxy no longer turns off certificate checks.
 - **The scan box**: the full check (Code Health and every live-tree scan) runs in a short-lived
   container of its own, started from the pinned ratifyr/images codescan image, with a read-only copy
   of the code, no network and no credentials. Moving the scan image's digest (`AIDW_SCAN_IMAGE`)
@@ -95,8 +98,8 @@ All notable changes to ratifyr are recorded here. The format follows
   (`toBeInTheDocument()`, `toHaveTextContent(...)`, `toBeDisabled()` and the like) as a presence anchor,
   so a test anchored with them is no longer flagged. When a turn ends with a test finding the tests
   or coverage gate rejects still in place (a kept near-duplicate, a criterion still short of unit
-  tests), the same-turn hook now blocks once more
-  instead of letting a lap be spent on it. Both need the sandbox image built from this release.
+  tests), the same-turn hook now blocks once more instead of letting a lap be spent on it. Both need
+  the sandbox image built from this release.
 - A repository's config values and a person's own Claude subscription token reach the sandbox again.
   The agent launcher runs as root without the capabilities to look inside the platform user's private
   home, so it treated `app.env`, `config.env` and `cli.env` as absent: apps booted and tests ran
