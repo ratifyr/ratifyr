@@ -509,6 +509,12 @@ def _passed_preview(passed: list[str]) -> list[str]:
     return passed[:shown] + ([f"and {len(passed) - shown} more"] if len(passed) > shown else [])
 
 
+def _criterion_tests(outcomes: dict[str, str]) -> dict[str, str]:
+    """The outcomes of tests naming a criterion. Only those owe a "watch it fail" moment, as in ticket mode: a
+    framework's own starter test (`ng new`'s app.spec.ts, kept so its runner has a spec) claims none. Pure."""
+    return {name: outcome for name, outcome in outcomes.items() if test_results.ac_ids_in_name(name)}
+
+
 def _red_outcome_verdict(
     outcomes: dict[str, str], eligible_only: set[str] | None, report_error: str | None,
     scaffold_provided: set[str] | frozenset[str] = frozenset(),
@@ -553,12 +559,12 @@ def _red_outcome_verdict(
             "Strip only THOSE code paths back to stubs so they fail at runtime -- leave earlier "
             f"tickets' passing regression tests untouched. {_SCAFFOLD_PLACEHOLDER_RULE}"
         ), passed, provided_passed
-    all_red, passed, failed = red_gate_verdict(scoped)
+    all_red, passed, failed = red_gate_verdict(_criterion_tests(scoped))
     if not all_red and not passed:
         # Vacuous red stays a failure: nothing in scope failed, so nothing proves the tests bite.
         return False, (
-            f"TDD-red gate: no test failed after scaffolding{exempt_note} -- at least one test must "
-            "fail at runtime before implementation starts."
+            f"TDD-red gate: no test naming a criterion failed after scaffolding{exempt_note} -- at least one "
+            "must fail at runtime before implementation starts."
         ), [], provided_passed
     if not all_red:
         return False, (
@@ -635,7 +641,7 @@ async def _verify_all_red(
     scaffold_provided: frozenset[str] = frozenset(),
 ) -> tuple[bool, str, list[str]]:
     """Deterministic TDD-red gate: run the suite, parse the runners' own structured reports, and
-    require zero passing tests (and at least one failing). The scaffold fix node is INSTRUCTED to
+    require zero passing tests that name a criterion (and at least one failing). The scaffold fix node is INSTRUCTED to
     keep tests failing at runtime; this is the check that stops an over-implemented scaffold --
     an accidental green here means a test that will never have its "watch it fail" moment.
     Returns (ok, detail, the in-scope passing test names -- empty unless that is why it failed).
@@ -1866,7 +1872,11 @@ def _demo() -> None:
         ok, _, passed, provided = _red_outcome_verdict({both: "pass", unlisted: "fail"}, None, None, provided_ids)
         assert not ok and passed == [both] and provided == []
         ok, detail, passed, provided = _red_outcome_verdict({listed: "pass"}, None, None, provided_ids)
-        assert not ok and passed == [] and provided == [listed] and "no test failed" in detail and "exempt" in detail, detail
+        assert not ok and passed == [] and provided == [listed] and "no test naming a criterion failed" in detail and "exempt" in detail, detail
+        # A test naming no criterion (a framework's starter spec) may pass; it never makes red vacuous-proof.
+        starter = "App should create the app"
+        assert _red_outcome_verdict({starter: "pass", unlisted: "fail"}, None, None)[0]
+        assert "no test naming a criterion failed" in _red_outcome_verdict({starter: "fail"}, None, None)[1]
         ok, _, passed, provided = _red_outcome_verdict({listed: "pass", unlisted: "fail"}, None, None)
         def _s_scaffold_provided_ticket_mode() -> None:
             """Ticket mode composes (exempt = listed AND eligible): a criterion listed but delivered by an earlier ticket is never reported as scaffold-provided, a mixed test still fails, and an all-exempt pass still needs one criterion that needs feature code."""
