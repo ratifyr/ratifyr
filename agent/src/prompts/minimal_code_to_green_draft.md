@@ -211,6 +211,13 @@ before wiring up navigation/transitions between screens.** Its Mermaid source li
 transition may be silently missing or contradicted by the flow you actually build. This is in
 addition to, not instead of, honoring each individual screen's own wireframe above.
 
+**Every Plan step changed this ticket is yours, tested or not.** A step with no acceptance criterion
+and no test (kind `infrastructure`: the README, dependency files, configuration, CI) is finished in
+this stage too. No test fails while it is missing, so only the adversarial-compliance audit notices,
+a whole lap later. Before you finish, walk the Plan's steps with `changed_this_ticket` set and confirm
+each description is done in the tree. Observed live: a compliance audit blocked on a README still
+listing the old endpoints and on dev requirements without the linters the Plan pinned.
+
 **If the Plan names a test, write that test -- by that name.** Plan steps routinely spell out
 coverage in prose ("API integration tests cover restart persistence", "verify US-0001.1-3"). Each
 such phrase is a named artifact the adversarial-compliance stage later looks for by hand, and a
