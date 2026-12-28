@@ -499,18 +499,9 @@ def category_spread(content_dict: dict[str, Any], ac_id: str) -> set[str]:
 
 
 def _per_report_outcomes(reports: dict[str, str]) -> list[dict[str, str]]:
-    """`{test name -> 'pass'|'fail'}` per runner report, format chosen by extension (an
-    unrecognised file is skipped rather than guessed at). Pure."""
-    out: list[dict[str, str]] = []
-    for path, contents in (reports or {}).items():
-        lowered = path.lower()
-        if lowered.endswith(".trx"):
-            out.append(test_results.parse_trx(contents))
-        elif lowered.endswith(".json"):
-            # vitest/jest and playwright both emit JSON with different shapes; try both and take
-            # whichever actually parsed, rather than inferring intent from the filename.
-            out.append(test_results.parse_vitest_json(contents) or test_results.playwright_outcomes(contents))
-    return out
+    """`{test name -> 'pass'|'fail'}` per runner report (test_results.report_outcomes: JSON by extension, every
+    other file read as .trx or JUnit XML, so pytest's `--junitxml` counts too). Pure."""
+    return [test_results.report_outcomes(path, contents) for path, contents in (reports or {}).items()]
 
 
 def structured_report_outcomes(reports: dict[str, str]) -> dict[str, str]:

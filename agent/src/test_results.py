@@ -334,6 +334,15 @@ def playwright_outcomes(raw_json: str) -> dict[str, str]:
     return outcomes
 
 
+def report_outcomes(path: str, contents: str) -> dict[str, str]:
+    """`{test name -> pass|fail}` from one runner report: a `.json` path is vitest/jest or Playwright JSON;
+    anything else is read as XML, a .trx or JUnit (pytest's `--junitxml`, go, JVM). XML is never handed to the
+    Playwright reader, which turns an unreadable report into one synthetic failure. Pure."""
+    if path.lower().endswith(".json"):
+        return parse_vitest_json(contents) or playwright_outcomes(contents)
+    return parse_trx(contents) or parse_junit_xml(contents)
+
+
 def _child_text(element: Any, *path: str) -> str:
     """The stripped text at `path` (local tag names, any namespace) below `element`; "" when absent."""
     for step in path:
@@ -489,6 +498,9 @@ def _demo() -> None:
     </testsuite>"""
     assert parse_junit_xml(bare_root) == {"pkg::TestOk": "pass", "pkg::TestBad": "fail"}
     assert parse_junit_xml("not xml") == {}
+    # One report by path: pytest's JUnit XML is read as JUnit, never as a Playwright report's synthetic failure.
+    assert report_outcomes("agent-work/red-gate-pytest.junit.xml", junit) == parsed_junit
+    assert report_outcomes("agent-work/run.txt", "no report here") == {}
 
     vitest = json.dumps({"testResults": [{"assertionResults": [
         {"fullName": "counter US-0002.1 increments", "status": "passed"},
@@ -501,6 +513,8 @@ def _demo() -> None:
         {"title": "US-0005.2 persists", "tests": [{"results": [{"status": "failed", "error": {"message": "boom"}}]}]},
     ]}]})
     assert playwright_outcomes(playwright) == {"US-0005.1 renders": "pass", "US-0005.2 persists": "fail"}
+    assert report_outcomes("r/a.trx", trx) == parsed and report_outcomes("r/v.json", vitest) == parse_vitest_json(vitest)
+    assert report_outcomes("r/p.json", playwright) == playwright_outcomes(playwright)
 
     # A retried test is judged on its LAST result, and an empty report never reads as "all passed".
     retried = json.dumps({"suites": [{"specs": [

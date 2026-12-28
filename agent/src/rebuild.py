@@ -619,19 +619,13 @@ async def _run_red_suite(
 
 
 async def _red_run_outcomes(provider: Any, thread_id: str, result_artifacts: list[str] | None) -> dict[str, str]:
-    """Every readable runner report the run named, parsed (trx, vitest-json, playwright-json) and merged."""
+    """Every readable runner report the run named, parsed (test_results.report_outcomes) and merged."""
     outcomes: dict[str, str] = {}
     for artifact in result_artifacts or []:
         rel = test_results.repo_relative(artifact)
         contents = await repo_files.read_repo_file(provider, thread_id, rel) if rel else None
-        if not contents:
-            continue
-        parsed = (
-            test_results.parse_trx(contents)
-            or test_results.parse_vitest_json(contents)
-            or test_results.playwright_outcomes(contents)
-        )
-        outcomes = test_results.merge_outcomes(outcomes, parsed)
+        if contents and rel:
+            outcomes = test_results.merge_outcomes(outcomes, test_results.report_outcomes(rel, contents))
     return outcomes
 
 
