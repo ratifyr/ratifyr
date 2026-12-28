@@ -80,10 +80,15 @@ _ASSERTION_RE = re.compile(
 # table's entire body silently glommed onto whichever PREVIOUS declaration was still open instead of
 # getting one of its own. A `for (const x of [...]) test(...)` fold needs no such change: the inner
 # `test(` call already matches the plain keyword form.
+#
+# `def test_...(` / `async def test_...(` is Python's declaration (pytest, unittest). Without it every
+# pytest test was invisible to the per-criterion counters: FastAPI run 4c08874d's code stage was told
+# "only 0 test(s) below the browser layer" for all 22 criteria while each had two or more.
 _TEST_DECL_RE = re.compile(
     r"\b(?:test|it|describe)(?:\.each)?\s*\("
     r"|\b(Fact|Theory)\b"
-    r"|\b(?:public|internal|private)\s+(?:async\s+)?[\w<>\[\],\s]+?\s+\w+\s*\(",
+    r"|\b(?:public|internal|private)\s+(?:async\s+)?[\w<>\[\],\s]+?\s+\w+\s*\("
+    r"|^\s*(?:async\s+)?def\s+test\w*\s*\(",
     re.IGNORECASE,
 )
 
@@ -413,13 +418,11 @@ def _code_lines(contents: str) -> list[str]:
 def catch_all_throw_labels(test_files: dict[str, str]) -> list[str]:
     """Labels of tests asserting a catch-all error, deduplicated: `<path> :: <the enclosing test's
     declaration line>` (the `_iter_tests` label), or the offending line itself when no declaration
-    precedes it. A line scan, not `_iter_tests`' bodies: those drop a braceless arrow one-liner, and
-    `_TEST_DECL_RE` never matches a pytest `def test_*`. The scan reads code only (`_code_lines`),
+    precedes it. A line scan, not `_iter_tests`' bodies: those drop a braceless arrow one-liner. The
+    scan reads code only (`_code_lines`),
     joins a line that opens with `.` onto the previous one (a chained call's line break, so a `.not`
     above `.toThrow()` still negates it), and treats `pytest.raises(Exception) as exc` followed, before
-    the next `def`, by an assertion on `exc` as pinned.
-    ponytail: in a pytest file every hit is labelled by its own line, so identical
-    `with pytest.raises(Exception):` lines share one label; track `def test_` if that ever matters."""
+    the next `def`, by an assertion on `exc` as pinned."""
     labels: list[str] = []
     for path, contents in test_files.items():
         lines, code = contents.splitlines(), _code_lines(contents)
@@ -1096,8 +1099,8 @@ def _demo() -> None:
             assert catch_all(near_miss) == [], near_miss
         pytest_file = "def test_refuses(client):\n    with pytest.raises(Exception):\n        client.delete('n1')\n"
         assert catch_all_throw_labels({"tests/test_notes.py": pytest_file}) == [
-            "tests/test_notes.py :: with pytest.raises(Exception):"
-        ]
+            "tests/test_notes.py :: def test_refuses(client):"
+        ], "a pytest hit is labelled by its `def test_` like any other test"
         # Line-level false positives (item 9 of the T5 review): `.not` on its own line above the
         # matcher, the form quoted in a comment or a string, and a pinned `pytest.raises(...) as exc`.
         for near_miss in (
@@ -1119,7 +1122,7 @@ def _demo() -> None:
         unpinned = ("def test_refuses(client):\n    with pytest.raises(Exception) as exc:\n        client.delete('n1')\n"
                     "\ndef test_other():\n    assert exc\n")
         assert catch_all_throw_labels({"tests/test_notes.py": unpinned}) == [
-            "tests/test_notes.py :: with pytest.raises(Exception) as exc:"
+            "tests/test_notes.py :: def test_refuses(client):"
         ], "an assertion after the next def is another test's"
         assert catch_all_throw_labels({"t.py": "with pytest.raises(Exception) as e:\n    f()\ne.match('Denied')\n"}) == []
         two_tests = ("it('[US-0006.2] a', async () => {\n  await expect(\n    a(),\n  ).rejects.toThrow();\n});\n"
@@ -1323,6 +1326,23 @@ def _demo() -> None:
         nunit_counts = count_tests_per_ac(["US-0002.1", "US-0002.2"], nunit_description_pairs)
         assert nunit_counts["US-0002.1"]["unit"] == 0, nunit_counts
         assert nunit_counts["US-0002.2"]["unit"] == 0, nunit_counts
+
+        # pytest: `def test_...` declares a test, its name carrying the id in snake case (run 4c08874d).
+        pytest_file = {
+            "tests/test_tags.py": (
+                "def test_us_0001_1_post_without_tags_returns_empty_list(client: TestClient) -> None:\n"
+                "    assert client.post('/api/notes', json={}).json()['tags'] == []\n"
+                "\n"
+                "class TestTags:\n"
+                "    async def test_us_0001_1_stores_no_tag_rows(self) -> None:\n"
+                "        assert rows() == []\n"
+                "\n"
+                "def helper_test_us_0001_1() -> None:\n"
+                "    pass\n"
+            ),
+        }
+        py_counts = count_tests_per_ac(["US-0001.1"], pytest_file)["US-0001.1"]
+        assert py_counts["unit"] + py_counts["integration"] == 2, py_counts
 
     def _s04_csharp() -> None:
         """Cases: the same duplicate and anchor rules for C# xUnit, with DisplayName attributes above the
