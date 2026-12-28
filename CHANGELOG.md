@@ -43,7 +43,7 @@ All notable changes to ratifyr are recorded here. The format follows
   Metrics Report, and so the pull request, shows how the start file differs from its stack's sample and
   whether the run changed it. The app scan's per-framework filters still come from discovery, never
   from the file. The stack
-  templates move to ratifyr/stacks v1.4.2, whose stacks all carry a proven sample
+  templates move to ratifyr/stacks v1.4.3, whose stacks all carry a proven sample
   (`samples/<id>/appscan.json` and `ci.yml`); the agent refuses a templates checkout where a stack has
   one sample file without the other. In the angular-dotnet and blazor-dotnet samples the API serves the
   built web app in production (`prod_via`): the production boot starts only the API and scans the web
