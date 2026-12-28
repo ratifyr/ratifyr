@@ -202,10 +202,11 @@ _PY_WEB_RE = re.compile(r"fastapi|flask|django|uvicorn|gunicorn", re.IGNORECASE)
 def _python_module(path: str, packages: frozenset[str]) -> tuple[str, str]:
     """(the folder a Python entry file is imported from, its dotted module name): up past every enclosing package
     (`packages`: folders holding an __init__.py), so app/main.py in package `app` is `app.main`, run from the
-    repository root. Run from app/ as `main`, its own `from app.x import y` fails (run 4c08874d). Pure."""
+    repository root. Run from app/ as `main`, its own `from app.x import y` fails (run 4c08874d). Only a folder
+    named as a Python identifier is a segment: the name lands in a shell command, and nothing else imports. Pure."""
     parts = [posixpath.basename(path).removesuffix(".py")]
     folder = posixpath.dirname(path) or "."
-    while folder != "." and folder in packages:
+    while folder != "." and folder in packages and posixpath.basename(folder).isidentifier():
         parts.insert(0, posixpath.basename(folder))
         folder = posixpath.dirname(folder) or "."
     return folder, ".".join(parts)
@@ -636,6 +637,7 @@ def _demo_plain_requirements_txt_fastapi(web, api, _web, nextjs):
     nested = classify_candidates({"src/svc/api/app.py": "app = Flask(__name__)\n"}, frozenset({"src/svc", "src/svc/api"}))[0]
     assert (nested["path"], nested["app_target"]) == ("src", "svc.api.app:app"), nested
     assert _python_module("apps/api/main.py", frozenset({"apps"})) == ("apps/api", "main"), "only an unbroken chain counts"
+    assert _python_module("$(x)/main.py", frozenset({"$(x)"})) == ("$(x)", "main"), "a non-identifier never joins the module"
 
     _demo_flask_and_frameworks(web, api, _web)
 
