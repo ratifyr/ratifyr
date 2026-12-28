@@ -13,6 +13,14 @@ not a virtue), a test that was weakened or disabled rather than genuinely satisf
 still not really satisfied despite tests passing (a test can pass for the wrong reason), and any
 required work the draft's own `known_gaps` list should have mentioned but didn't.
 
+Some work no criterion names is still required of every app, because the platform checks it:
+OpenTelemetry tracing, the HTTP security response headers (nonce CSP, frame protection,
+`X-Content-Type-Options: nosniff`, `Referrer-Policy`, secure cookie flags -- the platform's
+production ZAP scan blocks the merge on a missing one), and a `data-testid` on every element a test
+touches. Never report these as over-building or ask for them to be removed; review them like any
+other code (a wrong or weakened header is still a finding). A test written for one of them must not
+carry an Acceptance Criterion id it does not prove.
+
 Also review the draft's ponytail arbitration: `ponytail_rejected` entries with a stated reason are
 legitimate judgment calls -- but a rejection whose reason doesn't hold up, or a ponytail suggestion
 the draft silently ignored without recording it there, is itself a finding for `audit_findings`.
