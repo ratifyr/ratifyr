@@ -280,6 +280,13 @@ def not_evaluated(reason: str) -> dict[str, Any]:
 _PYTEST_WORD = re.compile(r"(?<![\w.-])pytest(?![\w.-])", re.IGNORECASE)
 
 
+def _pytest_invocation(command: str) -> str:
+    """The declared invocation up to its last `pytest` word (`.venv/bin/python -m pytest`, `uv run pytest`): it names
+    the interpreter the repo installed pytest into; a bare `pytest` when no such word stands alone. Pure."""
+    ends = [match.end() for match in _PYTEST_WORD.finditer(command)]
+    return command[:ends[-1]] if ends else "pytest"
+
+
 def result_command(root: str, command: str, config_set: Iterable[str] = ()) -> tuple[str, str, str] | None:
     """Turn a coverage-commands entry into one that also emits a parseable RESULT file.
 
@@ -319,12 +326,10 @@ def result_command(root: str, command: str, config_set: Iterable[str] = ()) -> t
         # --junitxml is pytest's own built-in flag (no plugin dependency, unlike pytest-json-report
         # which may not be preinstalled in the sandbox image) -- emits the same JUnit XML format
         # go test/gotestsum and JVM's surefire/gradle also use, so one parser covers all of them.
-        # The declared invocation up to its last `pytest` word is kept (`.venv/bin/python -m pytest`,
-        # `uv run pytest`): it names the interpreter the repo installed pytest into. A bare `pytest` is
-        # often not on PATH -- run 4c08874d's deps lived in the repo's .venv, so every attempt left no
-        # result file and criterion 6a read "not measured".
-        ends = [match.end() for match in _PYTEST_WORD.finditer(command)]
-        invocation = command[:ends[-1]] if ends else "pytest"
+        # The declared invocation is kept (_pytest_invocation). A bare `pytest` is often not on PATH --
+        # run 4c08874d's deps lived in the repo's .venv, so every attempt left no result file and
+        # criterion 6a read "not measured".
+        invocation = _pytest_invocation(command)
         artifact = f"{root.rstrip('/')}/ac-eval-junit.xml" if root not in ("", ".", "./") else "ac-eval-junit.xml"
         return (
             f"{prefix}{invocation} --junitxml=ac-eval-junit.xml || true",
