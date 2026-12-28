@@ -254,6 +254,19 @@ async def _revert(provider: Any, thread_id: str, base_sha: str, status: str, pat
                   f"git checkout-index -f -- {' '.join(shlex.quote(p) for p in restore)}\n")
 
 
+async def _hides_tracked(provider: Any, thread_id: str, base_sha: str, gitignore: str) -> bool:
+    """Whether the ignore rules as they stand now match a file tracked at base_sha in `gitignore`'s folder: only then
+    does a vendor/build-style pattern take code out of Code Health (suppression_checks, kind "ignore"). One over
+    output nothing tracks -- `ng new`'s apps/web/.gitignore (`/dist`, `/coverage`) in a greenfield folder -- hides
+    nothing and stays."""
+    # ponytail: any tracked file the rules match counts, also one an older rule already hid. Match only the added
+    # patterns (git ls-files -ci -x, re-anchored to the folder) if that ever reverts a harmless line.
+    folder = posixpath.dirname(gitignore) or "."
+    listed = await _sh(provider, thread_id, _TEMP_INDEX + f"git read-tree {shlex.quote(base_sha)}\n"
+                       f"git ls-files -ci --exclude-standard -- {shlex.quote(folder)}\n")
+    return bool(listed.strip())
+
+
 async def _appended(provider: Any, thread_id: str, snap: dict, allow_append: frozenset[str]) -> dict[str, str]:
     """{path: its current text} for each allow-append path under a frozen root that the turn only appended to:
     the snapshot's text (empty when the path was absent) is still a prefix of what is there now."""
@@ -345,7 +358,9 @@ async def restore_and_check(
     by_path = {path: (status, old) for status, path, old in entries}
 
     reverted: set[str] = set()
-    for _kind, path, reason in suppression_hits([path for _s, path, _o in entries], diff_by_file(added)):
+    for kind, path, reason in suppression_hits([path for _s, path, _o in entries], diff_by_file(added)):
+        if kind == "ignore" and not await _hides_tracked(provider, thread_id, base_sha, path):
+            continue
         if path in by_path and path not in reverted:
             await _revert(provider, thread_id, base_sha, by_path[path][0], path, by_path[path][1])
             reverted.add(path)
@@ -441,6 +456,7 @@ def _demo() -> None:
     renames undone, legitimate fixes kept, failures raised."""
     import asyncio
     import os
+    import shutil
     import subprocess
     import tempfile
     from pathlib import Path
@@ -512,6 +528,7 @@ def _demo() -> None:
         write("apps/web/src/a.test.ts", tests3)
         write("apps/web/src/app.ts", "export const app = 1;\n")
         write("apps/web/src/util.ts", "export const util = 1;\n")
+        write("apps/web/src/vendor/lib.ts", "export const lib = 1;\n")  # tracked code a vendor/ ignore would hide
         write("apps/web/src/feat/page.ts", "export const page = 1;\n")
         follower = "import { page } from './page';\n" + tests3
         write("apps/web/src/feat/page.test.ts", follower)
@@ -583,6 +600,19 @@ def _demo() -> None:
             assert needle in text, (needle, violations)
         assert "util.ts" not in text, violations
         assert run("diff", "--cached", "--name-only") == "", "the real index holds no fixer change"
+
+        async def scenario_scaffold() -> list[str]:
+            """A fixer turn that scaffolds an app whose own .gitignore ignores its build output (`ng new`); returns
+            the violations."""
+            snap = await snapshot(provider, "t", [".ai-dev-workflow/**"])
+            write("apps/ng/.gitignore", "/dist\n/coverage\n/node_modules\n")
+            write("apps/ng/src/main.ts", "export const main = 1;\n")
+            return await restore_and_check(provider, "t", snap, base_sha=base)
+
+        with patch.object(git_ops, "ensure_gitignore", AsyncMock()), patch.object(git_ops, "ignore_generated_files", AsyncMock()):
+            assert asyncio.run(scenario_scaffold()) == [], "an ignore over output nothing tracks hides nothing"
+        assert read("apps/ng/.gitignore") == b"/dist\n/coverage\n/node_modules\n", "and stays"
+        shutil.rmtree(Path(tmp, "apps/ng"))
         # A snapshot at a commit holds only the roots' files there; a commit that does not resolve
         # fails, never reads as an empty tree (restoring which would delete every frozen file).
         at_base = asyncio.run(snapshot(provider, "t", [".ai-dev-workflow/**"], at=base))

@@ -189,8 +189,9 @@ def suppression_hits(
     changed_files: list[str], added_lines: dict[str, list[str]] | dict[str, list[tuple[str, str]]],
 ) -> list[tuple[str, str, str]]:
     """(kind, path, reason) per violating file and rule, sorted by kind then path. kind is "file" for
-    a changed scanner/coverage config file, "line" for a file whose added lines carry a suppression
-    (a .gitignore's laundering entries get their own "line" hit, so the reason can say why).
+    a changed scanner/coverage config file, "line" for a file whose added lines carry a suppression,
+    "ignore" for a .gitignore's added patterns over a vendor/build-style directory below the root (the
+    laundering vector: a caller with git asks whether they match tracked code, fixer_guard).
     `added_lines` is `diff_by_file`'s output; a plain string in a list is an added line with no
     context around it. Nothing under the platform's .ai-dev-workflow/ folder is judged. Pure."""
     hits: list[tuple[str, str, str]] = []
@@ -237,7 +238,7 @@ def suppression_hits(
             ))
         if hidden:
             hits.append((
-                "line", path,
+                "ignore", path,
                 f"{path}: added ignore pattern {', '.join(repr(t) for t in sorted(hidden))} for a "
                 "vendor/build-style directory below the repo root, which takes the tracked code under it "
                 "out of Code Health -- remove it and fix the code",
@@ -357,7 +358,7 @@ def _demo() -> None:
     # one, other names, comments and negations are not.
     for path, line in ((".gitignore", "vendor/"), (".gitignore", "src/vendor/"), (".gitignore", "**/out"),
                        (".gitignore", "/apps/web/build/"), ("apps/web/.gitignore", "/coverage")):
-        assert kinds([], {path: [line]}) == [("line", path)], (path, line)
+        assert kinds([], {path: [line]}) == [("ignore", path)], (path, line)
     for line in ("/vendor/", "vendor/patches/", ".env", "src/legacy/", "!src/vendor/", "# vendor/", "vendorish/"):
         assert kinds([], {".gitignore": [line]}) == [], line
     assert "Code Health" in suppression_problems([], {".gitignore": ["src/vendor/"]})[0]
