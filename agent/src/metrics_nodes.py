@@ -26,7 +26,7 @@ from langchain_core.runnables import RunnableConfig
 
 from . import config as workflow_config
 from . import agent_sweep, exit_criteria, git_ops, model_config, repo_files, repo_scan, spec_ledger, test_inventory, workflow_persistence
-from . import fixer_guard, start_file
+from . import fixer_guard, start_file, tech_stack_detect
 from .gates import readme_gate
 from .gates.remediation_gate import accounted_for
 from .schemas import presence_values as _presence_values
@@ -721,6 +721,27 @@ async def _refresh_test_inventory(provider: Any, thread_id: str, state: dict[str
     )
 
 
+async def _coverage_step_void(provider: Any, thread_id: str, before: str | None, after: str | None) -> str | None:
+    """The coverage step may add a coverage tool to the project's dependency files, and the sweep-and-commit
+    after it takes that write into the measured commit. Any other path it changed since `before` voids the
+    measurement, as the bound check did before that commit: an agent's edit to code or tests never rides
+    into the PR inside a measurement. None when HEAD did not move (what stays uncommitted is the bound
+    check's) or only dependency files changed. Never raises (but a cancellation propagates)."""
+    if after == before:
+        return None
+    if not before:
+        return "the commit before the coverage step is unknown"
+    try:
+        moved = await git_ops.moved_since(provider, thread_id, before)
+    except RuntimeError as exc:
+        return f"the coverage step's writes could not be checked against {before[:12]}: {exc}"
+    other = [p for p in moved if not tech_stack_detect.is_dependency_file(p)]
+    if not other:
+        return None
+    more = f" and {len(other) - 5} more" if len(other) > 5 else ""
+    return f"the coverage step changed more than dependency files since {before[:12]}: {', '.join(other[:5])}{more}"
+
+
 async def _sweep_and_commit(provider: Any, thread_id: str) -> str | None:
     """Spec §12 "toolchain trust" / T5, Auth Phase 3a R6: the blocking agent sweep before every
     measurement. Every agent process -- a timed-out fixer's CLI, an app server, a test watcher -- is
@@ -930,14 +951,17 @@ async def metrics_compute_node(state: dict[str, Any], config: RunnableConfig) ->
 
     provider = get_sandbox_provider()
     voided = await _sweep_and_commit(provider, thread_id)
+    before = await git_ops.head_commit(provider, thread_id)
     session_row = await session_store.get_session(thread_id) or {}
-    # Coverage runs before HEAD is recorded: with no coverage contract yet (a run that stopped before
-    # the code stage) its step adds a coverage tool to the project's dependency files, by design
-    # (coverage_run prompt). A second sweep-and-commit takes that write into the measured commit, so
-    # the bound check below does not void on it (run 1bb11bdc: requirements-dev.txt).
+    # Coverage runs before the measured HEAD is recorded: with no coverage contract yet (a run that
+    # stopped before the code stage) its step adds a coverage tool to the project's dependency files,
+    # by design (coverage_run prompt). A second sweep-and-commit takes that write into the measured
+    # commit, so the bound check below does not void on it (run 1bb11bdc: requirements-dev.txt); any
+    # other path the step changed still voids the measurement (_coverage_step_void).
     coverage, rates = await _measure_coverage(provider, thread_id, state, run_id)
-    voided = await _sweep_and_commit(provider, thread_id) or voided
+    second_void = await _sweep_and_commit(provider, thread_id)
     sha = await git_ops.head_commit(provider, thread_id)
+    voided = voided or second_void or await _coverage_step_void(provider, thread_id, before, sha)
     coverage = {**coverage, "commit": sha}
     section, degraded = await _code_health_section(provider, thread_id, state, session_row, sha)
 
@@ -1736,6 +1760,33 @@ def _demo_metrics_compute() -> None:
     _demo_mc_sign_in(_run, e2e, order, compared, pushed, sign_in_answer, branch_at)
     _demo_mc_void(_run, e2e, order, moved_answer, sweep_fails)
     _demo_mc_sandbox_lost_and_git()
+    _demo_coverage_step_void()
+
+
+def _demo_coverage_step_void() -> None:
+    """A coverage step that wrote only dependency files keeps the measurement; any other path, or an unknown
+    start commit, voids it; HEAD unmoved leaves it to the bound check."""
+    import asyncio
+    from unittest.mock import patch
+
+    moved = ["requirements-dev.txt", "apps/web/package.json"]
+
+    async def _moved(_p: Any, _t: str, sha: str) -> list[str]:
+        """Stand-in for git_ops.moved_since from the commit before the coverage step."""
+        assert sha == "sha0", sha
+        return list(moved)
+
+    def run(before: str | None, after: str | None) -> str | None:
+        """_coverage_step_void with moved_since faked."""
+        with patch.object(git_ops, "moved_since", _moved):
+            return asyncio.run(_coverage_step_void(object(), "t1", before, after))
+
+    assert run("sha1", "sha1") is None, "HEAD unmoved: the bound check's"
+    assert run("sha0", "sha1") is None, "dependency files only"
+    moved.append("app/main.py")
+    reason = run("sha0", "sha1")
+    assert reason and "app/main.py" in reason and "requirements-dev.txt" not in reason, reason
+    assert run(None, "sha1") == "the commit before the coverage step is unknown"
 
 
 def _demo_mc_measurement(_run: Any, order: list[str], written: dict[str, str], eval_status: dict[str, str], e2e: dict[str, Any]) -> None:

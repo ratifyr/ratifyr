@@ -14,6 +14,7 @@ Self-check: `cd agent && uv run python -m src.tech_stack_detect`.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import logging
 import posixpath
@@ -39,6 +40,15 @@ _MARKER_NAMES = (
     "package.json", "pyproject.toml", "setup.cfg", "requirements*.txt", "*.csproj", "*.sln", "go.mod", "Cargo.toml",
     "pom.xml", "build.gradle", "build.gradle.kts", "Gemfile", *_LOCKFILES,
 )
+
+
+def is_dependency_file(path: str) -> bool:
+    """Whether `path` is where a project declares its packages: a manifest or lockfile among the marker names
+    (the solution file aside). Pure."""
+    name = posixpath.basename(path)
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in _MARKER_NAMES if pattern != "*.sln")
+
+
 _NODE_FRAMEWORKS = (
     ("next", "Next.js"), ("nuxt", "Nuxt"), ("@remix-run/", "Remix"), ("@nestjs/core", "NestJS"), ("express", "Express"),
     ("fastify", "Fastify"), ("koa", "Koa"), ("react", "React"), ("vue", "Vue"), ("@angular/core", "Angular"),
@@ -262,6 +272,8 @@ async def scan(provider: SandboxProvider, thread_id: str) -> dict[str, Any] | No
 
 
 def _demo() -> None:
+    assert all(map(is_dependency_file, ("requirements-dev.txt", "apps/web/package.json", "apps/api/Api.Tests.csproj", "uv.lock")))
+    assert not any(map(is_dependency_file, ("app/main.py", "tests/test_notes.py", "App.sln", "apps/web/package.json.bak")))
     next_app = build_tech_stack(
         ["package.json", "pnpm-lock.yaml"],
         {"package.json": json.dumps({"dependencies": {"next": "1", "react": "1"}, "devDependencies": {"typescript": "5", "vitest": "1"}})},
