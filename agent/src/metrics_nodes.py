@@ -497,11 +497,11 @@ async def _same_boot(provider: Any, thread_id: str, before: str, after: str) -> 
 
 
 async def _measure_coverage(
-    provider: Any, thread_id: str, state: dict[str, Any], run_id: str, sha: str | None,
+    provider: Any, thread_id: str, state: dict[str, Any], run_id: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Coverage by contract replay on THIS tree, every lap (a fixer's new tests must be able to move
-    criterion 3). Promoted onto repo_scan.coverage, the slot the gates use, stamped with the commit.
-    Returns (coverage, rates)."""
+    criterion 3). Promoted onto repo_scan.coverage, the slot the gates use; the caller stamps the
+    commit. Returns (coverage, rates)."""
     from .gates import test_coverage_gate
 
     try:
@@ -513,7 +513,7 @@ async def _measure_coverage(
         line_rate, branch_rate, gaps, reason = None, None, [], test_coverage_gate.REASON_RUNNER_ERROR
     rates = {"line_rate": line_rate, "branch_rate": branch_rate}
     coverage = {
-        **rates, "commit": sha,
+        **rates,
         # The uncovered files: criterion 3's (and App Health's coverage row's) fixable items.
         "gaps": [{"file": g.file, "line_rate": g.line_rate, "branch_rate": g.branch_rate} for g in gaps],
         **({"reason": reason} if line_rate is None or branch_rate is None else {}),
@@ -930,10 +930,15 @@ async def metrics_compute_node(state: dict[str, Any], config: RunnableConfig) ->
 
     provider = get_sandbox_provider()
     voided = await _sweep_and_commit(provider, thread_id)
-    sha = await git_ops.head_commit(provider, thread_id)
     session_row = await session_store.get_session(thread_id) or {}
-
-    coverage, rates = await _measure_coverage(provider, thread_id, state, run_id, sha)
+    # Coverage runs before HEAD is recorded: with no coverage contract yet (a run that stopped before
+    # the code stage) its step adds a coverage tool to the project's dependency files, by design
+    # (coverage_run prompt). A second sweep-and-commit takes that write into the measured commit, so
+    # the bound check below does not void on it (run 1bb11bdc: requirements-dev.txt).
+    coverage, rates = await _measure_coverage(provider, thread_id, state, run_id)
+    voided = await _sweep_and_commit(provider, thread_id) or voided
+    sha = await git_ops.head_commit(provider, thread_id)
+    coverage = {**coverage, "commit": sha}
     section, degraded = await _code_health_section(provider, thread_id, state, session_row, sha)
 
     e2e = dict(state.get("e2e") or {})
@@ -1737,12 +1742,13 @@ def _demo_mc_measurement(_run: Any, order: list[str], written: dict[str, str], e
     """The measurement handed to report_gate: order, coverage, Code Health (A49), productivity, stamped e2e blocks, README."""
     out = _run({"run_id": "r1", "provider": "claude", "run_baseline_commit": "base", "e2e": e2e,
                 "metrics_report": {"metrics": {"readme": {"owned": True, "problems": ["no License section"]}}}})
-    assert order[:3] == ["sweep", "commit", "cancel"] and order.index("coverage") > 2, order
+    # Coverage between two sweep-and-commits: its dependency-file writes land in the measured commit.
+    assert order[:7] == ["sweep", "commit", "cancel", "coverage", "sweep", "commit", "cancel"], order
     # R9: HEAD recorded before the measurement (sha1); after its last step -- the live scan, the
     # sign-in push and comparison -- a second blocking sweep, then the bound check, then the
     # bookkeeping commit. A bound measurement carries no void, and goes to the gate.
     tail = order[order.index("scan"):]
-    assert tail[-3:] == ["sweep", "bound", "bookkeeping"] and order.count("sweep") == 2, order
+    assert tail[-3:] == ["sweep", "bound", "bookkeeping"] and order.count("sweep") == 3, order
     m = out["report_measurement"]
     assert (m["run_id"], m["lap"], m["sha"]) == ("r1", 0, "sha1"), m
     assert m["coverage"] == {
@@ -1926,7 +1932,7 @@ def _demo_mc_void(_run: Any, e2e: dict[str, Any], order: list[str], moved_answer
     order.clear()
     unswept = _run({"run_id": "r1", "provider": "claude", "e2e": e2e})["report_measurement"]
     assert unswept["voided"].startswith("the agent sweep before the measurement failed: "), unswept.get("voided")
-    assert order.count("sweep") == 2 and order[-3:] == ["sweep", "bound", "bookkeeping"], order
+    assert order.count("sweep") == 3 and order[-3:] == ["sweep", "bound", "bookkeeping"], order
 
 
 def _demo_mc_sandbox_lost_and_git() -> None:
