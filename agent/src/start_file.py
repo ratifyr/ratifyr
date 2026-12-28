@@ -38,10 +38,16 @@ _WIRING_NAMES = frozenset({"PORT", "ASPNETCORE_URLS", "WEB_ORIGIN"})
 _PLACEHOLDER = re.compile(r"\{(?:url:[^}]+|origin:[^}]+|port|out)\}")
 # The only env value a file no person wrote may hold: one URL, origin or port placeholder, a path after a URL at most.
 _WIRING_VALUE = re.compile(r"\{(?:origin:[^}]+|port)\}|\{url:[^}]+\}(?:/[A-Za-z0-9._~/-]*)?")
-# The repository's CI workflow (appscan 5E), rendered from the stack sample's ci.yml. A workflow whose lines hold no
-# WORKFLOW_MARKER (the samples' first line) is a person's, and ratifyr never rewrites it.
+# The repository's CI workflow (appscan 5E), rendered from the stack sample's ci.yml, else from the stacks' code-only
+# workflow (CODE_WORKFLOW). A workflow whose lines hold no WORKFLOW_MARKER (the samples' first line) is a person's, and
+# ratifyr never rewrites it.
 WORKFLOW_PATH = ".github/workflows/ratifyr.yml"
 WORKFLOW_MARKER = "# ratifyr-managed:"
+# For a repository built on no stack sample: codescan and its badges only. How such a repository installs its
+# dependencies is unknown, so its running app is scanned in ratifyr's own run, never by its CI.
+CODE_WORKFLOW = "github/ratifyr-code.yml"
+# The step that launches and scans the running app (the samples' appscan step).
+_APPSCAN_STEP = re.compile(r"^\s*- uses: ratifyr/images/appscan@", re.MULTILINE)
 # A config name the workflow passes from a repository secret of the same name (GitHub's rule for secret names).
 _SECRET_NAME = re.compile(r"(?!GITHUB_)[A-Za-z_][A-Za-z0-9_]*", re.IGNORECASE)
 _ACTION_PIN = re.compile(r"(ratifyr/images/(?:codescan|appscan))@[0-9a-f]{40}")
@@ -446,17 +452,15 @@ def render_workflow(stack_id: str | None, app: dict[str, Any], branch: str, allo
     branch), its scanner actions and images pinned to the ones ratifyr itself runs (_pinned), and each config name
     the app needs at startup passed to the appscan step from the repository secret of that name (_secret_names; a
     missing secret stops the launch naming it), every other such name that takes no placeholder named in a comment
-    above the step for a person to add by hand. None without a sample, or for one with no appscan step. Pure but for reading the
-    sample."""
-    if not stack_id or not re.fullmatch(r"[a-z0-9-]+", stack_id):
-        return None
-    try:
-        lines = template_loader.load_template(f"samples/{stack_id}/ci.yml").splitlines(keepends=True)
-    except OSError:
-        return None
-    at = next((i for i, line in enumerate(lines) if re.match(r"\s*- uses: ratifyr/images/appscan@", line)), None)
-    if at is None:
-        return None
+    above the step for a person to add by hand. Without a sample that has an appscan step, the code-only workflow
+    (CODE_WORKFLOW), pinned the same way; None when the templates hold neither. Pure but for reading the templates."""
+    lines = _sample_workflow(stack_id)
+    at = next((i for i, line in enumerate(lines or []) if _APPSCAN_STEP.match(line)), None)
+    if stack_id is None or lines is None or at is None:
+        try:
+            return _pinned(template_loader.load_template(CODE_WORKFLOW), branch)
+        except OSError:
+            return None
     names, left = _secret_names(app, stack_id, allowed)
     if names:
         _with_secrets(lines, at, names)
@@ -465,6 +469,23 @@ def render_workflow(stack_id: str | None, app: dict[str, Any], branch: str, allo
         lines.insert(at, f"{indent}# Not passed from repository secrets (no person set them in ratifyr): "
                          f"{', '.join(json.dumps(n) for n in left)}. Add each to this step's env by hand.\n")
     return _pinned("".join(lines), branch)
+
+
+def _sample_workflow(stack_id: str | None) -> list[str] | None:
+    """samples/<stack>/ci.yml's lines, or None for no stack, a malformed id or a stack without one. Pure but for reading
+    the sample."""
+    if not stack_id or not re.fullmatch(r"[a-z0-9-]+", stack_id):
+        return None
+    try:
+        return template_loader.load_template(f"samples/{stack_id}/ci.yml").splitlines(keepends=True)
+    except OSError:
+        return None
+
+
+def launches_app(workflow: str | None) -> bool:
+    """Whether a workflow launches and scans the running app (it has an appscan step), so the app's badges are
+    its to write. Pure."""
+    return bool(workflow and _APPSCAN_STEP.search(workflow))
 
 
 def _secret_names(app: dict[str, Any], stack_id: str, allowed: set[str]) -> tuple[list[str], list[str]]:
@@ -809,7 +830,26 @@ def _demo_workflow() -> None:
     step = next(st for st in steps if str(st.get("uses", "")).startswith("ratifyr/images/appscan@"))
     assert step["env"] == {"Db__Conn": "${{ secrets.Db__Conn }}"} and step["id"] == "app", step
     assert not any("echo injected" in str(st.get("run", "")) for st in steps), "no step injected"
-    assert render_workflow(None, app, "main", set()) is None and render_workflow("no-such-stack", app, "main", set()) is None
+    _demo_code_workflow(app, text)
+
+
+def _demo_code_workflow(app: dict[str, Any], sampled: str) -> None:
+    """render_workflow without a sample: the stacks' code-only workflow, pinned the same way and passing no secret;
+    nothing when the templates lack it too. launches_app tells it from the sample's (`sampled`)."""
+    from unittest.mock import patch
+
+    assert launches_app(sampled) and not launches_app(None) and not launches_app("name: ci\non: push\n")
+    with patch(f"{__name__}._images_commit", lambda: "c" * 40):
+        code = render_workflow(None, app, "trunk", {"Db__Conn"})
+    assert code is not None and managed(code) and not launches_app(code) and "secrets." not in code, code
+    assert "branches: [\"trunk\"]" in code and f"ratifyr/images/codescan@{'c' * 40}" in code, "branch and pins"
+    assert f"CODESCAN_IMAGE: {scan_box.DEFAULT_SCAN_IMAGE}" in code and "APPSCAN_IMAGE" not in code
+    assert render_workflow("no-such-stack", app, "main", set()) == render_workflow(None, app, "main", set())
+
+    def _missing(rel: str) -> str:
+        raise OSError(rel)
+    with patch.object(template_loader, "load_template", _missing):
+        assert render_workflow(None, app, "main", set()) is None, "no template, no workflow"
 
 
 def _demo_platform_config() -> None:

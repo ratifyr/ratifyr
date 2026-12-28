@@ -1329,7 +1329,9 @@ async def _finalize_readme(
             session_row = {}
         owner, repo = (str(session_row.get(k) or "") for k in ("owner", "repo"))
         if text and owner and repo:
-            text = _with_badge_line(text, code_health.badge_line(owner, repo))
+            # The app's badges only when the CI start_file_finish wrote (or a person's) scans the running app.
+            workflow = await repo_files.read_repo_file(provider, thread_id, start_file.WORKFLOW_PATH)
+            text = _with_badge_line(text, code_health.badge_line(owner, repo, app=start_file.launches_app(workflow)))
         # Stamp the ownership marker (idempotent) so later tickets know this README is ours.
         if text and _README_MARKER not in text:
             text = text.rstrip("\n") + f"\n\n{_README_MARKER}\n"

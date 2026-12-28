@@ -584,13 +584,14 @@ def badge_files(section: Mapping[str, Any], folder: str) -> dict[str, str]:
         return {f"{folder}/{p.name}": p.read_text(encoding="utf-8") for p in sorted(Path(tmp).iterdir())}
 
 
-def badge_line(owner: str, repo: str) -> str:
+def badge_line(owner: str, repo: str, *, app: bool = True) -> str:
     """The README's badge images: the ones the repository's CI writes on main (CI_BADGE_FOLDER), so the README
     shows the default branch's current numbers after a merge; a first pull request shows none until CI has run
     on main. Absolute github.com/<owner>/<repo>/raw/ URLs, which GitHub renders in a private repository too
-    (shields.io cannot read one, and a root-relative path does not render). codescan's six, then appscan's."""
+    (shields.io cannot read one, and a root-relative path does not render). codescan's six, then appscan's when
+    the CI scans the running app (`app`, start_file.launches_app): a code-only workflow writes no app badge."""
     base = f"https://github.com/{owner}/{repo}/raw/{BADGES_BRANCH}/{CI_BADGE_FOLDER}"
-    return " ".join(f"![{label}]({base}/{name}.svg)" for name, label in (*BADGES, *APP_BADGES))
+    return " ".join(f"![{label}]({base}/{name}.svg)" for name, label in (*BADGES, *(APP_BADGES if app else ())))
 
 
 def _demo_badges() -> None:
@@ -613,6 +614,8 @@ def _demo_badges() -> None:
     assert line.count("![") == len(BADGES) + len(APP_BADGES) == 12, line
     assert line.startswith("![codescan](https://github.com/o/r/raw/badges/badges/codescan.svg)"), line
     assert line.endswith("![route security](https://github.com/o/r/raw/badges/badges/routes.svg)"), line
+    code_only = badge_line("o", "r", app=False)
+    assert code_only.count("![") == len(BADGES) and line.startswith(code_only + " "), "code-only CI: codescan's six"
     print("code_health badges self-check: all assertions passed")
 
 
