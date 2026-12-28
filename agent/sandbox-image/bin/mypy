@@ -1,0 +1,19 @@
+#!/bin/sh
+# mypy -- the image's mypy (installed on /usr/bin/python3), checking against the repository's own interpreter
+# when it has one. A Python project's packages live only in its virtualenv (the image's python3 has no pip), and
+# mypy on the image's interpreter reads every import of them as Any: under a strict config, "Class cannot subclass
+# "BaseModel" (has type "Any")" errors no code change can clear (FastAPI run 1b639764, whose build check ran a
+# bare `mypy .`). Activating the venv is not enough: mypy never reads VIRTUAL_ENV, only --python-executable.
+#
+# The interpreter: the active virtualenv's, else the working folder's .venv (start_file.FOLDER_VENV's folder).
+# An explicit --python-executable or --no-site-packages is the caller's and is left as it is.
+# ponytail: a python_executable set in the repo's mypy config is overridden too; read the config if that matters.
+case " $* " in
+  *" --python-executable"* | *" --no-site-packages "*) exec /usr/bin/python3 -m mypy "$@" ;;
+esac
+for py in "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python3}" .venv/bin/python3; do
+  if [ -n "$py" ] && [ -x "$py" ]; then
+    exec /usr/bin/python3 -m mypy --python-executable "$py" "$@"
+  fi
+done
+exec /usr/bin/python3 -m mypy "$@"

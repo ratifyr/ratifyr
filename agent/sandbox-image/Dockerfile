@@ -1157,6 +1157,8 @@ RUN chown -R root:root /opt/aidw/playwright \
 # ── Auth Phase 3a: the agent launcher, the tree writer, and the layout they rely on ─────────────
 #   - /opt/aidw/bin/run-as-agent: the only sudoers entry (sudoers.d/aidw); see the script's header.
 #   - /opt/aidw/bin/tree-write: the platform's race-free write into the agent-shared tree (R5).
+#   - /usr/local/bin/mypy: the image's mypy run against the repository's .venv interpreter when it has one
+#     (bin/mypy says why), over the console script the toolchain install above wrote.
 #   - /usr/local/bin/aidw-config: the agent's own tool (on every PATH, run as its caller) to declare
 #     the config settings its code reads and to export the confirmed ordinary values (spec 2026-10-21).
 #   - /etc/gitconfig safe.directory: the tree and its separate git dir are vscode's, and the agent's
@@ -1166,11 +1168,11 @@ RUN chown -R root:root /opt/aidw/playwright \
 # All of it root-owned and read-only to both users; the explicit modes matter because a build
 # context from Windows hands every file over as 0755.
 COPY bin/run-as-agent bin/tree-write /opt/aidw/bin/
-COPY bin/aidw-config /usr/local/bin/aidw-config
+COPY bin/aidw-config bin/mypy /usr/local/bin/
 COPY sudoers.d/aidw /etc/sudoers.d/aidw
 RUN set -eux; \
-    chown root:root /opt/aidw/bin /opt/aidw/bin/run-as-agent /opt/aidw/bin/tree-write /usr/local/bin/aidw-config /etc/sudoers.d/aidw; \
-    chmod 0755 /opt/aidw/bin /opt/aidw/bin/run-as-agent /opt/aidw/bin/tree-write /usr/local/bin/aidw-config; \
+    chown root:root /opt/aidw/bin /opt/aidw/bin/run-as-agent /opt/aidw/bin/tree-write /usr/local/bin/aidw-config /usr/local/bin/mypy /etc/sudoers.d/aidw; \
+    chmod 0755 /opt/aidw/bin /opt/aidw/bin/run-as-agent /opt/aidw/bin/tree-write /usr/local/bin/aidw-config /usr/local/bin/mypy; \
     chmod 0440 /etc/sudoers.d/aidw; \
     visudo -c; \
     git config --system --add safe.directory /workspace/repo; \

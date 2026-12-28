@@ -12,6 +12,9 @@ while every one of its tests fails. Judge only what the compiler/type-checker sa
 Concretely, per stack: .NET -> `dotnet build` (never `dotnet test`); TypeScript/Angular ->
 the project's type-check/build (e.g. `tsc --noEmit`, `ng build`) -- never `vitest`, `jest`, or
 `ng test`; Python -> an import/compile check such as `python -m compileall`, never `pytest`.
+A Python project's packages live in its `.venv` (the image's `mypy` checks against that interpreter by
+itself); never run the build from a virtualenv you create outside the repository, such as one in /tmp --
+the pipeline replays your commands later, in a container where it is gone.
 If a test command is the ONLY thing a stack offers, prefer a type-check or a no-op build over
 running it, and if you genuinely cannot separate the two, say so in `summary` and judge solely on
 compilation/type errors, ignoring assertion failures.
