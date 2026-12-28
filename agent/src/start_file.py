@@ -252,21 +252,36 @@ def production_gap(app: dict[str, Any], candidates: list[dict[str, Any]], stack_
         return ""
     apps = _by_app(candidates)
     drafts = {key: _drafted_process(c) for key, c in apps.items()}
-    # An app is started by a process in its folder that is exactly its draft, or by the stack sample's own process.
-    started = {key for key, want in drafts.items() for n, p in app["processes"].items()
-               if posixpath.normpath(p["cwd"]) == key[0] and (proven.get(n) == p or not _process_gap(p, want))}
+    started = _started(app, drafts, proven)
     for name, process in app["processes"].items():
         if proven.get(name) == process:
             continue
-        cwd = posixpath.normpath(process["cwd"])
-        here = [key for key in drafts if key[0] == cwd]
-        if not here:
-            return f"process {name} runs in {cwd}, where app discovery found no app: set its cwd to the app's folder"
-        gaps = {key: _process_gap(process, drafts[key]) for key in here}
-        if "" not in gaps.values():
-            # Of two apps in one folder, the one no other process starts yet.
-            return f"process {name} must {gaps[next((k for k in here if k not in started), here[0])]}"
+        gap = _draft_gap(process, drafts, started)
+        if gap is None:
+            return f"process {name} runs in {posixpath.normpath(process['cwd'])}, where app discovery found no app: " \
+                "set its cwd to the app's folder"
+        if gap:
+            return f"process {name} must {gap}"
     return _coverage_gap(app, apps, started)
+
+
+def _started(app: dict[str, Any], drafts: dict[tuple[str, str], dict[str, Any]],
+             proven: dict[str, Any]) -> set[tuple[str, str]]:
+    """The apps (_by_app keys) some process starts: one in the app's folder that is exactly its draft, or the stack
+    sample's own process there. Pure."""
+    return {key for key, want in drafts.items() for n, p in app["processes"].items()
+            if posixpath.normpath(p["cwd"]) == key[0] and (proven.get(n) == p or not _process_gap(p, want))}
+
+
+def _draft_gap(process: dict[str, Any], drafts: dict[tuple[str, str], dict[str, Any]],
+               started: set[tuple[str, str]]) -> str | None:
+    """How a process differs from the draft of an app in its folder (_process_gap): "" when it is one exactly, None
+    when app discovery found no app there; of two apps in one folder, the one no other process starts yet. Pure."""
+    here = [key for key in drafts if key[0] == posixpath.normpath(process["cwd"])]
+    gaps = {key: _process_gap(process, drafts[key]) for key in here}
+    if not here or "" in gaps.values():
+        return "" if here else None
+    return gaps[next((key for key in here if key not in started), here[0])]
 
 
 def _coverage_gap(app: dict[str, Any], apps: dict[tuple[str, str], dict[str, Any]], started: set[tuple[str, str]]) -> str:
