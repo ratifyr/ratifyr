@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import re
+import shlex
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -197,8 +199,22 @@ def _package_json_signals(text: str) -> dict[str, Any] | None:
 _PY_WEB_RE = re.compile(r"fastapi|flask|django|uvicorn|gunicorn", re.IGNORECASE)
 
 
-def _add_python_entry(text: str, add: Any, path: str, name: str) -> None:
-    """classify_candidates: a FastAPI or Flask entry module (main.py, app.py, asgi.py, wsgi.py)."""
+def _python_module(path: str, packages: frozenset[str]) -> tuple[str, str]:
+    """(the folder a Python entry file is imported from, its dotted module name): up past every enclosing package
+    (`packages`: folders holding an __init__.py), so app/main.py in package `app` is `app.main`, run from the
+    repository root. Run from app/ as `main`, its own `from app.x import y` fails (run 4c08874d). Pure."""
+    parts = [posixpath.basename(path).removesuffix(".py")]
+    folder = posixpath.dirname(path) or "."
+    while folder != "." and folder in packages:
+        parts.insert(0, posixpath.basename(folder))
+        folder = posixpath.dirname(folder) or "."
+    return folder, ".".join(parts)
+
+
+def _add_python_entry(text: str, add: Any, path: str, name: str, packages: frozenset[str] = frozenset()) -> None:
+    """classify_candidates: a FastAPI or Flask entry module (main.py, app.py, asgi.py, wsgi.py), imported from the
+    folder above its packages (_python_module)."""
+    folder, module = _python_module(path, packages)
     # Extended 2026-09-23 (income-investor run f0fef8ba): the FastAPI half of the old
     # "no deterministic start_command" gap WAS determinable from the marker alone -- the
     # instance variable name is right there in the same assignment. Left with no
@@ -210,8 +226,8 @@ def _add_python_entry(text: str, add: Any, path: str, name: str) -> None:
     fastapi_match = re.search(r"(\w+)\s*=\s*FastAPI\(", text)
     if fastapi_match:
         app_var = fastapi_match.group(1)
-        module = name.removesuffix(".py")
         add(path, {
+            "path": folder,
             "likely_class": "api",
             "runtime": "python",
             "marker": f"{name} instantiates FastAPI() as `{app_var}`",
@@ -227,8 +243,7 @@ def _add_python_entry(text: str, add: Any, path: str, name: str) -> None:
             "app_target": f"{module}:{app_var}",
         })
     elif re.search(r"Flask\(", text):
-        module = name.removesuffix(".py")
-        signals: dict[str, Any] = {"likely_class": "api", "runtime": "python", "marker": f"{name} instantiates Flask()", "framework": "flask"}
+        signals: dict[str, Any] = {"path": folder, "likely_class": "api", "runtime": "python", "marker": f"{name} instantiates Flask()", "framework": "flask"}
         # An app factory is checked first: its `app = Flask(__name__)` is indented inside
         # create_app, and would otherwise be read as a module-level variable.
         flask_var = re.search(r"^(\w+)\s*=\s*Flask\(", text, re.MULTILINE)
@@ -302,11 +317,12 @@ def _marker_signals(name: str, text: str) -> dict[str, Any] | None:
     return None
 
 
-def classify_candidates(files: dict[str, str]) -> list[dict[str, Any]]:
+def classify_candidates(files: dict[str, str], packages: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
     """Candidate marker files (path -> truncated content) -> candidate app records.
 
     Pure and deliberately conservative: it reports what a marker proves, nothing more. This is now
     the ONLY source of app records anywhere in the pipeline -- no LLM classification exists.
+    `packages`: the folders holding an __init__.py (_python_module).
     """
     candidates: list[dict[str, Any]] = []
 
@@ -317,7 +333,7 @@ def classify_candidates(files: dict[str, str]) -> list[dict[str, Any]]:
     for path, text in sorted(files.items()):
         name = path.rsplit("/", 1)[-1]
         if name in ("main.py", "app.py", "asgi.py", "wsgi.py"):
-            _add_python_entry(text, add, path, name)
+            _add_python_entry(text, add, path, name, packages)
             continue
         signals = _csproj_candidate(path, text) if name.endswith(".csproj") else _marker_signals(name, text)
         if signals:
@@ -392,6 +408,23 @@ def catalog_stack_id(markdown: str) -> str | None:
 # --------------------------------------------------------------------------------------------
 
 
+async def _python_packages(provider: SandboxProvider, thread_id: str, paths: list[str]) -> frozenset[str]:
+    """The folders above each Python entry file (classify_candidates' main.py, app.py, asgi.py, wsgi.py) that hold an
+    __init__.py: its packages (_python_module). One test per folder, as agent:verify like the scan itself."""
+    folders: set[str] = set()
+    for path in paths:
+        if posixpath.basename(path) in ("main.py", "app.py", "asgi.py", "wsgi.py"):
+            folder = posixpath.dirname(path)
+            while folder:
+                folders.add(folder)
+                folder = posixpath.dirname(folder)
+    if not folders:
+        return frozenset()
+    tests = "; ".join(f"[ -f {shlex.quote(f + '/__init__.py')} ] && echo {shlex.quote(f)}" for f in sorted(folders))
+    result = await provider.exec_in_sandbox(thread_id, f"{tests}; true", runs_as="agent:verify")
+    return frozenset(line.strip() for line in (result.stdout or "").splitlines() if line.strip() in folders)
+
+
 async def collect_evidence(provider: SandboxProvider, thread_id: str) -> dict[str, Any]:
     """Bounded scan -> {"candidates": [...], "evidence": "...", "fingerprint": "..."}.
 
@@ -414,7 +447,7 @@ async def collect_evidence(provider: SandboxProvider, thread_id: str) -> dict[st
 
     sections = [f"--- {path} ---\n{text}" for path, text in sorted(files.items())]
     return {
-        "candidates": classify_candidates(files),
+        "candidates": classify_candidates(files, await _python_packages(provider, thread_id, list(files))),
         "evidence": "\n\n".join(sections)[: config.APP_DISCOVERY_MAX_EVIDENCE_CHARS],
         "fingerprint": fingerprint(files),
         "scanned_file_count": len(files),
@@ -595,6 +628,14 @@ def _demo_plain_requirements_txt_fastapi(web, api, _web, nextjs):
     assert fastapi_other_var["start_command"] == "python3 -m uvicorn app:application --host 0.0.0.0 --port $PORT", fastapi_other_var
 
     assert fastapi_app["framework"] == "fastapi" and fastapi_app["app_target"] == "main:app", fastapi_app
+    # Inside a package (run 4c08874d: app/__init__.py, app/main.py importing app.telemetry): run from the folder
+    # above the package chain as a dotted module, as `uvicorn app.main:app` from the repository root.
+    packaged = classify_candidates({"app/main.py": "app = FastAPI()\n"}, frozenset({"app"}))[0]
+    assert (packaged["path"], packaged["app_target"]) == (".", "app.main:app"), packaged
+    assert packaged["start_command"] == "python3 -m uvicorn app.main:app --host 0.0.0.0 --port $PORT", packaged
+    nested = classify_candidates({"src/svc/api/app.py": "app = Flask(__name__)\n"}, frozenset({"src/svc", "src/svc/api"}))[0]
+    assert (nested["path"], nested["app_target"]) == ("src", "svc.api.app:app"), nested
+    assert _python_module("apps/api/main.py", frozenset({"apps"})) == ("apps/api", "main"), "only an unbroken chain counts"
 
     _demo_flask_and_frameworks(web, api, _web)
 
