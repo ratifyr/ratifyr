@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shlex
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -275,6 +276,10 @@ def not_evaluated(reason: str) -> dict[str, Any]:
     return {"status": "not_evaluated", "reason": reason}
 
 
+# `pytest` as a word of its own (`.venv/bin/pytest`, `-m pytest`), never inside `pytest-cov` or `pytest.ini`.
+_PYTEST_WORD = re.compile(r"(?<![\w.-])pytest(?![\w.-])", re.IGNORECASE)
+
+
 def result_command(root: str, command: str, config_set: Iterable[str] = ()) -> tuple[str, str, str] | None:
     """Turn a coverage-commands entry into one that also emits a parseable RESULT file.
 
@@ -314,9 +319,15 @@ def result_command(root: str, command: str, config_set: Iterable[str] = ()) -> t
         # --junitxml is pytest's own built-in flag (no plugin dependency, unlike pytest-json-report
         # which may not be preinstalled in the sandbox image) -- emits the same JUnit XML format
         # go test/gotestsum and JVM's surefire/gradle also use, so one parser covers all of them.
+        # The declared invocation up to its last `pytest` word is kept (`.venv/bin/python -m pytest`,
+        # `uv run pytest`): it names the interpreter the repo installed pytest into. A bare `pytest` is
+        # often not on PATH -- run 4c08874d's deps lived in the repo's .venv, so every attempt left no
+        # result file and criterion 6a read "not measured".
+        ends = [match.end() for match in _PYTEST_WORD.finditer(command)]
+        invocation = command[:ends[-1]] if ends else "pytest"
         artifact = f"{root.rstrip('/')}/ac-eval-junit.xml" if root not in ("", ".", "./") else "ac-eval-junit.xml"
         return (
-            f"{prefix}pytest --junitxml=ac-eval-junit.xml || true",
+            f"{prefix}{invocation} --junitxml=ac-eval-junit.xml || true",
             artifact,
             "junit",
         )
@@ -733,6 +744,12 @@ def _demo() -> None:
     assert pytest_cmd is not None and pytest_cmd[2] == "junit"
     assert pytest_cmd[1] == "services/api/ac-eval-junit.xml", pytest_cmd
     assert pytest_cmd[0].startswith("cd services/api && pytest --junitxml="), pytest_cmd[0]
+    # The declared interpreter survives; its own arguments (coverage) do not (run 4c08874d).
+    venv_cmd = result_command("", ".venv/bin/python -m pytest --cov=app --cov-report=xml:coverage.xml")
+    assert venv_cmd[0] == ".venv/bin/python -m pytest --junitxml=ac-eval-junit.xml || true", venv_cmd[0]
+    uv_cmd = result_command("api", "pip install pytest-cov && uv run pytest -q -c pytest.ini")
+    assert uv_cmd[0] == "cd api && pip install pytest-cov && uv run pytest --junitxml=ac-eval-junit.xml || true", uv_cmd[0]
+    assert result_command("", "pytest-watch")[0] == "pytest --junitxml=ac-eval-junit.xml || true"
     # An unrecognised runner yields None -- NOT an invented command.
     assert result_command("svc", "bazel test //...") is None
     assert result_command("svc", "make check") is None
