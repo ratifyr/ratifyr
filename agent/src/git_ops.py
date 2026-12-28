@@ -1192,12 +1192,13 @@ async def moved_since(provider: SandboxProvider, thread_id: str, sha: str) -> li
     measurement, and no verdict reads it back: spec §6.1's trust rule). Empty: the tree holds exactly
     the measured commit's work. Platform git with replace
     objects off (R154); --ignore-submodules=all, so platform git never opens a nested repo the agent
-    owns (safe.directory refuses it; R8 judges gitlinks when they are committed). Raises
+    owns (safe.directory refuses it; R8 judges gitlinks when they are committed); --no-renames, so a move
+    names both paths and a caller that allows some names never sees only the new one. Raises
     RuntimeError when git fails: a tree that can't be compared is never "unchanged"."""
     work = _WORK_PATHSPEC
     result = await provider.exec_in_sandbox(
         thread_id,
-        f"GIT_NO_REPLACE_OBJECTS=1 git diff --name-only --ignore-submodules=all {shlex.quote(sha)} -- {work} && "
+        f"GIT_NO_REPLACE_OBJECTS=1 git diff --name-only --no-renames --ignore-submodules=all {shlex.quote(sha)} -- {work} && "
         f"git ls-files --others --exclude-standard -- {work}",
         runs_as="platform",
     )
@@ -1746,6 +1747,9 @@ async def _demo_set_aside() -> None:
         await sh_(f"git add -A apps && {commit} -m late")
         assert await moved_since(provider, "t", head) == ["apps/web/a.ts", "apps/web/late.ts"], "committed since counts too"
         assert await moved_since(provider, "t", await head_commit(provider, "t") or "") == []
+        moved_from = await head_commit(provider, "t") or ""
+        await sh_(f"git mv apps/web/late.ts apps/web/requirements-x.txt && {commit} -m move")
+        assert await moved_since(provider, "t", moved_from) == ["apps/web/late.ts", "apps/web/requirements-x.txt"], "a move names both paths"
         try:
             await moved_since(provider, "t", "0" * 40)
         except RuntimeError:
