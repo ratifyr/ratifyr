@@ -7438,7 +7438,7 @@ def _demo_start_file_plan(drafted: dict[str, Any]) -> None:
     assert api["build"].startswith(f"env {switches} sh -c ") and api["build"].endswith(" > agent-work/e2e-prod-1.log 2>&1")
     assert web["start"].index("export NODE_ENV=production") > web["start"].index("export API_BASE_URL="), "set last"
     inner = shlex.split(api["build"])[len(switches.split()) + 3]
-    assert inner.startswith(f"rm -rf {PROD_OUT_ROOT}/api && (cd apps/api && export WEB_ORIGIN=http://localhost:3100"), inner
+    assert inner.startswith(f"rm -rf {PROD_OUT_ROOT}/api && (cd apps/api && {start_file.FOLDER_VENV} && export WEB_ORIGIN=http://localhost:3100"), inner
     assert inner.index("ASPNETCORE_URLS=http://127.0.0.1:3101") < inner.index("ASPNETCORE_ENVIRONMENT=Production") < inner.index("dotnet publish"), inner
     assert api["start"].endswith(f"&& cd {PROD_OUT_ROOT}/api && dotnet Api.dll") and "export DOTNET_ENVIRONMENT=Production" in api["start"]
     procs = drafted["processes"]
@@ -7561,7 +7561,7 @@ def _demo_start_file_dev_boot(drafted: dict[str, Any]) -> None:
     assert [(log, name) for _c, log, name in box.booted] == [("agent-work/e2e-service-1.log", "e2e-service-1"),
                                                              (workflow_config.E2E_APP_LOG_PATH, "e2e-app")], box.booted
     switches = " && ".join(f"export {pair}" for pair in _DEBUG_BOOT_ENV.split())
-    assert box.booted[0][0] == ("cd apps/api && export WEB_ORIGIN=http://localhost:3100 && export ASPNETCORE_URLS=http://127.0.0.1:3101 "
+    assert box.booted[0][0] == (f"cd apps/api && {start_file.FOLDER_VENV} && export WEB_ORIGIN=http://localhost:3100 && export ASPNETCORE_URLS=http://127.0.0.1:3101 "
                                 f"&& {switches} && dotnet run"), box.booted[0][0]
     assert box.written == ["ai-dev-workflow: start file (drafted)"], "a draft is written once everything answered"
     own = _DemoFileBoot(set())

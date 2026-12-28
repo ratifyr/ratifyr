@@ -329,10 +329,19 @@ def _exports(step: appscan_launch.Step, switches: str) -> str:
     return " && ".join(f"export {pair}" for pair in pairs)
 
 
+# The process folder's own virtualenv, when it has one, is the interpreter its packages live in: the sandbox image's
+# python3 has no pip, so a Python app's packages are only ever in a venv, and `python3 -m uvicorn` on the image's
+# interpreter dies "No module named uvicorn" (run 4c08874d). Activated the way `source .venv/bin/activate` does
+# (VIRTUAL_ENV, PATH first); a folder without one is left as it is, so the start file itself never names a venv.
+# ponytail: the process folder's .venv only; a venv elsewhere (a monorepo root) stays unactivated.
+FOLDER_VENV = '{ [ ! -x .venv/bin/python3 ] || export VIRTUAL_ENV="$PWD/.venv" PATH="$PWD/.venv/bin:$PATH"; }'
+
+
 def _chain(step: appscan_launch.Step, switches: str, command: str) -> str:
-    """`cd <cwd> && <exports> && <command>`: a failed cd stops it before the command runs anywhere else."""
+    """`cd <cwd> && <folder venv> && <exports> && <command>`: a failed cd stops it before the command runs anywhere
+    else."""
     exports = _exports(step, switches)
-    return " && ".join(part for part in (f"cd {shlex.quote(step['cwd'])}", exports, command) if part)
+    return " && ".join(part for part in (f"cd {shlex.quote(step['cwd'])}", FOLDER_VENV, exports, command) if part)
 
 
 def build_command(step: appscan_launch.Step, switches: str) -> str | None:
@@ -554,10 +563,10 @@ def _demo_commands() -> None:
     assert api_step["env"]["WEB_ORIGIN"] == "http://localhost:5102", "{origin:} is the browser's localhost"
     sneaky = appscan_launch.Step(**{**api_step, "env": {"ASPNETCORE_ENVIRONMENT": "Development", "X": "a;b c"}})
     boot = boot_command(sneaky, "ASPNETCORE_ENVIRONMENT=Production")
-    assert boot == ("cd apps/api && export ASPNETCORE_ENVIRONMENT=Development && export X='a;b c' && "
+    assert boot == (f"cd apps/api && {FOLDER_VENV} && export ASPNETCORE_ENVIRONMENT=Development && export X='a;b c' && "
                     "export ASPNETCORE_ENVIRONMENT=Production && cd /o/api && dotnet Api.dll"), boot
     assert shlex.split(boot).count("X=a;b c") == 1, "a value holding ; stays one argument"
-    assert build_command(api_step, "") == "cd apps/api && export WEB_ORIGIN=http://localhost:5102 && export " \
+    assert build_command(api_step, "") == f"cd apps/api && {FOLDER_VENV} && export WEB_ORIGIN=http://localhost:5102 && export " \
         "ASPNETCORE_URLS=http://127.0.0.1:5101 && dotnet publish Api.csproj -c Release -o /o/api"
     assert build_command(steps(lone, "prod", {"api": 1}, "/o")[0], "") is None, "no build"
     dev = steps(app, "dev", {"api": 5101, "web": 5102}, "/o")
