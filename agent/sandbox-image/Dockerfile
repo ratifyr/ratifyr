@@ -38,7 +38,7 @@ FROM scratch AS repo
 # ratifyr/images' codescan/src/codescan at the commit agent/uv.lock pins for the ratifyr-codescan package, so
 # the hooks run the code the agent runs (pipeline_layout's self-check holds the two commits equal). A commit id names its content; the build fetches it from GitHub.
 FROM scratch AS codescan-src
-ADD https://github.com/ratifyr/images.git#f5d067c1565df36ade8ff7cab8d71f8f6f8ff849:codescan/src/codescan /
+ADD https://github.com/ratifyr/images.git#5def1e96860df7347ca38a48060c9014da472694:codescan/src/codescan /
 
 # ── final stage ────────────────────────────────────────────────────────────────────────────────
 # Named so the image.env stage at the very end can build on it (see there).
