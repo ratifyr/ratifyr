@@ -259,15 +259,15 @@ def _add_python_entry(text: str, add: Any, path: str, name: str, packages: froze
 
 
 def _attach_ports(candidates: list[dict[str, Any]], files: dict[str, str]) -> None:
-    """classify_candidates: ports are corroborating evidence, attached to the app owning the directory."""
-    # Ports are corroborating evidence, attached to whatever app owns the directory.
+    """classify_candidates: ports are corroborating evidence, attached to the app owning the directory: its folder,
+    or its entry file's folder when it runs from the folder above (a Python package, _python_module)."""
     for path, text in sorted(files.items()):
         port = _extract_port(path, text)
         if port is None:
             continue
         owner = _app_dir(path)
         for candidate in candidates:
-            if candidate["path"] == owner and candidate.get("port") is None:
+            if owner in (candidate["path"], _app_dir(candidate["source"])) and candidate.get("port") is None:
                 candidate["port"] = port
 
 
@@ -648,6 +648,9 @@ def _demo_plain_requirements_txt_fastapi(web, api, _web, nextjs):
     assert [(c["path"], c["app_target"]) for c in twins] == [(".", "svc_a.main:app"), (".", "svc_b.main:app")], twins
     assert [(a["path"], a["name"]) for a in candidates_to_apps(twins)] == [(".", "app"), (".", "svc_b.main")]
     assert len(candidates_to_apps([*twins, {**twins[0], "marker": "corroborating"}])) == 2, "a repeat target is one app"
+    exposed = classify_candidates({"svc_a/main.py": "app = FastAPI()\n", "svc_a/Dockerfile": "EXPOSE 8001\n",
+                                   "svc_b/main.py": "app = FastAPI()\n"}, frozenset({"svc_a", "svc_b"}))
+    assert [c.get("port") for c in exposed if c["framework"] == "fastapi"] == [8001, None], "the package folder's port"
 
     _demo_flask_and_frameworks(web, api, _web)
 
