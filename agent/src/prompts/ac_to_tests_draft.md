@@ -330,9 +330,11 @@ by a Python check: they prove nothing about the criterion, and a file of them co
 near-duplicate bodies. Write the real arrange-act-assert calling the API the plan promises; the
 compile or module-resolution failure it causes IS the RED signal this stage exists to produce.
 That is the ONLY compile failure your test code may cause. The repo's own build settings apply to
-test projects too -- warnings treated as errors, enabled code analyzers, strict type-checking (read
-`Directory.Build.props`, `.editorconfig`, `tsconfig.json` and similar before writing) -- and once
-the missing application symbols exist, any diagnostic those settings make an error fails the build.
+test projects too -- warnings treated as errors, enabled code analyzers, linters, strict type-checking
+(read `Directory.Build.props`, `.editorconfig`, `tsconfig.json`, linter and type-checker configs such
+as `ruff.toml`, `mypy.ini` or an ESLint config, and similar before writing) -- and to every test file
+you edit, the existing ones included: a file you touch is approved with the rest. Once the missing
+application symbols exist, any diagnostic those settings make an error fails the build.
 Approved tests are frozen, so that failure comes back to this stage as a redraft. Write test code
 that is free of every diagnostic those settings make an error, apart from the symbols the
 application does not have yet.
