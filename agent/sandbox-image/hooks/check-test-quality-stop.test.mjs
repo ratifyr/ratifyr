@@ -1,7 +1,7 @@
 // check-test-quality-stop.mjs's re-nudge (ruling R3): the real hook, the mirrored
 // test_quality_checks.py beside it, one session through the first Stop and three active ones.
 // Needs bash, git and python3 (skipped elsewhere); run it in the sandbox image:
-//   docker run --rm -v "$PWD/agent/sandbox-image/hooks:/h:ro" --entrypoint node <image> --test /h/check-test-quality-stop.test.mjs
+//   bash agent/sandbox-image/test/hooks.test.sh <image>   (every hook test, beside the image's hooks, as CI runs them)
 //
 // Run: `node --test agent/sandbox-image/hooks/check-test-quality-stop.test.mjs`
 import { test } from "node:test";

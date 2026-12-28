@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The sandbox image's L0 + L1 selftests (design §U), against a built image: fake IdP, Playwright
-# wrapper, the agent-user boundary in every run-as-agent mode, the turn watchdog's scope, and the
-# bootstrap runtime-selection fixtures. release.yml runs it on every release candidate;
+# wrapper, the agent-user boundary in every run-as-agent mode, the turn watchdog's scope, the
+# bootstrap runtime-selection fixtures and the hooks' node tests. release.yml runs it on every release candidate;
 # ci.yml's images job runs the same steps on sandbox changes.
 # Usage: scripts/sandbox-selftests.sh <image-ref>      (from the repository root)
 set -euo pipefail
@@ -27,6 +27,7 @@ run "Playwright wrapper selftest" docker run --rm \
 run "agent-user boundary (run-as-agent modes)" bash agent/sandbox-image/test/run-as-agent.test.sh "$image"
 run "turn watchdog scope" bash agent/sandbox-image/test/watchdog-scope.test.sh "$image"
 run "bootstrap runtime selection" bash agent/sandbox-image/test/bootstrap.test.sh "$image"
+run "Stop and PreToolUse hook tests" bash agent/sandbox-image/test/hooks.test.sh "$image"
 # The Stop hooks import codescan's stdlib leaves from the copy beside them (the Dockerfile's codescan-src
 # stage): import both hooks, and the design static checks the design hook runs, as the image's python3 runs
 # them, isolated from site-packages and PYTHONPATH.

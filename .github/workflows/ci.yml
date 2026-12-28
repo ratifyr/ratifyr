@@ -826,7 +826,8 @@ jobs:
           done
           exit "$failed"
       # The same script release.yml runs on every candidate: fake IdP, Playwright wrapper, the
-      # run-as-agent boundary, the turn watchdog's scope, the bootstrap fixtures and the hooks' codescan leaves.
+      # run-as-agent boundary, the turn watchdog's scope, the bootstrap fixtures, the hooks' codescan leaves and the
+      # hooks' node tests (agent/sandbox-image/test/hooks.test.sh, with the pinned codescan image's bandit mounted).
       - name: sandbox selftests (L0 + L1)
         if: steps.changed.outputs.run == 'true'
         run: bash scripts/sandbox-selftests.sh ratifyr-sandbox:latest

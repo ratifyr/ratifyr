@@ -2,7 +2,7 @@
 // test_quality_checks.py (resolved by pyHelper: next to the hook in the image, agent/src/gates/ in a
 // checkout), and the union -- the real bash + git listing -- is the first 60 test files plus every one
 // naming an AC, and nothing else. Needs bash and git (skipped elsewhere); run it in the sandbox image:
-//   docker run --rm --user agent -v "$PWD/agent/sandbox-image/hooks:/h:ro" --entrypoint sh <image> -c 'node --test /h/*.test.mjs'
+//   bash agent/sandbox-image/test/hooks.test.sh <image>   (every hook test, beside the image's hooks, as CI runs them)
 //
 // Run: `node --test agent/sandbox-image/hooks/test-listing.test.mjs`
 import { test } from "node:test";

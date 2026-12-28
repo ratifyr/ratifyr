@@ -4,7 +4,7 @@
 // helpers next to itself, so these run the mirrored test_quality_checks.py/coverage_parsing.py in
 // this directory; they need `python3` and `git` (the combined case also `defusedxml`) and are
 // skipped where those aren't runnable (a Windows dev box). Run them in the sandbox image instead:
-//   docker run --rm -v "$PWD/agent/sandbox-image/hooks:/h:ro" --entrypoint node <image> --test /h/check-coverage-stop.test.mjs
+//   bash agent/sandbox-image/test/hooks.test.sh <image>   (every hook test, beside the image's hooks, as CI runs them)
 //
 // Run: `node --test agent/sandbox-image/hooks/check-coverage-stop.test.mjs`
 import { test } from "node:test";
