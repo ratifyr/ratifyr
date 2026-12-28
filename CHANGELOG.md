@@ -37,13 +37,15 @@ All notable changes to ratifyr are recorded here. The format follows
   into the start file's `config` as startup settings that take a placeholder, so CI, which has no such
   provider, still starts the app; one the agent already listed as a startup setting takes the
   placeholder too, rather than being named in the workflow for a person to add.
-  A workflow without ratifyr's marker line is a person's and is left as written; a stack with no
-  sample gets none. The platform's broad commits never take a change under `.github/workflows`, and
+  A workflow without ratifyr's marker line is a person's and is left as written. A repository built on
+  no stack sample gets the stacks' code-only workflow (`github/ratifyr-code.yml`: codescan and its badges,
+  no app scan, since how it installs its dependencies is unknown), and its README lists only the code
+  badges. The platform's broad commits never take a change under `.github/workflows`, and
   self-hosted GitHub Apps now need **Workflows: Read and write** ([SELF_HOSTING.md](SELF_HOSTING.md)). The
   Metrics Report, and so the pull request, shows how the start file differs from its stack's sample and
   whether the run changed it. The app scan's per-framework filters still come from discovery, never
   from the file. The stack
-  templates move to ratifyr/stacks v1.4.3, whose stacks all carry a proven sample
+  templates move to ratifyr/stacks v1.4.4, whose stacks all carry a proven sample
   (`samples/<id>/appscan.json` and `ci.yml`); the agent refuses a templates checkout where a stack has
   one sample file without the other. In the angular-dotnet and blazor-dotnet samples the API serves the
   built web app in production (`prod_via`): the production boot starts only the API and scans the web
@@ -95,6 +97,17 @@ All notable changes to ratifyr are recorded here. The format follows
 
 ### Fixed
 
+- A Python project's type check sees its own packages. The sandbox image's `mypy` runs on the image's
+  interpreter, which has none of the project's packages (they live in its `.venv`), so a build check that
+  ran a bare `mypy .` read every import of them as `Any`, and a strict config failed on errors no code
+  change could clear. The image's `mypy` now checks against the active virtualenv, else the working
+  folder's `.venv`; an explicit `--python-executable` or `--no-site-packages` is left as given.
+- A fix that scaffolds an app keeps the app's own `.gitignore`. The fix guardrails reverted any new ignore
+  line for a build-style folder below the repository root (`ng new`'s `/dist`, `/coverage`), reading it as
+  code hidden from Code Health. Such a line is now reverted only when it matches a file git tracks.
+- Two Python apps imported from one folder (sibling packages) are two apps: the start file drafts a
+  process for each and its check names a missing one, where the second was dropped without a word. A
+  port stated in a package's folder attaches to its app again.
 - A fix that moves a page can take its tests along. The fix guardrails restored every renamed test
   file, so a page moved to a new folder left its tests behind importing a file that was gone, and the
   production build failed every lap after. A test that moves with the code it imports (a relative
