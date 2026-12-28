@@ -97,21 +97,23 @@ def _candidate_class(candidate: dict[str, Any]) -> str:
     return str(candidate.get("app_class") or candidate.get("likely_class") or "").lower()
 
 
-def _by_folder(candidates: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """The startable apps by folder (normalized): one Next app yields two marker records, merged here, the first
-    record's non-empty fields winning. Only folders with a start command. Pure."""
-    found: dict[str, dict[str, Any]] = {}
+def _by_app(candidates: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+    """The startable apps by (folder (normalized), import target): one Next app yields two marker records, merged
+    here, the first record's non-empty fields winning. Two Python apps imported from one folder (sibling packages
+    run from the folder above them, app_discovery._python_module) stay two: their app_target tells them apart. Only
+    apps with a start command. Pure."""
+    found: dict[tuple[str, str], dict[str, Any]] = {}
     for candidate in candidates:
         path = posixpath.normpath(str(candidate.get("path") or "."))
-        merged = found.setdefault(path, {})
+        merged = found.setdefault((path, str(candidate.get("app_target") or "")), {})
         merged.update({k: v for k, v in candidate.items() if v and not merged.get(k)})
         merged["path"] = path
-    return {p: c for p, c in found.items() if str(c.get("start_command") or "").strip()}
+    return {key: c for key, c in found.items() if str(c.get("start_command") or "").strip()}
 
 
 def _startable(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The candidates with a start command, one per folder (_by_folder)."""
-    return list(_by_folder(candidates).values())
+    """The candidates with a start command, one per app (_by_app)."""
+    return list(_by_app(candidates).values())
 
 
 def _prod_recipe(candidate: dict[str, Any], cwd: str) -> dict[str, Any] | None:
@@ -248,26 +250,32 @@ def production_gap(app: dict[str, Any], candidates: list[dict[str, Any]], stack_
     proven = appscan_app.load(found)["processes"] if found is not None else {}
     if found is not None and app["processes"] == proven:
         return ""
-    apps = _by_folder(candidates)
+    apps = _by_app(candidates)
+    drafts = {key: _drafted_process(c) for key, c in apps.items()}
+    # An app is started by a process in its folder that is exactly its draft, or by the stack sample's own process.
+    started = {key for key, want in drafts.items() for n, p in app["processes"].items()
+               if posixpath.normpath(p["cwd"]) == key[0] and (proven.get(n) == p or not _process_gap(p, want))}
     for name, process in app["processes"].items():
         if proven.get(name) == process:
             continue
         cwd = posixpath.normpath(process["cwd"])
-        if cwd not in apps:
+        here = [key for key in drafts if key[0] == cwd]
+        if not here:
             return f"process {name} runs in {cwd}, where app discovery found no app: set its cwd to the app's folder"
-        gap = _process_gap(process, _drafted_process(apps[cwd]))
-        if gap:
-            return f"process {name} must {gap}"
-    return _coverage_gap(app, apps)
+        gaps = {key: _process_gap(process, drafts[key]) for key in here}
+        if "" not in gaps.values():
+            # Of two apps in one folder, the one no other process starts yet.
+            return f"process {name} must {gaps[next((k for k in here if k not in started), here[0])]}"
+    return _coverage_gap(app, apps, started)
 
 
-def _coverage_gap(app: dict[str, Any], apps: dict[str, dict[str, Any]]) -> str:
-    """A file no person wrote: an app with a production recipe that no process starts, or a primary (the target
-    scanned first) that is not a ui process when the file has one; "" when neither. Pure."""
-    covered = {posixpath.normpath(p["cwd"]) for p in app["processes"].values()}
-    missing = [p for p, c in apps.items() if p not in covered and _prod_recipe(c, p) is not None]
+def _coverage_gap(app: dict[str, Any], apps: dict[tuple[str, str], dict[str, Any]], started: set[tuple[str, str]]) -> str:
+    """A file no person wrote: an app with a production recipe that no process starts (`started`, production_gap), or
+    a primary (the target scanned first) that is not a ui process when the file has one; "" when neither. Pure."""
+    missing = [key for key, c in apps.items() if key not in started and _prod_recipe(c, key[0]) is not None]
     if missing:
-        return f"no process starts the {apps[missing[0]].get('framework')} app in {missing[0]}: add one"
+        (path, target), framework = missing[0], apps[missing[0]].get("framework")
+        return f"no process starts the {framework} app {target + ' ' if target else ''}in {path}: add one"
     uis = [n for n, p in app["processes"].items() if p["tier"] == "ui"]
     return f"the primary process (scanned first) must be a ui process: {uis[0]}" if uis and primary(app) not in uis else ""
 
@@ -657,6 +665,20 @@ def _demo_production_gap(app: dict[str, Any]) -> None:
     assert production_gap(app, pair) == "", "the draft passes its own check; cd {out} is the production start's own"
     lone_web = {"processes": {"web": app["processes"]["web"]}}
     assert production_gap(lone_web, pair) == "no process starts the aspnet app in apps/api: add one"
+    # Two sibling packages imported from one folder (app_discovery._python_module): one process each, none skipped.
+    twins = [{"path": ".", "likely_class": "api", "runtime": "python", "framework": "fastapi", "app_target": f"svc_{s}.main:app",
+              "start_command": f"python3 -m uvicorn svc_{s}.main:app --host 0.0.0.0 --port $PORT"} for s in "ab"]
+    both = draft(twins, [])
+    assert both is not None and [p["start"]["dev"].split()[3] for p in both["processes"].values()] == \
+        ["svc_a.main:app", "svc_b.main:app"], both
+    assert production_gap(both, twins) == "", "each app's own draft"
+    one = both["processes"]["api-1"]
+    missing = "no process starts the fastapi app svc_b.main:app in .: add one"
+    assert production_gap({"processes": {"api-1": one}}, twins) == missing, "the second app is not skipped"
+    assert production_gap({"processes": {"api-1": one, "api-2": one}}, twins) == missing, "nor started twice as the first"
+    reload = {**one, "start": {**one["start"], "prod": "python3 -m uvicorn svc_b.main:app --reload"}}
+    gap = production_gap({"processes": {"api-1": one, "api-2": reload}}, twins)
+    assert gap.startswith("process api-2 must start the way") and "svc_b.main:app --host 127.0.0.1" in gap, gap
     api_first = {"processes": {k: {**v, "primary": k == "api"} for k, v in app["processes"].items()}}
     assert production_gap(api_first, pair) == "the primary process (scanned first) must be a ui process: web", api_first
     as_api = {"processes": {**app["processes"], "web": {**app["processes"]["web"], "tier": "api"}}}

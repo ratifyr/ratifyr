@@ -470,21 +470,25 @@ def candidates_to_apps(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]
     """Pre-LLM scan candidates -> DiscoveredApp-shaped dicts. Candidates carry likely_class/marker,
     not name/app_class, and would fail DiscoveredApp validation raw -- this is the explicit
     mapping. One app per path (first candidate wins; later ones for the same dir are corroborating
-    markers)."""
+    markers), except a second import target there: two sibling packages run from the folder above
+    them (_python_module) are two apps, the second named by its module."""
     from .schemas_app_discovery import DiscoveredApp
 
     valid_classes = {"web", "api", "azure_function", "mobile", "library", "cli", "unknown"}
     apps: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    seen: dict[str, set[str]] = {}
     for c in candidates:
         path = str(c.get("path") or ".")
-        if path in seen:
+        target = str(c.get("app_target") or "")
+        known = seen.setdefault(path, set())
+        if known and (not target or target in known or "" in known):
             continue
-        seen.add(path)
+        name = target.split(":")[0] if known else (path.rsplit("/", 1)[-1] if path not in (".", "") else "app")
+        known.add(target)
         likely = str(c.get("likely_class") or "unknown")
         apps.append(DiscoveredApp(
             path=path,
-            name=path.rsplit("/", 1)[-1] if path not in (".", "") else "app",
+            name=name,
             app_class=likely if likely in valid_classes else "unknown",
             runtime=str(c.get("runtime") or "unknown"),
             start_command=c.get("start_command"),
@@ -638,6 +642,12 @@ def _demo_plain_requirements_txt_fastapi(web, api, _web, nextjs):
     assert (nested["path"], nested["app_target"]) == ("src", "svc.api.app:app"), nested
     assert _python_module("apps/api/main.py", frozenset({"apps"})) == ("apps/api", "main"), "only an unbroken chain counts"
     assert _python_module("$(x)/main.py", frozenset({"$(x)"})) == ("$(x)", "main"), "a non-identifier never joins the module"
+    # Two sibling packages share the folder they are imported from: the target, not the folder, tells them apart.
+    twins = classify_candidates({"svc_a/main.py": "app = FastAPI()\n", "svc_b/main.py": "app = FastAPI()\n"},
+                                frozenset({"svc_a", "svc_b"}))
+    assert [(c["path"], c["app_target"]) for c in twins] == [(".", "svc_a.main:app"), (".", "svc_b.main:app")], twins
+    assert [(a["path"], a["name"]) for a in candidates_to_apps(twins)] == [(".", "app"), (".", "svc_b.main")]
+    assert len(candidates_to_apps([*twins, {**twins[0], "marker": "corroborating"}])) == 2, "a repeat target is one app"
 
     _demo_flask_and_frameworks(web, api, _web)
 
