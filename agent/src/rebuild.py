@@ -1479,7 +1479,7 @@ def _tests_dont_compile(
         fingerprint=_error_set_fingerprint(output, sorted(snapshot)),
         check=REBUILD_BUILD,
         problem="The approved tests don't compile",
-        evidence=f"The build passes only with edits to the approved test files ({', '.join(files)}).",
+        evidence=f"Part of the build passes only with edits to the approved test files ({', '.join(files)}).",
         repeated="the same build errors",
         details=errors,
         marker={"tests_dont_compile": files},
@@ -1522,18 +1522,20 @@ async def _prove_and_restore_tests(
     then put every edited test file back. Returns (outcome, stages_update)."""
     outcome, stages_update = "", None
     edited = await _edited_files(provider, thread_id, test_snapshot)
-    # Exit codes only, no error-text reading: build WITH the fixer's test edits before they
-    # are reverted, then again without. Green only with them proves the approved tests
-    # themselves don't compile -- no fix lap can change that (each one is reverted), so it
-    # goes back to the stage that owns them instead of spending laps to the cap.
+    # Exit codes only, no error-text reading: each build command WITH the fixer's test edits before
+    # they are reverted, then the ones that passed again without. A command green only with them
+    # proves the approved tests themselves fail it -- no fix lap can change that (each one is
+    # reverted), so it goes back to the stage that owns them instead of spending laps to the cap.
+    # Per command (run 1b639764): a lint error in an approved test file never went back while
+    # another command (a type check) still failed, and every lap's restored edit hit the cap.
     prove = bool(edited) and spec.redraft_cap is not None and bool(rb.get("build_commands"))
     try:
-        with_edits = await _replay_build(provider, thread_id, rb["build_commands"]) if prove else None
+        green = [c for c in rb["build_commands"] if (await _replay_build(provider, thread_id, [c])).ok] if prove else []
     finally:
         # Even on a Stop mid-build: the fixer's test edits must never stay in the tree.
         restored = await _restore_changed(provider, thread_id, test_snapshot)
-    if with_edits is not None and with_edits.ok:
-        without_edits = await _replay_build(provider, thread_id, rb["build_commands"])
+    if green:
+        without_edits = await _replay_build(provider, thread_id, green)
         # A build that never ran (its lock wait ran out) proves nothing about the tests.
         if not without_edits.ok and without_edits.error != BUILD_NEVER_RAN:
             outcome, stages_update = _tests_dont_compile(spec, state, rb, test_snapshot, edited, without_edits)
@@ -2599,7 +2601,7 @@ def _demo_tests_dont_compile() -> None:
             self.commands.append(command)
             if self.stop:
                 raise asyncio.CancelledError
-            ok = disk.get(test) == "fixed"
+            ok = disk.get(test) == "fixed" and "typecheck" not in command  # a typecheck command never passes
             out = "Build succeeded." if ok else (
                 f"/r/{test}(3,5): error CS1061: no ClientAs [/r/{proj}]\n/r/{other}(9,5): {other_error[0]} [/r/{proj}]"
             )
@@ -2696,6 +2698,12 @@ def _demo_tests_dont_compile() -> None:
             stage = out["stages"]["ac-to-tests"]
             verdict = stage["last_verification"]
             assert verdict["passed"] is False and stage["verify_cycle_count"] == verdict["lap"] == 2 and stage["max_verify_cycles"] == 8, stage
+            # (a') Per command: the build command green only with the test edit still sends the tests back
+            # while another command fails either way; only the green one is replayed without the edits.
+            two = {"cwd": ".", "command": "typecheck"}
+            st2 = {**state, "rebuild": {spec.key: {**state["rebuild"][spec.key], "build_commands": [*state["rebuild"][spec.key]["build_commands"], two]}}}
+            _out2, rb2 = lap(_fix("fixed"), st2)
+            assert rb2["fix_outcome"] == "redraft_tests" and len(build.commands) == 3, (rb2["fix_outcome"], build.commands)
             def _s_send_back_and_later_laps() -> None:
                 """The tests-don't-compile send-back's feedback, report and ledger, the owner's baseline move to a commit holding the kept scaffold, a repeated error set escalating while a changed one redrafts again, and the normal laps."""
                 for needle in ("CS1061", test, "-approved", "+fixed"):
