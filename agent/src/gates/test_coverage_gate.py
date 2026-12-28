@@ -410,32 +410,31 @@ async def _read_backend_texts(
     return texts
 
 
-async def _read_otel_extra_texts(provider: SandboxProvider, thread_id: str, source_files: list[str]) -> dict[str, str]:
-    """OTel's own Node.js docs recommend a SEPARATE bootstrap file (tracing.js/instrumentation.js)
-    required before anything else in the entrypoint -- a correctly-instrumented app following that
-    idiomatic pattern would false-positive-fail missing_otel_instrumentation if it only ever saw the
-    backend texts. Frontend entry files (main.tsx etc.) carry the WebTracerProvider evidence the W6
-    frontend markers need. package.json comes from its OWN git listing: `source_files` is
-    pre-filtered by _is_application_source, which rejects manifests -- deriving it from there (the
-    original code) meant the "package.json is checked" claim was simply false, and a
-    correctly-instrumented React app failed this gate forever."""
+async def _read_otel_extra_texts(
+    provider: SandboxProvider, thread_id: str, source_files: list[str], frameworks: Any,
+) -> dict[str, str]:
+    """The files holding an accepted OpenTelemetry signal for a declared framework, found the way
+    check-otel-signal-stop.mjs finds them: `git grep` for the signals over the app's own non-test
+    source files, any name, plus package.json and *.csproj (`source_files` rejects manifests). A
+    list of file names missed real instrumentation every time an app put it elsewhere: a Node
+    bootstrap file (tracing.js) before the name was listed, and a FastAPI app whose tracing sat in
+    app/telemetry.py (run 4c08874d: an INFRA RETRY on an instrumented app, which the same-turn hook
+    had passed)."""
     from ..repo_scan import is_non_application_path as _non_app
 
-    otel_extra_paths = [
-        path for path in source_files
-        if path.endswith((
-            "tracing.js", "tracing.ts", "instrumentation.js", "instrumentation.ts",
-            "instrumentation.node.ts", "otel.js", "otel.ts",
-            "main.ts", "main.tsx", "main.jsx", "index.tsx",
-        ))
-        and not _non_app(path)
-    ]
-    manifest_files = await provider.exec_in_sandbox(
-        thread_id, "git ls-files '*package.json' && git ls-files --others --exclude-standard '*package.json'", runs_as="platform",
+    needles = sorted({signal for framework in frameworks for signal in otel_signals(framework)})
+    if not needles:
+        return {}
+    hits = await provider.exec_in_sandbox(
+        thread_id, "git grep -l -I -i --untracked -F " + " ".join(f"-e {shlex.quote(n)}" for n in needles),
+        runs_as="platform",  # platform git, pinned git dir: its matches are data, never followed
     )
-    otel_extra_paths += [
-        line.strip() for line in (manifest_files.stdout or "").splitlines()
-        if line.strip() and not _non_app(line.strip())
+    app_sources = set(source_files)
+    otel_extra_paths = [
+        path for line in (hits.stdout or "").splitlines()
+        if (path := line.strip())
+        and (path in app_sources or path.endswith((".csproj", "/package.json")) or path == "package.json")
+        and not _non_app(path)
     ]
     otel_extra_texts: dict[str, str] = {}
     for path in sorted(set(otel_extra_paths))[:config.TEST_COVERAGE_OTEL_EXTRA_FILES_MAX]:
@@ -467,7 +466,7 @@ def _otel_feedback(missing_otel: str, otel_missing: Any) -> str:
     """The redraft text for frameworks with no OpenTelemetry signal. Pure."""
     return (
         f"The approved Tech Stack declares {missing_otel} for this app, but no OpenTelemetry "
-        f"SDK signal is present anywhere in its project or entry files. Every generated app "
+        f"SDK signal is present anywhere in its source files, package.json or project files. Every generated app "
         f"(frontend AND backend) must be instrumented regardless of the declared stack, so an "
         f"e2e failure traces to the handler or downstream call that actually broke instead "
         f"of only a symptom. Follow the tech-stack doc's Observability section. Backends -- "
@@ -483,8 +482,8 @@ def _otel_feedback(missing_otel: str, otel_missing: Any) -> str:
         f"/ OTEL_TRACES_EXPORTER=none if set (the same convention this pipeline's own "
         f"telemetry.py uses for itself).\n\nEach framework named above needs its own signal, "
         f"even when one framework runs inside another (a Next.js app that also lists React "
-        f"needs both). The check looks for any one of these, anywhere in the project's entry "
-        f"files, instrumentation files or package.json: "
+        f"needs both). The check looks for any one of these, anywhere in the app's own "
+        f"non-test source files, package.json or *.csproj: "
         + "; ".join(f"{fw}: " + " or ".join(f"`{s}`" for s in otel_signals(fw)) for fw in otel_missing)
         + "."
     )
@@ -534,7 +533,7 @@ async def _check_integration_fidelity(
         return None
     has_backend = any(marker in str(f).lower() for f in frameworks for marker, _ in _BACKEND_MARKERS)
     texts = await _read_backend_texts(provider, thread_id, source_files, frameworks)
-    otel_extra_texts = await _read_otel_extra_texts(provider, thread_id, source_files)
+    otel_extra_texts = await _read_otel_extra_texts(provider, thread_id, source_files, frameworks)
 
     # Every sub-check below runs and logs its own row regardless of whether an earlier one failed --
     # a draft with several structural problems must learn all of them in one lap, not one per lap
@@ -2705,6 +2704,37 @@ def _demo() -> None:  # pragma: no cover -- `cd agent && uv run python -m src.ga
         _hosted_rows = [r for r in _split_log.results() if r.id == CHECK_BACKEND_HOSTED.id]
         assert _hosted_rows and _hosted_rows[0].status == "passed", _split_log.results()
         assert "actually hosts it" not in (_split_feedback or ""), _split_feedback
+
+        # OTel evidence in a module of any name (run 4c08874d: FastAPI tracing in app/telemetry.py,
+        # which no entry-file name list covered) is found by grepping for the signals themselves.
+        _tel_repo = {
+            "app/main.py": "from fastapi import FastAPI\nfrom app.telemetry import setup_tracing\napp = FastAPI()\nsetup_tracing(app)\n",
+            "app/telemetry.py": "from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor\n",
+        }
+
+        class _TelemetrySandbox:
+            """Fake sandbox: git grep finds the OTel signal only in app/telemetry.py."""
+            async def exec_in_sandbox(self, _thread_id: str, command: str, **_kw: object) -> Any:
+                """Answers the OTel-signal git grep with app/telemetry.py, any other command with nothing."""
+                hit = "app/telemetry.py\n" if command.startswith("git grep") and "opentelemetry" in command else ""
+                return _NS(ok=bool(hit), stdout=hit, stderr="", returncode=0 if hit else 1)
+
+        async def _tel_read(_provider: Any, _thread_id: str, path: str) -> str | None:
+            """Stub for repo_files.read_repo_file over the telemetry-module fixture."""
+            return _tel_repo.get(path)
+
+        async def _tel_frameworks(_provider: Any, _thread_id: str) -> list[str]:
+            """Stub for the declared frameworks: FastAPI."""
+            return ["FastAPI"]
+
+        _tel_log = CheckLog(VERIFY_GATE_ID, VERIFY_CHECKS)
+        with _patch.object(repo_files, "read_repo_file", _tel_read), \
+                _patch(f"{__name__}._declared_frameworks", _tel_frameworks):
+            _tel_feedback = _asyncio.run(_check_integration_fidelity(
+                _TelemetrySandbox(), "t-telemetry", sorted(_tel_repo), log=_tel_log,
+            ))
+        _otel_rows = [r for r in _tel_log.results() if r.id == CHECK_OTEL.id]
+        assert _otel_rows and _otel_rows[0].status == "passed", (_tel_log.results(), _tel_feedback)
 
         # OTel presence: any signal anywhere in the sampled backend files passes (deliberately
         # permissive -- see missing_otel_instrumentation's docstring); its total absence for a declared,
