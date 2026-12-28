@@ -923,8 +923,11 @@ def ac_depth_report(test_files: dict[str, str]) -> dict[str, dict[str, object]]:
     `kinds` runs parallel to `shortfalls`: one fixed machine-readable tag per shortfall
     (below-browser, fiat, absence-first, padding, near-duplicate), so a Stop hook can tell a NEW
     shortfall from a re-worded or re-counted one without parsing the prose."""
-    tests = all_tests(test_files)
-    ac_ids = sorted({ac for decl, _ in tests if (ac := _ac_id_of(decl))})
+    # Every id a declaration names, in any spelling the gate's count accepts (`ac_ids_in_name`), plus the
+    # bracketed label: a pytest `def test_US_0001_6_...` carries no `[US-0001.6]`, so a label-only read
+    # saw no criteria and the Stop hook stayed silent on depth the gate then rejected (run 871bae56).
+    parsed = _iter_tests(test_files)
+    ac_ids = sorted({ac for decl, _body, raw in parsed for ac in [*ac_ids_in_name(raw), _ac_id_of(decl)] if ac})
     report: dict[str, dict[str, object]] = {}
     if not ac_ids:
         return report
@@ -1343,6 +1346,14 @@ def _demo() -> None:
         }
         py_counts = count_tests_per_ac(["US-0001.1"], pytest_file)["US-0001.1"]
         assert py_counts["unit"] + py_counts["integration"] == 2, py_counts
+        # The Stop hook's depth report finds pytest's ids in the name too, not only in a `[US-...]` label:
+        # one test for US-0001.6 is short, two for US-0001.1 are not (run 871bae56).
+        py_depth = ac_depth_report({**pytest_file, "tests/test_more.py": (
+            "def test_US_0001_6_tags_not_a_list_is_422(client: TestClient) -> None:\n"
+            "    assert client.post('/api/notes', json={'tags': 1}).status_code == 422\n"
+        )})
+        assert list(py_depth) == ["US-0001.6"], py_depth
+        assert py_depth["US-0001.6"]["kinds"][0] == "below-browser", py_depth
 
     def _s04_csharp() -> None:
         """Cases: the same duplicate and anchor rules for C# xUnit, with DisplayName attributes above the
