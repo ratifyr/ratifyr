@@ -882,11 +882,14 @@ RUN set -eux; \
 # zombie processes every per-turn `docker exec`/`az container exec` health-check/tool invocation
 # otherwise leaves behind once it exits, since a bare `sleep infinity` as pid 1 never calls wait()
 # (observed live: one new <defunct> zombie roughly every ~30s, matching the host's own polling
-# loop -- harmless at that scale, but unbounded over a long-running session). Exact version pinned
-# like every other apt package in this file; confirmed against this exact base image
-# (ratifyr/images' toolchain, Ubuntu 26.04 "resolute") via `apt-cache policy tini`, universe
-# component, already enabled by default -- no new apt source needed.
-# sudo and iptables ride the same layer (Auth Phase 3a, pinned the same way):
+# loop -- harmless at that scale, but unbounded over a long-running session). From the universe
+# component of the base image (ratifyr/images' toolchain, Ubuntu 26.04 "resolute"), already enabled --
+# no new apt source needed.
+# Ubuntu's current version, like every other apt package in this file and in ratifyr/images (owner
+# 2026-12-28): the base image is pinned by digest, and the nightly build and the release scan check
+# what lands. An exact version broke the build the day Ubuntu's security pocket replaced it (sudo
+# 1.9.17p2-1ubuntu3.3, main CI 52315148103), since apt can no longer select a superseded version.
+# sudo and iptables ride the same layer (Auth Phase 3a):
 #   - sudo: how vscode reaches the agent launcher -- sudoers.d/aidw is the ONLY grant (installed
 #     with the launcher further down). Ubuntu's /etc/sudoers gives `%sudo` everything and the base
 #     image's `ubuntu` user is a member; it leaves the group here, and the build fails if anyone is
@@ -897,8 +900,7 @@ RUN set -eux; \
 #     NET_ADMIN.
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends tini=0.19.0-6 sudo=1.9.17p2-1ubuntu3.4 \
-        iptables=1.8.11-2ubuntu3; \
+    apt-get install -y --no-install-recommends tini sudo iptables; \
     rm -rf /var/lib/apt/lists/*; \
     gpasswd -M '' sudo; \
     test -z "$(getent group sudo admin | cut -d: -f4 | tr -d '\n')"; \
