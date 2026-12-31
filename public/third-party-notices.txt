@@ -1245,7 +1245,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | wrappy | 1.0.2 | ISC |
 | wrapt | 2.5.2 | BSD-2-Clause |
 | write-file-atomic | UNKNOWN | ISC |
-| ws | 8.23.1 | MIT |
+| ws | 8.23.4 | MIT |
 | ws | UNKNOWN | MIT |
 | xxhash | 4.1.0 | BSD-2-Clause |
 | yarl | 1.25.1 | Apache-2.0 |
