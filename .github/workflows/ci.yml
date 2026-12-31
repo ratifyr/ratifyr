@@ -154,12 +154,14 @@ jobs:
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: agent/coverage.xml
+          disable_search: true
           flags: agent
           token: ${{ env.CODECOV_TOKEN }}
       - if: env.CODECOV_TOKEN != ''
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: coverage/lcov.info
+          disable_search: true
           flags: frontend
           token: ${{ env.CODECOV_TOKEN }}
       # The coverage badge, Codecov or not: lines covered across the agent (pytest) and the frontend
