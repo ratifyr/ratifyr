@@ -31,4 +31,4 @@ OSV_SCANNER_LINUX_AMD64_SHA256="3abcfd7126c453a00421487e721b296e0cb68085bd431d6c
 
 # grype: a second opinion in release.yml, advisory (never fails the release).
 # renovate: datasource=docker depName=anchore/grype
-GRYPE_IMAGE="anchore/grype:v0.121.3@sha256:13113eeceab017260370cf540e1d25442c59665fd07d1b09b66d63bb0c282887"
+GRYPE_IMAGE="anchore/grype:v0.124.0@sha256:4a04a5aa499cf7b31034a7a64adc098d642ab35b76535db878503dfacf8e9a77"
