@@ -1132,7 +1132,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 | sniffio | 1.3.1 | (MIT OR Apache-2.0) |
 | sonic-boom | 4.2.1 | MIT |
 | source-map | UNKNOWN | BSD-3-Clause |
-| source-map-js | 1.2.4 | BSD-3-Clause |
+| source-map-js | 1.3.0 | BSD-3-Clause |
 | source-map08 | UNKNOWN | BSD-3-Clause |
 | space-separated-tokens | 2.0.2 | MIT |
 | split2 | 4.2.0 | ISC |
