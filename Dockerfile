@@ -6,7 +6,7 @@
 # that forgets it fails instead of taking an unpinned tag. Release item: the published digest goes here.
 ARG BASE_NODE=ghcr.io/ratifyr/base-node@sha256:0000000000000000000000000000000000000000000000000000000000000000
 
-FROM node:22-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS deps
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS deps
 WORKDIR /app
 # Vendor telemetry and update checks off (telemetry-optouts.env; scripts/check-telemetry-env.mjs)
 ENV NEXT_TELEMETRY_DISABLED=1 \
@@ -62,7 +62,7 @@ COPY package.json package-lock.json ./
 # platform binary this build needs.
 RUN npm ci --no-audit --no-fund
 
-FROM node:22-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS builder
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS builder
 WORKDIR /app
 # Vendor telemetry and update checks off (telemetry-optouts.env; scripts/check-telemetry-env.mjs)
 ENV NEXT_TELEMETRY_DISABLED=1 \
